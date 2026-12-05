@@ -9,6 +9,8 @@ declare namespace Cloudflare {
     MODE: string; // "test" returns X-Touched and accepts LIMITS overrides; anything else is production
     // Pipelines stream `issues_revisions` -> Basin table issues.revisions (ops/basin/revisions.schema.json).
     EVENTS: { send(rows: readonly Readonly<Record<string, string | number>>[]): Promise<void> };
+    // Workers Analytics Engine dataset issues_revisions: one point per committed revision (fast, sampled, no ack).
+    METRICS: { writeDataPoint(point: Readonly<{ indexes: readonly string[]; blobs: readonly string[]; doubles: readonly number[] }>): void };
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only
   }
 }

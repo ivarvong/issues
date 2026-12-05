@@ -81,6 +81,20 @@ const eventOf = (cls: string, l: E.Live): EventRow => {
   };
 };
 
+// The same fact as an Analytics Engine point, for the fast path (seconds, sampled at volume, no acknowledgement,
+// so nothing tracks it: Basin is the complete record, this is the quick one). Column order is the schema:
+//   index1  acc/ns (the sampling key)
+//   blobs   kind, acc, ns, key, state, transition, creator
+//   doubles revision, comment_count, labels
+const pointOf = (cls: string, transitionName: string, l: E.Live) => {
+  const r = E.toRow(l);
+  return {
+    indexes: [`${l.identity.acc}/${l.identity.ns}`.slice(0, 96)],
+    blobs: [cls, l.identity.acc, l.identity.ns, r.id, r.state, transitionName, r.creator],
+    doubles: [r.revision, r.comment_count, r.labels.length],
+  };
+};
+
 type Watch = { since: number; touched: Touch[]; rehomed: boolean; loads: Loads; pool_version: number };
 
 export abstract class EntityDO extends DurableObject {
@@ -143,11 +157,16 @@ export abstract class EntityDO extends DurableObject {
 
   // One transition: decide, commit, then let the calls leave.
   private dispatch(m: E.Msg): E.Reply {
-    const step = E.step(this.current(), m, { now: Date.now() });
+    const was = this.current();
+    const before = was.entity;
+    const step = E.step(was, m, { now: Date.now() });
     this.ctx.storage.transactionSync(() => step.effects.forEach((e) => this.persist(e)));
     this.state = some(step.state);
     step.effects.forEach((e) => (e.t === "call_shard" ? this.ctx.waitUntil(this.callShard(e)) : none));
     this.ctx.waitUntil(this.publish());
+    const after = step.state.entity;
+    const committed = after.t === "live" && after.sync.revision > (before.t === "live" ? before.sync.revision : 0) ? some(after) : none;
+    map(committed, (live) => this.env.METRICS.writeDataPoint(pointOf(this.kind().cls, m.t, live)));
     transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity);
     return step.reply;
   }
