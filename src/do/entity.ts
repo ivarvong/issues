@@ -126,8 +126,11 @@ export abstract class EntityDO extends DurableObject {
         : await bounded(stub.remove({ shard: e.shard, id: e.id, revision: e.revision }), LIMITS.rpc_shard_write_ms);
     const result: E.ShardResult = match(answer, { some: (a) => a.outcome, none: () => "error" });
     [...this.watches].filter((w) => seq > w.since).forEach((w) => {
+      // Re-home (spec: "on busy, sealed, an error or a timeout, re-home"): this request already tried another
+      // shard. That includes a first placement whose first candidate refused, where no home existed yet.
+      const elsewhere = w.touched.some((t) => t.cls === "shard" && t.name !== e.shard);
       w.touched.push({ cls: "shard", name: e.shard, via: "direct" });
-      w.rehomed = w.rehomed || (e.op === "put" && e.role === "rehome");
+      w.rehomed = w.rehomed || (e.op === "put" && (e.role === "rehome" || elsewhere));
       w.pool_version = Math.max(w.pool_version, getOr(map(answer, (a) => a.pool_version), 0));
       w.loads = match(answer, { some: (a) => ({ ...w.loads, [e.shard]: a.load }), none: () => w.loads });
     });
