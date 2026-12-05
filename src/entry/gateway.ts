@@ -207,8 +207,21 @@ type Sent = Readonly<{ json: Option<unknown>; hash: string; empty: boolean }>;
 // The body as sent: strict UTF-8, strict JSON, sound text. Anything else reads as no JSON at all, and the
 // request is refused. `hash` identifies the request for Idempotency-Key replays: it is taken over the
 // canonical form of the decoded JSON, so key order and spacing do not make a retry look like a new request.
+// The body's bytes, read piece by piece and given up on past the cap: a body is never held whole before its
+// size is known. A declared Content-Length above the cap is refused without reading anything.
+const declared = (request: Request): number => getOr(andThen(option(request.headers.get("content-length")), intOf), 0);
+const gather = async (reader: ReadableStreamDefaultReader<Uint8Array>, held: readonly Uint8Array[], size: number): Promise<Option<ArrayBuffer>> => {
+  const next = await reader.read();
+  return next.done
+    ? some(await new Blob([...held]).arrayBuffer())
+    : size + next.value.byteLength > P.LIMITS.body_bytes
+      ? reader.cancel().then(() => none)
+      : gather(reader, [...held, next.value], size + next.value.byteLength);
+};
+const capped = (request: Request): Promise<Option<ArrayBuffer>> =>
+  declared(request) > P.LIMITS.body_bytes ? Promise.resolve(none) : match(option(request.body), { none: () => Promise.resolve(some(new ArrayBuffer(0))), some: (body: ReadableStream<Uint8Array>) => gather(body.getReader(), [], 0) });
 const bodyOf = async (request: Request): Promise<Sent> => {
-  const bytes = await bounded(request.arrayBuffer(), P.LIMITS.rpc_entity_ms);
+  const bytes = await bounded(capped(request), P.LIMITS.rpc_entity_ms).then((read) => andThen(read, (r) => r));
   const text = andThen(bytes, utf8);
   const parsed = andThen(andThen(text, json), (u) => (shallow(u) && soundText(u) ? some(u) : none));
   return { json: parsed, hash: (await sha256Hex(getOr(map(parsed, canonical), getOr(text, "")))).slice(0, 16), empty: getOr(map(bytes, (b) => b.byteLength === 0), false) };
@@ -217,7 +230,7 @@ const readBody = (c: Call): Promise<Sent> => bodyOf(c.request);
 // An endpoint that takes no body refuses one: nothing sent is dropped unread.
 // A Content-Length above zero already says there is one, without reading it.
 const noBody = async (request: Request): Promise<Result<true, Refusal>> =>
-  getOr(andThen(option(request.headers.get("content-length")), intOf), 0) <= 0 && (await bodyOf(request)).empty
+  declared(request) <= 0 && (await bodyOf(request)).empty
     ? ok(true)
     : err({ reason: "unexpected body", message: "this endpoint takes no body" });
 
@@ -289,7 +302,7 @@ const commentQuery = params({
 const listCommon = (states: readonly string[]) => ({
   state: optional(oneOf(states), `must be one of ${states.join(", ")}`),
   creator: optional(str, RULE.person, person),
-  since: optional(str, "must be an ISO 8601 timestamp such as 2026-12-05T18:00:00Z", (t) => Number.isFinite(Date.parse(t))),
+  since: optional(str, "must be an ISO 8601 timestamp such as 2026-12-05T18:00:00Z", (t) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(t) && Number.isFinite(Date.parse(t))),
   sort: optional(oneOf(["created", "updated"]), 'must be "created" or "updated"'),
   direction: optional(oneOf(["asc", "desc"]), 'must be "asc" or "desc"'),
   per_page: optional(intText, "must be a whole number from 0 to 100", (n) => n >= 0 && n <= 100),
@@ -621,7 +634,11 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
           P.LIMITS.rpc_entity_ms,
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
-        map(answer, (r) => (r.outcome === "ok" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: "active", place: chosen }, now: c.now }) : none));
+        // A replayed create answers with the namespace as it is now, which may be archived: note what it says.
+        map(
+          andThen(answer, (r) => r.entity),
+          (live) => (live.data.t === "namespace" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place }, now: c.now }) : none),
+        );
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };

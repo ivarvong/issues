@@ -273,7 +273,7 @@ test("bodies where none belong, array bodies and namespace-list filters are refu
   const w = await world("api-shape");
   expect((await send(w.token, "PUT", "/v1/namespaces/api-shape-b", { x: 1 }, idem("b"))).status).toBe(400);
   const arr = await send(w.token, "PUT", `${w.namespace}/issues/a`, [1], idem("a"));
-  expect([arr.status, message(arr)]).toEqual([400, "the body must be a JSON object in UTF-8, nested at most 16 levels, with no NUL and no unpaired surrogate in any string"]);
+  expect([arr.status, message(arr)]).toEqual([400, "the body must be a JSON object in UTF-8, nested at most 16 levels, with no NUL and no unpaired surrogate in any string, and at most 16 MiB"]);
   expect((await get(w.token, "/v1/namespaces?labels=x")).status).toBe(400);
   expect((await get(w.token, "/v1/namespaces?state=active")).status).toBe(200);
   expect(message(await get(w.token, `${w.namespace}/issues/nope`))).toBe("no such issue in this namespace");
@@ -570,4 +570,25 @@ test("own bug hunt: a revoke needs no expiry and holds, duplicate actions, a sig
     await send(fresh, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 30 }, idem("y")),
   ];
   expect(answers.map((a) => a.status)).toEqual([400, 400, 400, 400, 400]);
+});
+
+test("review round: a patch is not mistaken for a comment's replay; an archived namespace stays shut after a replayed create; since and body size are strict", async () => {
+  const w = await world("review-round");
+  const at = `${w.namespace}/issues/one`;
+  await send(w.token, "PUT", at, { title: "One" }, idem("a"));
+  // The comment and the patch share a key and nothing is written between them: the patch must still apply.
+  await send(w.token, "POST", `${at}/comments`, { body: "c" }, idem("shared"));
+  const closed = await send(w.token, "PATCH", at, { state: "closed" }, idem("shared"));
+  expect([closed.status, read(closed, object({ state: str }))]).toEqual([200, some({ state: "closed" })]);
+  const lists = await Promise.all(["12", "0", "foo 2020", "2026-12-05"].map((since) => get(w.token, `${w.namespace}/issues?since=${encodeURIComponent(since)}`)));
+  expect([...lists.map((l) => l.status), (await get(w.token, `${w.namespace}/issues?since=2026-12-05T18:00:00Z`)).status]).toEqual([400, 400, 400, 400, 200]);
+  // 17 MiB is past the cap, with and without a declared length (a stream has none).
+  const big = new Uint8Array(17 * 1024 * 1024).fill(32);
+  const streamed = new ReadableStream<Uint8Array>({ start: (controller) => { controller.enqueue(big); controller.close(); } });
+  expect([(await raw(w.token, "PATCH", at, big)).status, (await raw(w.token, "PATCH", at, streamed, { duplex: "half" })).status]).toEqual([400, 400]);
+  // Archive, replay the create with its key (as the quickstart does), then write at once.
+  await send(w.token, "PATCH", w.namespace, { archived: true });
+  const replayed = await call(w.token, "PUT", w.namespace, none, idem("review-round"));
+  const refused = await send(w.token, "POST", `${at}/comments`, { body: "late" });
+  expect([replayed.status, refused.status, errorCode(refused)]).toEqual([200, 409, "archived"]);
 });

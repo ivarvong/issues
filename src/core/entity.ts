@@ -347,7 +347,9 @@ const create = (s0: State, m: Create, env: Env): Step => {
 type Patch = Extract<Msg, { t: "patch" }>;
 const patchLive = ({ state: s, live: l, message: m, env }: Readonly<{ state: State; live: Live; message: Patch; env: Env }>): Step => {
   const a: Applied = apply(l.data, m.change);
-  const replayed = m.seen || l.last_op === m.op;
+  // A replay is a key the patch log holds, and nothing else: `last_op` may be a comment's key, or a patch's
+  // whose log entry has expired, and neither makes this patch one that was already applied.
+  const replayed = m.seen;
   const stale = !replayed && m.if_revision.t === "some" && m.if_revision.value !== l.sync.revision;
   switch (a.t) {
     case "mismatch":

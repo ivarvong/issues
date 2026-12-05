@@ -84,7 +84,7 @@ export const fields =
     const source = body.t === "some" ? record(anything)(body.value) : none;
     return source.t === "some"
       ? strict("field")(spec)(source.value)
-      : err({ reason: "body is not a JSON object", message: "the body must be a JSON object in UTF-8, nested at most 16 levels, with no NUL and no unpaired surrogate in any string" });
+      : err({ reason: "body is not a JSON object", message: "the body must be a JSON object in UTF-8, nested at most 16 levels, with no NUL and no unpaired surrogate in any string, and at most 16 MiB" });
   };
 
 // A query string: declared parameters only, each at most once.

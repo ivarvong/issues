@@ -456,7 +456,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | `per_page` | 100 |
 | Token lifetime | 90 days |
 | Patch replay memory | 24 hours, at most 1,024 patches per issue |
-| Single-token revocations held at once | 1,000 per account; they leave when the token would have expired |
+| Single-token revocations held at once | 1,000 per account; each is held for 90 days, the longest a token can live |
 
 There is no request rate limit today.
 
@@ -490,7 +490,7 @@ Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
 - **A patch retried more than 24 hours later** is applied as a new change.
 - **`counts.total` is an estimate** and ignores filters.
 - **`labels` filters on one label.** There is no filter for unassigned issues and no text search.
-- **A namespace's list index holds 512 GiB** ([#3](https://github.com/ivarvong/issues/issues/3)). At the roughly 0.5 KB per issue measured so far, that is on the order of a billion issues.
+- **A namespace's list index has no fixed size** ([#3](https://github.com/ivarvong/issues/issues/3)). The index adds shards as it fills; each holds 2 GiB, about 4 million issues at the roughly 0.5 KB per issue measured so far.
 
 ---
 

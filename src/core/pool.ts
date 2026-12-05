@@ -48,6 +48,9 @@ export const LIMITS = {
   // The list lifetime used when a namespace's record cannot be read. See entry/gateway.ts `list`.
   list_max_age_degraded_s: 60,
   list_ms: 10_000,
+  // The most bytes of request body that are read. The largest body the API accepts is about 1 MiB of text,
+  // which JSON escaping can inflate twelvefold; anything larger is refused before it is held in memory.
+  body_bytes: 16 * 1024 * 1024,
 } as const;
 export type Limits = Readonly<Record<keyof typeof LIMITS, number>>;
 
