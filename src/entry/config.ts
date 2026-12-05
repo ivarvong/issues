@@ -94,7 +94,13 @@ export class ConfigEntry extends WorkerEntrypoint {
       case "POST purge 2": {
         const cache = option(this.ctx.cache);
         const done = cache.t === "some" ? await bounded(cache.value.purge({ tags: [at(1)] }), P.LIMITS.rpc_config_ms) : none;
-        return new Response(JSON.stringify({ purged: done.t === "some" }), { headers: { "cache-control": "no-store" } });
+        const success = getOr(map(done, (d) => d.success), false);
+        annotate("config.purge", {
+          method: "purge",
+          outcome: cache.t === "none" ? "no_cache_api" : done.t === "none" ? "timeout" : success ? "ok" : "refused",
+          errors: getOr(map(done, (d) => d.errors.map((e) => `${e.code}`).join(",")), ""),
+        });
+        return new Response(JSON.stringify({ purged: success }), { headers: { "cache-control": "no-store" } });
       }
       default:
         return new Response("{}", { status: 404, headers: { "cache-control": "no-store" } });

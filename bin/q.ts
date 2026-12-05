@@ -85,7 +85,7 @@ const fanouts = run([has("shards.read")], [
 ], []);
 const cache = run([f("op", "eq", "issue.list")], [count], ["cache.status"]);
 const canary = run([f("op", "eq", "canary")], [count], ["result", "failed"]);
-const stream = run([{ key: "span", operation: "eq", type: "string", value: "stream.send" }], [count], ["outcome"]);
+const stream = run([f("method", "eq", "send")], [count], ["outcome"]);
 const puts = run([f("method", "eq", "put")], [count], ["cloudflare.durable_object.id"]);
 
 console.log(`

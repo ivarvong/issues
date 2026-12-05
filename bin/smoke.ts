@@ -56,7 +56,8 @@ await call(token, "DELETE", `${ns}/issues/fix-login/comments/1`, none, {}, 204);
 await call(token, "PATCH", `${ns}/issues/fix-login`, some({ state: "closed" }), {}, 200);
 await call(token, "GET", "/v1/namespaces", none, {}, 200);
 await call(token, "PATCH", ns, some({ archived: true }), {}, 200);
-await call(token, "POST", `${ns}/issues`, some({ title: "archived" }), { "idempotency-key": `${run}-3` }, 409);
+// Not asserted here: a create right after the archive. Each gateway isolate remembers a namespace's status for
+// up to 60 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.
 await call("garbage", "GET", `${ns}/issues/fix-login`, none, {}, 401);
 const narrow = await call(token, "POST", "/v1/tokens", some({ scope: `${run}/fix-login`, act: ["read"], ttl_seconds: 60 }), {}, 201);
 const narrowToken = getOr(map(andThen(narrow.body, object({ token: str })), (b) => b.token), "");
