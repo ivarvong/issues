@@ -27,6 +27,7 @@ export type Route =
   | (Readonly<{ t: "comment_edit"; seq: number }> & IssueRef)
   | (Readonly<{ t: "comment_remove"; seq: number }> & IssueRef)
   | Readonly<{ t: "invalid_name" }>
+  | Readonly<{ t: "wrong_method"; allow: readonly string[] }>
   | Readonly<{ t: "unknown" }>;
 
 type Vars = Readonly<Record<string, string>>;
@@ -69,9 +70,11 @@ const capture = (pattern: string, path: string): Option<Vars> => {
 
 export const route = (method: string, path: string): Route => {
   const hits = somes(table.filter((row) => row.method === method).map((row) => map(capture(row.pattern, path), row.make)));
+  // A path that exists under other methods answers 405 with the methods it does accept.
+  const allow = table.filter((row) => capture(row.pattern, path).t === "some").map((row) => row.method);
   return getOr<Route>(
     map(head(hits), (made) => getOr<Route>(made, { t: "invalid_name" })),
-    { t: "unknown" },
+    allow.length > 0 ? { t: "wrong_method", allow } : { t: "unknown" },
   );
 };
 
@@ -132,6 +135,7 @@ export const need = (r: Route): Need => {
     case "comment_remove":
       return { op: "comment.remove", action: "write", resource: { t: "issue", ns: r.ns, key: r.key } };
     case "invalid_name":
+    case "wrong_method":
     case "unknown":
       return { op: "none", action: "read", resource: account };
   }

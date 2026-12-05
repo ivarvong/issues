@@ -5,7 +5,7 @@
 // the one IssueDO by name. Nothing here calls NamespaceDO or AccountConfigDO on an issue path.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, hexOf, int, intOf, json, maybe, object, oneOf, str, tri } from "../core/decode.ts";
+import { array, bool, hexOf, int, intOf, intText, json, object, oneOf, str } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
 import { cursorOf } from "../core/query.ts";
@@ -15,7 +15,10 @@ import type { Option } from "../core/option.ts";
 import { andThen, getOr, last, map, match, none, nullable, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import * as T from "../core/token.ts";
-import type { Outcome, Touched } from "../core/types.ts";
+import type { Outcome, Result, Touched } from "../core/types.ts";
+import { err, ok } from "../core/types.ts";
+import type { Refusal } from "./check.ts";
+import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
 import { bounded, within } from "../rpc.ts";
@@ -93,12 +96,14 @@ const failed = (o: Outcome, touched: Touched): Answer =>
 const unavailable = (touched: Touched): Answer => refuse(503, "unavailable", "the object did not answer in time", touched);
 
 const header = (c: Call, name: string): Option<string> => option(c.request.headers.get(name));
-const param = (c: Call, name: string): Option<string> => option(c.url.searchParams.get(name));
 const randomHex = (bytes: number): string => hexOf(crypto.getRandomValues(new Uint8Array(bytes)));
 const quoted = (revision: number): string => `"${revision}"`;
 // The edge may weaken an ETag (W/"1") when it compresses a response. Validators compare weakly.
 const strong = (etag: string): string => etag.replace(/^W\//, "");
-const sameTag = (c: Call, etag: string): boolean => etag !== "" && strong(getOr(header(c, "if-none-match"), "")) === strong(etag);
+const sameTag = (c: Call, etag: string): boolean => {
+  const sent = getOr(header(c, "if-none-match"), "").trim();
+  return etag !== "" && (sent === "*" || strong(sent) === strong(etag));
+};
 
 // Every write returns a random 128-bit read token: sent on the next list, it gives that list its own
 // cache key and its own fan-out (read-your-writes).
@@ -123,7 +128,8 @@ const issueStub = (c: Call, ns: Ns, key: Key) =>
   c.ctx.exports.IssueDO.getByName(names.issueName(c.acc, ns, key), within(P.LIMITS.rpc_entity_ms));
 const nsStub = (c: Call, ns: Ns) => c.ctx.exports.NamespaceDO.getByName(names.nsName(c.acc, ns), within(P.LIMITS.rpc_entity_ms));
 
-type Shown = Readonly<{ created_status: number; write: boolean; touched: Touched; attrs: Attrs }>;
+// `write`: a read, a write that changes what lists show (answers X-Indexed), or a write that does not.
+type Shown = Readonly<{ created_status: number; write: "read" | "listed" | "unlisted"; touched: Touched; attrs: Attrs }>;
 
 const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer =>
   match(answer, {
@@ -136,8 +142,8 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
         none: () => failed(r.outcome, touched),
         some: (live) => {
           const etag = quoted(live.sync.revision);
-          const unchanged = !shown.write && sameTag(c, etag);
-          const attrs: Attrs = shown.write
+          const unchanged = shown.write === "read" && sameTag(c, etag);
+          const attrs: Attrs = shown.write !== "read"
             ? { ...shown.attrs, indexed: r.indexed, ...match(r.index_lag_ms, { some: (ms) => ({ index_lag_ms: ms }), none: () => ({}) }) }
             : shown.attrs;
           return unchanged
@@ -145,7 +151,7 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
             : jsonOk(
                 r.created ? shown.created_status : 200,
                 live.data.t === "issue" ? issueJson(live) : namespaceJson(live),
-                { etag, ...(shown.write ? { "x-indexed": String(r.indexed), ...readToken() } : {}) },
+                { etag, ...(shown.write === "listed" ? { "x-indexed": String(r.indexed) } : {}), ...(shown.write === "read" ? {} : readToken()) },
                 "ok",
                 touched,
                 attrs,
@@ -169,24 +175,96 @@ const showComment = (answer: Option<CommentReply>, status: number, touched: Touc
 
 // ---- request bodies ----------------------------------------------------------------------------------------
 
-const bodyOf = async <T>(c: Call, d: Decoder<T>): Promise<Option<T>> => {
-  const text = await bounded(c.request.text(), P.LIMITS.rpc_entity_ms);
-  return andThen(andThen(text, json), d);
-};
+const bodyJson = async (c: Call): Promise<Option<unknown>> => andThen(await bounded(c.request.text(), P.LIMITS.rpc_entity_ms), json);
 
-const fits = (o: Option<string>, max: number): boolean => getOr(map(o, (s) => s.length <= max), true);
-const labelsFit = (o: Option<readonly string[]>): boolean =>
-  getOr(map(o, (ls) => ls.length <= LIMIT.labels && ls.every((l) => l.length >= 1 && l.length <= LIMIT.label)), true);
+// ---- the request contract (see entry/check.ts) ---------------------------------------------------------
+// Every body and query string is declared here. Nothing outside these declarations is read, and anything
+// outside them is refused by name.
 
-const createBody = object({ title: str, body: maybe(str), labels: maybe(array(str)), assignee: maybe(str), creator: maybe(str) });
-const patchBody = object({
-  title: maybe(str),
-  body: maybe(str),
-  state: maybe(oneOf(["open", "closed"])),
-  labels: maybe(array(str)),
-  assignee: tri(str),
+const invalid = (r: Refusal, touched: Touched = []): Answer =>
+  jsonOk(400, errorJson("invalid_request", r.message), {}, "400", touched, { "error.code": "invalid_request", "error.message": r.reason });
+
+const both = <A, B>(a: Result<A, Refusal>, b: Result<B, Refusal>): Result<readonly [A, B], Refusal> =>
+  a.t === "err" ? a : b.t === "err" ? b : ok([a.value, b.value] as const);
+
+const sized = (min: number, max: number) => (s: string): boolean => s.length >= min && chars(s) <= max;
+const person = sized(1, LIMIT.person);
+const RULE = {
+  title: `must be a string of 1 to ${LIMIT.title} characters that is not only spaces`,
+  body: "must be a string of at most 1,048,576 characters",
+  comment: "must be a string of 1 to 1,048,576 characters",
+  labels: `must be a list of at most ${LIMIT.labels} different strings, each 1 to ${LIMIT.label} characters`,
+  person: `must be a string of 1 to ${LIMIT.person} characters`,
+  state: 'must be "open" or "closed"',
+} as const;
+const titleOk = (s: string): boolean => s.trim() !== "" && chars(s) <= LIMIT.title;
+const bodyOk = (s: string): boolean => s.length <= LIMIT.body || chars(s) <= LIMIT.body;
+const labelsOk = (ls: readonly string[]): boolean =>
+  ls.length <= LIMIT.labels && new Set(ls).size === ls.length && ls.every(sized(1, LIMIT.label));
+
+const createSpec = fields({
+  title: required(str, RULE.title, titleOk),
+  body: optional(str, RULE.body, bodyOk),
+  labels: optional(array(str), RULE.labels, labelsOk),
+  assignee: orNull(str, `${RULE.person}, or null`, person),
+  creator: optional(str, RULE.person, person),
 });
-const commentBody = object({ body: str, author: maybe(str) });
+const patchSpec = fields({
+  title: optional(str, RULE.title, titleOk),
+  body: optional(str, RULE.body, bodyOk),
+  state: optional(oneOf(["open", "closed"]), RULE.state),
+  labels: optional(array(str), RULE.labels, labelsOk),
+  assignee: clearable(str, `${RULE.person}, or null to clear it`, person),
+});
+const commentSpec = fields({
+  body: required(str, RULE.comment, (s) => s !== "" && bodyOk(s)),
+  author: optional(str, RULE.person, person),
+});
+const commentEditSpec = fields({ body: required(str, RULE.comment, (s) => s !== "" && bodyOk(s)) });
+const nsPatchSpec = fields({
+  archived: optional(bool, "must be true or false"),
+  list_max_age_seconds: optional(int, `must be a whole number from 0 to ${P.LIMITS.list_max_age_cap_s}`, (n) => n >= 0 && n <= P.LIMITS.list_max_age_cap_s),
+});
+const MAX_TTL_S = 90 * 86_400;
+const mintSpec = fields({
+  acc: optional(str, "must be an account name"),
+  scope: required(str, 'must be "*", "{namespace}" or "{namespace}/{key}", in lower case'),
+  act: required(array(oneOf(T.ACTIONS)), `must be a non-empty list drawn from ${T.ACTIONS.join(", ")}`, (a) => a.length > 0),
+  ttl_seconds: required(int, "must be a whole number of seconds from 1 to 7,776,000 (90 days)", (n) => n >= 1 && n <= MAX_TTL_S),
+});
+const revokeSpec = fields({
+  tid: optional(str, "must be a token id"),
+  exp: optional(int, "must be that token's exp, a Unix time in seconds"),
+  before: optional(int, "must be a Unix time in seconds"),
+});
+const commentQuery = params({
+  after: optional(intText, "must be a whole number, 0 or more", (n) => n >= 0),
+  per_page: optional(intText, "must be a whole number from 1 to 100", (n) => n >= 1 && n <= 100),
+});
+const listQuery = (states: readonly string[]) =>
+  params({
+    state: optional(oneOf(states), `must be one of ${states.join(", ")}`),
+    labels: optional(str, `must be one label of 1 to ${LIMIT.label} characters`, sized(1, LIMIT.label)),
+    assignee: optional(str, RULE.person, person),
+    creator: optional(str, RULE.person, person),
+    since: optional(str, "must be an ISO 8601 timestamp such as 2026-12-05T18:00:00Z", (t) => Number.isFinite(Date.parse(t))),
+    sort: optional(oneOf(["created", "updated"]), 'must be "created" or "updated"'),
+    direction: optional(oneOf(["asc", "desc"]), 'must be "asc" or "desc"'),
+    per_page: optional(intText, "must be a whole number from 0 to 100", (n) => n >= 0 && n <= 100),
+    after: optional(str, "must be the cursor from a Link header", (a) => a.length <= 512),
+  });
+const noQuery = params({});
+
+// The Idempotency-Key header: required on creates, optional elsewhere, 1 to 128 characters when present.
+const idemKey = (c: Call, needed: boolean): Result<Option<string>, Refusal> => {
+  const h = header(c, "idempotency-key");
+  const fitsKey = getOr(map(h, (k) => k.length >= 1 && k.length <= LIMIT.idempotency_key), true);
+  return h.t === "none" && needed
+    ? err({ reason: "Idempotency-Key missing", message: "a create needs an Idempotency-Key header (1 to 128 characters)" })
+    : fitsKey
+      ? ok(h)
+      : err({ reason: "Idempotency-Key length", message: "the Idempotency-Key header must be 1 to 128 characters" });
+};
 
 // A request id makes a retried write a replay: the client's Idempotency-Key, or a fresh one.
 const opOf = (c: Call): string => getOr(header(c, "idempotency-key"), crypto.randomUUID());
@@ -219,20 +297,10 @@ const gate = async (c: Call, ns: Ns): Promise<Gate> => {
 // ---- issues ------------------------------------------------------------------------------------------
 
 const createIssue = async (c: Call, ns: Ns, given: Option<Readonly<{ key: Key; display_key: string }>>): Promise<Answer> => {
-  const idem = header(c, "idempotency-key");
-  const body = await bodyOf(c, createBody);
-  const valid =
-    idem.t === "some" &&
-    idem.value.length >= 1 &&
-    idem.value.length <= LIMIT.idempotency_key &&
-    body.t === "some" &&
-    body.value.title.length >= 1 &&
-    body.value.title.length <= LIMIT.title &&
-    fits(body.value.body, LIMIT.body) &&
-    labelsFit(body.value.labels) &&
-    fits(body.value.assignee, LIMIT.person) &&
-    fits(body.value.creator, LIMIT.person);
-  const gated: Gate = valid ? await gate(c, ns) : { t: "shut", answer: refuse(400, "invalid_request", "a create needs an Idempotency-Key header and a valid body") };
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, true)), createSpec(await bodyJson(c)));
+  const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
+  const idem = input.t === "ok" ? input.value[0][1] : none;
+  const body = input.t === "ok" ? some(input.value[1]) : none;
   const generated = given.t === "none" && idem.t === "some" ? await derivedUuid(`${c.acc}/${ns}/${idem.value}`) : "";
   const target = given.t === "some" ? given : map(names.key(generated), (key) => ({ key, display_key: generated }));
   return gated.t === "shut" || idem.t === "none" || body.t === "none" || target.t === "none"
@@ -257,83 +325,107 @@ const createIssue = async (c: Call, ns: Ns, given: Option<Readonly<{ key: Key; d
           }),
           P.LIMITS.rpc_entity_ms,
         );
-        return showEntity(c, answer, { created_status: 201, write: true, touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
+        return showEntity(c, answer, { created_status: 201, write: "listed", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
 };
 
-// If-Match carries the quoted revision the client last saw.
-const ifMatch = (c: Call): Option<Option<number>> =>
-  match(header(c, "if-match"), {
-    none: () => some(none),
-    some: (h) => map(intOf(strong(h).replaceAll('"', "")), (n) => some(n)),
-  });
+// If-Match carries the revision the client last saw: "3", W/"3" or 3. `*` means "whatever it is now".
+const ifMatch = (c: Call): Result<Option<number>, Refusal> => {
+  const h = getOr(map(header(c, "if-match"), (x) => x.trim()), "*");
+  const revision = intOf(strong(h).replaceAll('"', "").trim());
+  return h === "*"
+    ? ok(none)
+    : revision.t === "some"
+      ? ok(revision)
+      : err({ reason: "If-Match is not a revision", message: 'the If-Match header must be a revision such as "3", or *' });
+};
 
 const patchIssue = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
-  const body = await bodyOf(c, patchBody);
-  const if_revision = ifMatch(c);
-  const valid =
-    body.t === "some" &&
-    if_revision.t === "some" &&
-    fits(body.value.title, LIMIT.title) &&
-    getOr(map(body.value.title, (t) => t.length >= 1), true) &&
-    fits(body.value.body, LIMIT.body) &&
-    labelsFit(body.value.labels) &&
-    getOr(map(body.value.assignee, (a) => fits(a, LIMIT.person)), true);
-  const gated: Gate = valid ? await gate(c, ns) : { t: "shut", answer: refuse(400, "invalid_request", "invalid patch body or If-Match") };
-  return gated.t === "shut" || body.t === "none" || if_revision.t === "none"
-    ? gated.t === "shut"
-      ? gated.answer
-      : refuse(400, "invalid_request", "invalid patch")
-    : (async () => {
-        const change: IssueChange = { t: "issue", ...body.value };
+  const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(patchSpec(await bodyJson(c)), ifMatch(c)));
+  const empty = read.t === "ok" && Object.values(read.value[1][0]).every((f) => f.t === "none");
+  const input: typeof read = empty
+    ? err({ reason: "no fields", message: "give at least one field to change: title, body, state, labels, assignee" })
+    : read;
+  const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
+  return gated.t === "shut"
+    ? gated.answer
+    : input.t === "err"
+      ? invalid(input.error)
+      : (async () => {
+        const [body, if_revision] = input.value[1];
+        const change: IssueChange = { t: "issue", ...body };
         // A body-only patch sends no row, so it reads no pool record.
         const listed = [change.title, change.state, change.labels, change.assignee].some((f) => f.t === "some");
         const placed: Awaited<ReturnType<typeof place>> = listed ? await place(c, names.issuePool(c.acc, ns)) : { shards: [], attrs: {}, touched: [] };
-        const answer = await bounded(
-          issueStub(c, ns, key).patch({ op: opOf(c), if_revision: if_revision.value, change, shards: placed.shards }),
-          P.LIMITS.rpc_entity_ms,
-        );
-        return showEntity(c, answer, { created_status: 200, write: true, touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
+        const answer = await bounded(issueStub(c, ns, key).patch({ op: opOf(c), if_revision, change, shards: placed.shards }), P.LIMITS.rpc_entity_ms);
+        return showEntity(c, answer, { created_status: 200, write: listed ? "listed" : "unlisted", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
 };
 
+// Comment writes follow the namespace's gate like every other issue write: none in an archived namespace.
 const addComment = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
-  const body = await bodyOf(c, commentBody);
-  const valid = body.t === "some" && body.value.body.length <= LIMIT.body && fits(body.value.author, LIMIT.person);
-  const gated: Gate = valid ? await gate(c, ns) : { t: "shut", answer: refuse(400, "invalid_request", "invalid comment") };
-  return gated.t === "shut" || body.t === "none"
-    ? gated.t === "shut"
-      ? gated.answer
-      : refuse(400, "invalid_request", "invalid comment")
-    : showComment(
-        await bounded(
-          Promise.resolve(issueStub(c, ns, key).addComment({ op: opOf(c), author: getOr(body.value.author, c.tid), body: body.value.body })),
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentSpec(await bodyJson(c)));
+  const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
+  return gated.t === "shut"
+    ? gated.answer
+    : input.t === "err"
+      ? invalid(input.error)
+      : (async () => {
+        const body = input.value[1];
+        const answer = await bounded(
+          Promise.resolve(issueStub(c, ns, key).addComment({ op: opOf(c), author: getOr(body.author, c.tid), body: body.body })),
           P.LIMITS.rpc_entity_ms,
-        ),
-        201,
+        );
+        // A replay returns the comment that already exists: 200, not 201.
+        return showComment(answer, getOr(map(answer, (a) => a.replayed), false) ? 200 : 201, gated.touched);
+      })();
+};
+
+const editComment = async (c: Call, ns: Ns, key: Key, seq: number): Promise<Answer> => {
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentEditSpec(await bodyJson(c)));
+  const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
+  return gated.t === "shut"
+    ? gated.answer
+    : input.t === "err"
+      ? invalid(input.error)
+      : showComment(
+        await bounded(Promise.resolve(issueStub(c, ns, key).editComment({ op: opOf(c), seq, body: input.value[1].body })), P.LIMITS.rpc_entity_ms),
+        200,
         gated.touched,
       );
 };
 
-const editComment = async (c: Call, ns: Ns, key: Key, seq: number): Promise<Answer> => {
-  const body = await bodyOf(c, object({ body: str }));
-  return body.t === "some" && body.value.body.length <= LIMIT.body
-    ? showComment(
-        await bounded(Promise.resolve(issueStub(c, ns, key).editComment({ op: opOf(c), seq, body: body.value.body })), P.LIMITS.rpc_entity_ms),
-        200,
-        [],
-      )
-    : refuse(400, "invalid_request", "invalid comment");
+const removeComment = async (c: Call, ns: Ns, key: Key, seq: number): Promise<Answer> => {
+  const input = both(noQuery(c.url.searchParams), idemKey(c, false));
+  const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
+  return gated.t === "shut"
+    ? gated.answer
+    : showComment(await bounded(Promise.resolve(issueStub(c, ns, key).removeComment({ op: opOf(c), seq })), P.LIMITS.rpc_entity_ms), 204, gated.touched);
 };
 
+// Comments page by sequence number. One more than the page is read, so `Link: rel="next"` appears exactly
+// when there is a next page.
 const listComments = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
-  const after = getOr(andThen(param(c, "after"), intOf), 0);
-  const limit = Math.min(100, Math.max(1, getOr(andThen(param(c, "per_page"), intOf), 30)));
-  const answer = await bounded(Promise.resolve(issueStub(c, ns, key).listComments({ after, limit })), P.LIMITS.rpc_entity_ms);
-  return match(answer, {
-    none: () => unavailable([]),
-    some: (r) => (r.outcome === "ok" ? jsonOk(200, { items: r.comments.map(commentJson) }, {}, "ok", r.touched, {}) : failed(r.outcome, r.touched)),
-  });
+  const q = commentQuery(c.url.searchParams);
+  return q.t === "err"
+    ? invalid(q.error)
+    : (async () => {
+        const limit = getOr(q.value.per_page, 30);
+        const answer = await bounded(
+          Promise.resolve(issueStub(c, ns, key).listComments({ after: getOr(q.value.after, 0), limit: limit + 1 })),
+          P.LIMITS.rpc_entity_ms,
+        );
+        return match(answer, {
+          none: () => unavailable([]),
+          some: (r) => {
+            const page = r.comments.slice(0, limit);
+            const next = new URL(c.url);
+            next.searchParams.set("after", String(getOr(map(last(page), (x) => x.seq), 0)));
+            const link: Headers_ = r.comments.length > limit ? { link: `<${next.toString()}>; rel="next"` } : {};
+            return r.outcome === "ok" ? jsonOk(200, { items: page.map(commentJson) }, link, "ok", r.touched, {}) : failed(r.outcome, r.touched);
+          },
+        });
+      })();
 };
 
 // ---- lists -------------------------------------------------------------------------------------------
@@ -341,41 +433,34 @@ const listComments = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
 const seg = (o: Option<string>): string => encodeURIComponent(getOr(o, "-"));
 
 // The canonical list path. It is the whole cache key, so every parameter has exactly one spelling.
-const listPath = (c: Call, pool: string, default_state: Option<string>, max_age: number): Option<string> => {
-  const state = getOr(param(c, "state"), getOr(default_state, "all"));
-  const order = oneOf(["created", "updated"])(getOr(param(c, "sort"), "created"));
-  const dir = oneOf(["asc", "desc"])(getOr(param(c, "direction"), "desc"));
-  const per_page = intOf(getOr(param(c, "per_page"), "30"));
-  const since = map(param(c, "since"), (s) => Date.parse(s));
-  const after = param(c, "after");
-  const token = andThen(header(c, "x-read-token"), (t) => (/^[0-9a-f]{1,64}$/.test(t) ? some(t) : none));
-  const valid =
-    order.t === "some" &&
-    dir.t === "some" &&
-    per_page.t === "some" &&
-    per_page.value >= 0 &&
-    per_page.value <= 100 &&
-    getOr(map(since, (ms) => Number.isFinite(ms)), true) &&
-    getOr(map(after, (a) => decodeCursor(a).t === "some"), true);
-  return valid
-    ? some(
-        [
-          "/list",
-          encodeURIComponent(pool),
-          order.value,
-          dir.value,
-          seg(state === "all" ? none : some(state)),
-          seg(param(c, "labels")),
-          seg(param(c, "assignee")),
-          seg(param(c, "creator")),
-          seg(map(since, String)),
-          String(per_page.value),
-          seg(after),
-          seg(token),
-          String(max_age),
-        ].join("/"),
-      )
-    : none;
+// `filter` names the query without its page (pool, order, filters): a cursor is valid only for the filter that
+// produced it. `page` names the exact request: the ETag carries it, so an ETag from one query never matches another.
+type Listing = Readonly<{ path: string; filter: string; page: string }>;
+const listing = async (c: Call, pool: string, states: readonly string[], default_state: string, max_age: number): Promise<Result<Listing, Refusal>> => {
+  const q = listQuery(states)(c.url.searchParams);
+  const sent = header(c, "x-read-token");
+  const token = andThen(sent, (t) => (/^[0-9a-f]{1,64}$/.test(t) ? some(t) : none));
+  return q.t === "err"
+    ? q
+    : sent.t === "some" && token.t === "none"
+      ? err({ reason: "X-Read-Token malformed", message: "the X-Read-Token header must be the value a write returned in X-Read-Token" })
+      : (async (): Promise<Result<Listing, Refusal>> => {
+          const v = q.value;
+          const state = getOr(v.state, default_state);
+          const order = getOr(v.sort, "created");
+          const dir = getOr(v.direction, "desc");
+          const since = map(v.since, (t) => String(Date.parse(t)));
+          const parts = [encodeURIComponent(pool), order, dir, seg(state === "all" ? none : some(state)), seg(v.labels), seg(v.assignee), seg(v.creator), seg(since)];
+          const filter = (await sha256Hex(parts.join("/"))).slice(0, 8);
+          // A cursor is `<filter>.<position>`: refused when it came from another query.
+          const cursor = map(v.after, (a) => a.split("."));
+          const position = andThen(cursor, (p) => (p.length === 2 && p[0] === filter ? option(p[1]) : none));
+          const per_page = String(getOr(v.per_page, 30));
+          const page = (await sha256Hex([...parts, per_page, getOr(position, "")].join("/"))).slice(0, 8);
+          return v.after.t === "some" && getOr(map(position, (x) => decodeCursor(x).t === "none"), true)
+            ? err({ reason: "cursor from another query", message: "`after` must be the cursor from the Link header of this same query" })
+            : ok({ path: ["/list", ...parts, per_page, seg(position), seg(token), String(max_age)].join("/"), filter, page });
+        })();
 };
 
 const CACHED = ["HIT", "STALE", "UPDATING"];
@@ -390,57 +475,63 @@ const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "ns", "s
 //     staleness inside a stated bound, too short adds load to a system that is already failing;
 //   - a client that needs its own write still gets it: a list sent with X-Read-Token has its own cache entry.
 // Lists of namespaces have no namespace record to read and use 0.
-const list = async (c: Call, pool: string, default_state: Option<string>, of: Option<Ns>): Promise<Answer> => {
+const list = async (c: Call, pool: string, states: readonly string[], default_state: string, of: Option<Ns>): Promise<Answer> => {
   const view = of.t === "some" ? some(await readNamespace(c.ctx, c.acc, of.value, c.now)) : none;
   const max_age = getOr(map(view, (v) => v.value.list_max_age), 0);
-  const path = listPath(c, pool, default_state, max_age);
+  const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
+  const made = await listing(c, pool, states, default_state, max_age);
   // Called through ctx.exports with no Authorization header, so Workers Cache can serve and coalesce it.
-  const res = path.t === "some" ? await bounded(c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${path.value}`)), P.LIMITS.list_ms) : none;
+  const res = made.t === "ok" && !missing ? await bounded(c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), P.LIMITS.list_ms) : none;
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.list_ms) : none;
-  return path.t === "none"
-    ? refuse(400, "invalid_request", "invalid list parameter")
-    : res.t === "none" || text.t === "none"
-      ? refuse(503, "list_unavailable", "the list could not be completed")
-      : (() => {
-          const h = (name: string): string => getOr(option(res.value.headers.get(name)), "");
-          const cache = h("cf-cache-status");
-          const touched = CACHED.includes(cache) ? [] : getOr(andThen(json(h("x-touched")), touchedOf), []);
-          const stats = getOr(andThen(json(h("x-list")), object({ k: int, pool_version: int })), { k: 0, pool_version: 0 });
-          const attrs: Attrs = {
-            "cache.status": cache === "" ? "NONE" : cache,
-            "pool.k": stats.k,
-            "pool.version": stats.pool_version,
-            "list.max_age": max_age,
-            "list.degraded": getOr(map(view, (v) => v.value.status === "unknown"), false),
-          };
-          const next = new URL(c.url);
-          next.searchParams.set("after", h("x-next"));
-          const etag = h("etag");
-          return res.value.status !== 200
-            ? { ...refuse(503, "list_unavailable", "the list could not be completed", touched), attrs }
-            : sameTag(c, etag)
-              ? { status: 304, body: none, headers: { etag }, outcome: "ok", touched, attrs }
-              : {
-                  status: 200,
-                  body: some(text.value),
-                  headers: {
-                    "content-type": "application/json",
-                    etag,
-                    ...(h("x-next") === "" ? {} : { link: `<${next.toString()}>; rel="next"` }),
-                  },
-                  outcome: "ok",
-                  touched,
-                  attrs,
-                };
-        })();
+  return made.t === "err"
+    ? invalid(made.error)
+    : missing
+      ? failed("not_found", getOr(map(view, (v) => v.touched), []))
+      : res.t === "none" || text.t === "none"
+        ? refuse(503, "list_unavailable", "the list could not be completed")
+        : (() => {
+            const h = (name: string): string => getOr(option(res.value.headers.get(name)), "");
+            const cache = h("cf-cache-status");
+            const touched = CACHED.includes(cache) ? [] : getOr(andThen(json(h("x-touched")), touchedOf), []);
+            const stats = getOr(andThen(json(h("x-list")), object({ k: int, pool_version: int })), { k: 0, pool_version: 0 });
+            const attrs: Attrs = {
+              "cache.status": cache === "" ? "NONE" : cache,
+              "pool.k": stats.k,
+              "pool.version": stats.pool_version,
+              "list.max_age": max_age,
+              "list.degraded": getOr(map(view, (v) => v.value.status === "unknown"), false),
+            };
+            const next = new URL(c.url);
+            next.searchParams.set("after", `${made.value.filter}.${h("x-next")}`);
+            // The index's state, then the exact query: equal ETags mean equal bodies.
+            const etag = `"${strong(h("etag")).replaceAll('"', "")}.${made.value.page}"`;
+            return res.value.status !== 200
+              ? { ...refuse(503, "list_unavailable", "the list could not be completed", touched), attrs }
+              : sameTag(c, etag)
+                ? { status: 304, body: none, headers: { etag }, outcome: "ok", touched, attrs }
+                : {
+                    status: 200,
+                    body: some(text.value),
+                    headers: {
+                      "content-type": "application/json",
+                      etag,
+                      ...(h("x-next") === "" ? {} : { link: `<${next.toString()}>; rel="next"` }),
+                    },
+                    outcome: "ok",
+                    touched,
+                    attrs,
+                  };
+          })();
 };
 
 // ---- namespaces --------------------------------------------------------------------------------------
 
 const createNamespace = async (c: Call, ns: Ns, display_name: string): Promise<Answer> => {
-  const idem = header(c, "idempotency-key");
-  return idem.t === "some" && idem.value.length >= 1 && idem.value.length <= LIMIT.idempotency_key
-    ? (async () => {
+  const input = both(noQuery(c.url.searchParams), idemKey(c, true));
+  const idem = input.t === "ok" ? input.value[1] : none;
+  return input.t === "err" || idem.t === "none"
+    ? invalid(input.t === "err" ? input.error : { reason: "Idempotency-Key missing", message: "a create needs an Idempotency-Key header (1 to 128 characters)" })
+    : (async () => {
         const placed = await place(c, names.nsPool(c.acc));
         const answer = await bounded(
           nsStub(c, ns).create({ acc: c.acc, ns, display_name, create_token: idem.value, creator: c.tid, shards: placed.shards }),
@@ -448,26 +539,21 @@ const createNamespace = async (c: Call, ns: Ns, display_name: string): Promise<A
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
         map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.acc, ns, { status: "active", list_max_age: 0 }, c.now) : none));
-        return showEntity(c, answer, { created_status: 201, write: true, touched: placed.touched, attrs: placed.attrs });
-      })()
-    : refuse(400, "invalid_request", "a create needs an Idempotency-Key header");
+        return showEntity(c, answer, { created_status: 201, write: "listed", touched: placed.touched, attrs: placed.attrs });
+      })();
 };
 
 const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
-  const body = await bodyOf(c, object({ archived: maybe(bool), list_max_age_seconds: maybe(int) }));
-  const if_revision = ifMatch(c);
-  const age_ok = getOr(map(andThen(body, (b) => b.list_max_age_seconds), (s) => s >= 0 && s <= P.LIMITS.list_max_age_cap_s), true);
-  return body.t === "some" && if_revision.t === "some" && age_ok
-    ? (async () => {
+  const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(nsPatchSpec(await bodyJson(c)), ifMatch(c)));
+  const empty = read.t === "ok" && Object.values(read.value[1][0]).every((f) => f.t === "none");
+  const input: typeof read = empty ? err({ reason: "no fields", message: "give at least one field to change: archived, list_max_age_seconds" }) : read;
+  return input.t === "err"
+    ? invalid(input.error)
+    : (async () => {
+        const [body, if_revision] = input.value[1];
         const placed = await place(c, names.nsPool(c.acc));
         const answer = await bounded(
-          nsStub(c, ns).patch({
-            op: opOf(c),
-            if_revision: if_revision.value,
-            archived: body.value.archived,
-            list_max_age: body.value.list_max_age_seconds,
-            shards: placed.shards,
-          }),
+          nsStub(c, ns).patch({ op: opOf(c), if_revision, archived: body.archived, list_max_age: body.list_max_age_seconds, shards: placed.shards }),
           P.LIMITS.rpc_entity_ms,
         );
         map(
@@ -477,73 +563,80 @@ const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
               ? noteNamespace(c.acc, ns, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age }, c.now)
               : none,
         );
-        return showEntity(c, answer, { created_status: 200, write: true, touched: placed.touched, attrs: placed.attrs });
-      })()
-    : refuse(400, "invalid_request", "invalid patch body or If-Match");
+        return showEntity(c, answer, { created_status: 200, write: body.archived.t === "some" ? "listed" : "unlisted", touched: placed.touched, attrs: placed.attrs });
+      })();
 };
 
 // ---- tokens ------------------------------------------------------------------------------------------
 
-const mintBody = object({ acc: maybe(str), scope: str, act: array(oneOf(T.ACTIONS)), ttl_seconds: int });
-
-// Minting writes nothing and touches nothing.
+// Minting writes nothing and touches nothing. Authority is judged here, on the decoded request: a token may
+// mint within its own scope, whatever that scope is.
 const mintToken = async (env: Cloudflare.Env, request: Request, principal: Principal, now: number): Promise<Answer> => {
   const text = await bounded(request.text(), P.LIMITS.rpc_entity_ms);
-  const body = andThen(andThen(text, json), mintBody);
+  const body = both(noQuery(new URL(request.url).searchParams), mintSpec(andThen(text, json)));
   const minter: T.Minter = principal.t === "magic" ? { t: "magic" } : { t: "token", claims: principal.claims };
-  const minted = map(body, (b) => T.mint(minter, b, { now_s: Math.floor(now / 1000), tid: crypto.randomUUID() }));
+  const lacking = body.t === "ok" && principal.t === "magic" && body.value[1].acc.t === "none";
+  const minted =
+    body.t === "ok" && !lacking
+      ? some(T.mint(minter, { ...body.value[1], act: [...new Set(body.value[1].act)] }, { now_s: Math.floor(now / 1000), tid: crypto.randomUUID() }))
+      : none;
   const token = minted.t === "some" && minted.value.t === "ok" ? await sign(env, KID, minted.value.value) : none;
-  return minted.t === "none"
-    ? refuse(400, "invalid_request", "invalid mint body")
-    : minted.value.t === "err"
-      ? minted.value.error === "invalid"
-        ? refuse(400, "invalid_request", "invalid scope, actions, account or lifetime")
-        : insufficient("a token cannot mint more than it holds")
-      : token.t === "none"
-        ? refuse(503, "unavailable", "signing key unavailable")
-        : jsonOk(
-            201,
-            { token: token.value, tid: minted.value.value.tid, acc: minted.value.value.acc, scope: minted.value.value.scope, act: minted.value.value.act, exp: minted.value.value.exp },
-            { "cache-control": "no-store" }, // a response that carries a credential is never stored
-            "ok",
-            [],
-            { "minted.tid": minted.value.value.tid, "minted.acc": minted.value.value.acc, "minted.scope": minted.value.value.scope },
-          );
+  return body.t === "err"
+    ? invalid(body.error)
+    : minted.t === "none"
+      ? invalid({ reason: "acc required", message: "`acc` is required with an operator token: the name of the account to mint for" })
+      : minted.value.t === "err"
+        ? minted.value.error === "invalid"
+          ? invalid({ reason: "scope or acc malformed", message: '`scope` must be "*", "{namespace}" or "{namespace}/{key}" in lower case, and `acc` a lower-case name' })
+          : insufficient("a token cannot mint more than it holds: it needs the mint action, and the new token must stay in its account and scope, use only its actions, and expire no later")
+        : token.t === "none"
+          ? refuse(503, "unavailable", "signing key unavailable")
+          : jsonOk(
+              201,
+              { token: token.value, tid: minted.value.value.tid, acc: minted.value.value.acc, scope: minted.value.value.scope, act: minted.value.value.act, exp: minted.value.value.exp },
+              { "cache-control": "no-store" }, // a response that carries a credential is never stored
+              "ok",
+              [],
+              { "minted.tid": minted.value.value.tid, "minted.acc": minted.value.value.acc, "minted.scope": minted.value.value.scope },
+            );
 };
 
-const revokeBody = object({ tid: maybe(str), exp: maybe(int), before: maybe(int) });
-
 const revokeToken = async (c: Call): Promise<Answer> => {
-  const body = await bodyOf(c, revokeBody);
+  const body = both(noQuery(c.url.searchParams), revokeSpec(await bodyJson(c)));
   const config = c.ctx.exports.AccountConfigDO.getByName(names.accountName(c.acc), within(P.LIMITS.rpc_config_ms));
-  const revoke = andThen(body, (b): Option<Revoke> =>
-    b.tid.t === "some" && b.exp.t === "some"
-      ? some({ t: "token", tid: b.tid.value, exp: b.exp.value })
-      : b.before.t === "some"
-        ? some({ t: "before", before: b.before.value })
-        : none,
-  );
+  // Exactly one form: {tid, exp} for one token, or {before} for every token issued earlier.
+  const revoke: Option<Revoke> =
+    body.t === "err"
+      ? none
+      : ((b): Option<Revoke> =>
+          b.tid.t === "some" && b.exp.t === "some" && b.before.t === "none"
+            ? some({ t: "token", tid: b.tid.value, exp: b.exp.value })
+            : b.before.t === "some" && b.tid.t === "none" && b.exp.t === "none"
+              ? some({ t: "before", before: b.before.value })
+              : none)(body.value[1]);
   const answer = revoke.t === "some" ? await bounded(Promise.resolve(config.revoke(revoke.value)), P.LIMITS.rpc_config_ms) : none;
-  return revoke.t === "none"
-    ? refuse(400, "invalid_request", "give {tid, exp} or {before}")
-    : match(answer, {
-        none: () => unavailable([]),
-        some: (r) => {
-          noteRevocations(c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
-          return jsonOk(200, { revoked_before: r.revoked_before, revoked: r.revoked.length }, {}, "ok", r.touched, {});
-        },
-      });
+  return body.t === "err"
+    ? invalid(body.error)
+    : revoke.t === "none"
+      ? invalid({ reason: "revoke form", message: "give either {tid, exp} to revoke one token or {before} to revoke every token issued before that time, not both" })
+      : match(answer, {
+          none: () => unavailable([]),
+          some: (r) => {
+            noteRevocations(c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
+            return jsonOk(200, { revoked_before: r.revoked_before, revoked: r.revoked.length }, {}, "ok", r.touched, {});
+          },
+        });
 };
 
 // ---- dispatch ----------------------------------------------------------------------------------------
 
-const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_name" | "unknown" }>): Promise<Answer> => {
-  const read: Shown = { created_status: 200, write: false, touched: [], attrs: {} };
+const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_name" | "unknown" | "wrong_method" }>): Promise<Answer> => {
+  const read: Shown = { created_status: 200, write: "read", touched: [], attrs: {} };
   switch (r.t) {
     case "token_revoke":
       return revokeToken(c);
     case "ns_list":
-      return list(c, names.nsPool(c.acc), none, none);
+      return list(c, names.nsPool(c.acc), ["active", "archived", "all"], "all", none);
     case "ns_create":
       return createNamespace(c, r.ns, r.display_name);
     case "ns_get":
@@ -553,7 +646,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "ns_audit":
       return audit(c, r.ns);
     case "issue_list":
-      return list(c, names.issuePool(c.acc, r.ns), some("open"), some(r.ns));
+      return list(c, names.issuePool(c.acc, r.ns), ["open", "closed", "all"], "open", some(r.ns));
     case "issue_post":
       return createIssue(c, r.ns, none);
     case "issue_put":
@@ -569,11 +662,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "comment_edit":
       return editComment(c, r.ns, r.key, r.seq);
     case "comment_remove":
-      return showComment(
-        await bounded(Promise.resolve(issueStub(c, r.ns, r.key).removeComment({ op: opOf(c), seq: r.seq })), P.LIMITS.rpc_entity_ms),
-        204,
-        [],
-      );
+      return removeComment(c, r.ns, r.key, r.seq);
   }
 };
 
@@ -661,17 +750,12 @@ const REALM = 'Bearer realm="issues"';
 const challenge = (a: Answer, value: string): Answer => ({ ...a, headers: { ...a.headers, "www-authenticate": value } });
 const insufficient = (message: string): Answer => challenge(refuse(403, "forbidden", message), `${REALM}, error="insufficient_scope"`);
 
-const PARAMS: readonly string[] = ["state", "labels", "assignee", "creator", "since", "sort", "direction", "per_page", "after", "shard", "limit"];
+type Known = Exclude<Route, { t: "invalid_name" | "unknown" | "wrong_method" }>;
 
-type Known = Exclude<Route, { t: "invalid_name" | "unknown" }>;
-
-const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Known, ok: Extract<Authn, { t: "ok" }>, now: number): Promise<Handled> => {
+const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Known, authn: Extract<Authn, { t: "ok" }>, now: number): Promise<Handled> => {
   const n = need(r);
-  // Query parameters the service does not read are ignored today. Count them, so a client whose filter is
-  // silently doing nothing shows up in telemetry. A count only: parameter names are client text.
-  const ignored = [...new URL(request.url).searchParams.keys()].filter((k) => !PARAMS.includes(k)).length;
-  const base: Attrs = { op: n.op, "params.ignored": ignored };
-  const principal = ok.principal;
+  const base: Attrs = { op: n.op };
+  const principal = authn.principal;
   switch (principal.t) {
     case "magic":
       // A magic token mints. It has no account, so it does nothing else.
@@ -680,11 +764,13 @@ const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Kn
         : { answer: insufficient("a magic token only mints tokens"), attrs: base };
     case "token": {
       const attrs: Attrs = { ...base, acc: principal.acc, "token.tid": principal.claims.tid, ...(n.resource.t === "account" ? {} : { ns: n.resource.ns }) };
-      const c: Call = { ctx, env, request, url: new URL(request.url), now, acc: principal.acc, tid: principal.claims.tid, touched: ok.touched };
-      return !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
-        ? { answer: insufficient("the token does not allow this"), attrs }
-        : r.t === "token_mint"
-          ? { answer: await mintToken(env, request, principal, now), attrs }
+      const c: Call = { ctx, env, request, url: new URL(request.url), now, acc: principal.acc, tid: principal.claims.tid, touched: authn.touched };
+      // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
+      // one namespace may mint inside that namespace.
+      return r.t === "token_mint"
+        ? { answer: await mintToken(env, request, principal, now), attrs }
+        : !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
+          ? { answer: insufficient("the token does not allow this"), attrs }
           : { answer: withAuth(await serve(c, r), c.touched), attrs };
     }
   }
@@ -713,7 +799,12 @@ export const handle = (ctx: Ctx, env: Cloudflare.Env, request: Request): Promise
   const r = route(request.method, new URL(request.url).pathname);
   return r.t === "unknown"
     ? Promise.resolve({ answer: refuse(404, "not_found", "no such endpoint"), attrs: { op: "none" } })
-    : r.t === "invalid_name"
+    : r.t === "wrong_method"
+      ? Promise.resolve({
+          answer: { ...refuse(405, "method_not_allowed", `this path accepts ${r.allow.join(", ")}`), headers: { "content-type": "application/json", allow: r.allow.join(", ") } },
+          attrs: { op: "none" },
+        })
+      : r.t === "invalid_name"
       ? Promise.resolve({ answer: refuse(400, "invalid_name", "names use A-Z a-z 0-9 . _ - only"), attrs: { op: "none" } })
       : authenticated(ctx, env, request, r, Date.now());
 };
@@ -724,7 +815,8 @@ export default class Gateway extends WorkerEntrypoint {
     annotate("gateway", { ...attrs, ...answer.attrs, outcome: answer.outcome, status: answer.status, ...touchCounts(answer.touched) });
     return new Response(nullable(answer.body), {
       status: answer.status,
-      headers: { ...answer.headers, ...(this.env.MODE === "test" ? { "x-touched": JSON.stringify(answer.touched) } : {}) },
+      // Responses are per token: never stored by a shared cache, and revalidated (ETag) by a private one.
+      headers: { "cache-control": "private, no-cache", ...answer.headers, ...(this.env.MODE === "test" ? { "x-touched": JSON.stringify(answer.touched) } : {}) },
     });
   }
 

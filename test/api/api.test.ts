@@ -1,6 +1,6 @@
 // API behaviour of the real Worker in workerd, following bin/smoke.ts. One namespace per test.
 import { expect, test } from "vitest";
-import { array, int, object, str } from "../../src/core/decode.ts";
+import { array, int, json, object, str } from "../../src/core/decode.ts";
 import { getOr, map, none, some } from "../../src/core/option.ts";
 import { call, errorCode, get, header, mint, narrow, read, send, world } from "../support/client.ts";
 
@@ -141,4 +141,93 @@ test("a patch replayed with an earlier key changes nothing", async () => {
   }, Promise.resolve([]));
   expect(replays).toEqual([200, 200, 200]);
   expect(map(read(await get(w.token, path), issue), (i) => [i.title, i.revision])).toEqual(some(["C", 4]));
+});
+
+// ---- the contract (customer report, GitHub #6): nothing is silently ignored, and a refusal names its cause ----
+
+const message = (got: Awaited<ReturnType<typeof get>>): string => getOr(map(read(got, object({ error: object({ message: str }) })), (b) => b.error.message), "");
+const items = object({ items: array(object({ key: str })) });
+const keysOf = (got: Awaited<ReturnType<typeof get>>): readonly string[] => getOr(map(read(got, items), (b) => b.items.map((i) => i.key)), []);
+
+test("an unknown parameter or field is refused by name; a bad field names itself", async () => {
+  const w = await world("api-strict");
+  const typo = await get(w.token, `${w.ns}/issues?label=bug`);
+  expect([typo.status, message(typo).includes("`label`")]).toEqual([400, true]);
+  expect((await get(w.token, `${w.ns}/issues?state=bogus`)).status).toBe(400);
+  expect((await get(w.token, `${w.ns}/issues?labels=a&labels=b`)).status).toBe(400);
+  const field = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "x", state: "closed" }, idem("a"));
+  expect([field.status, message(field).includes("`state`")]).toEqual([400, true]);
+  const long = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "x".repeat(257) }, idem("a"));
+  expect([long.status, message(long).startsWith("`title`")]).toEqual([400, true]);
+  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "   " }, idem("a"))).status).toBe(400);
+  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "x", labels: ["a", "a"] }, idem("a"))).status).toBe(400);
+  // Characters are code points: 256 emoji fit, 257 do not.
+  expect((await send(w.token, "PUT", `${w.ns}/issues/emoji`, { title: "🙂".repeat(256) }, idem("e"))).status).toBe(201);
+  expect((await send(w.token, "PUT", `${w.ns}/issues/emoji2`, { title: "🙂".repeat(257) }, idem("e"))).status).toBe(400);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, {})).status).toBe(400);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, getOr(json('{"body":null}'), {}))).status).toBe(400);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { title: "t" }, { "idempotency-key": "k".repeat(129) })).status).toBe(400);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { title: "t" }, { "if-match": "*" })).status).toBe(200);
+  // null clears the assignee; a body-only patch changes nothing listed, so it carries no X-Indexed.
+  await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { assignee: "sam" });
+  const cleared = await send(w.token, "PATCH", `${w.ns}/issues/emoji`, getOr(json('{"assignee":null}'), {}));
+  expect(JSON.stringify(cleared.body).includes('"assignee":null')).toBe(true);
+  expect(header(await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { body: "b" }), "x-indexed")).toBe("");
+});
+
+test("equal list ETags mean equal bodies; a cursor belongs to its query", async () => {
+  const w = await world("api-etag");
+  await send(w.token, "PUT", `${w.ns}/issues/one`, { title: "one" }, idem("1"));
+  await send(w.token, "PUT", `${w.ns}/issues/two`, { title: "two" }, idem("2"));
+  const closed = await send(w.token, "PATCH", `${w.ns}/issues/two`, { state: "closed" });
+  const fresh = { "x-read-token": header(closed, "x-read-token") };
+  const all = await get(w.token, `${w.ns}/issues?state=all`, fresh);
+  const open = await get(w.token, `${w.ns}/issues?state=open`, fresh);
+  expect([keysOf(all).length, keysOf(open).length]).toEqual([2, 1]);
+  expect(header(all, "etag")).not.toBe(header(open, "etag"));
+  expect((await get(w.token, `${w.ns}/issues?state=open`, { ...fresh, "if-none-match": header(all, "etag") })).status).toBe(200);
+  expect((await get(w.token, `${w.ns}/issues?state=all`, { ...fresh, "if-none-match": header(all, "etag") })).status).toBe(304);
+  const page = await get(w.token, `${w.ns}/issues?state=all&per_page=1`, fresh);
+  const next = new URL(getOr(map(some(header(page, "link")), (l) => l.slice(1, l.indexOf(">"))), ""));
+  expect((await get(w.token, `${next.pathname}${next.search}`, fresh)).status).toBe(200);
+  next.searchParams.set("state", "closed");
+  expect((await get(w.token, `${next.pathname}${next.search}`, fresh)).status).toBe(400);
+  expect((await get(w.token, "/v1/namespaces/api-etag-missing/issues")).status).toBe(404);
+});
+
+test("comments: a replayed add is 200 with the same comment; pages follow Link; archived namespaces refuse edits", async () => {
+  const w = await world("api-comments2");
+  const path = `${w.ns}/issues/c/comments`;
+  await send(w.token, "PUT", `${w.ns}/issues/c`, { title: "c" }, idem("c"));
+  const seq = object({ seq: int });
+  const first = await send(w.token, "POST", path, { body: "one" }, idem("k1"));
+  await send(w.token, "POST", path, { body: "two" }, idem("k2"));
+  await send(w.token, "POST", path, { body: "three" }, idem("k3"));
+  const replay = await send(w.token, "POST", path, { body: "one" }, idem("k1"));
+  expect([first.status, replay.status, read(replay, seq)]).toEqual([201, 200, read(first, seq)]);
+  expect((await send(w.token, "POST", path, { body: "" })).status).toBe(400);
+  const page1 = await get(w.token, `${path}?per_page=2`);
+  expect(header(page1, "link").includes('rel="next"')).toBe(true);
+  const next = new URL(header(page1, "link").slice(1, header(page1, "link").indexOf(">")));
+  const page2 = await get(w.token, `${next.pathname}${next.search}`);
+  expect([getOr(map(read(page2, object({ items: array(seq) })), (b) => b.items.length), 0), header(page2, "link")]).toEqual([1, ""]);
+  expect((await get(w.token, `${path}?per_page=0`)).status).toBe(400);
+  expect((await get(w.token, `${path}?sort=x`)).status).toBe(400);
+});
+
+test("a scoped token with mint can mint inside its scope and nowhere else; wrong methods are 405", async () => {
+  const w = await world("api-mint2");
+  const scope = w.ns.split("/").slice(-1).join("");
+  const parent = await narrow(w.token, scope, ["read", "mint"]);
+  const child = await send(parent, "POST", "/v1/tokens", { scope: `${scope}/one`, act: ["read"], ttl_seconds: 60 });
+  expect(child.status).toBe(201);
+  expect((await send(parent, "POST", "/v1/tokens", { scope: "*", act: ["read"], ttl_seconds: 60 })).status).toBe(403);
+  expect((await send(parent, "POST", "/v1/tokens", { scope, act: ["write"], ttl_seconds: 60 })).status).toBe(403);
+  const noMint = await narrow(w.token, scope, ["read"]);
+  expect((await send(noMint, "POST", "/v1/tokens", { scope, act: ["read"], ttl_seconds: 60 })).status).toBe(403);
+  const bad = await send(w.token, "POST", "/v1/tokens", { scope, act: ["read"], ttl_seconds: 0 });
+  expect([bad.status, message(bad).startsWith("`ttl_seconds`")]).toEqual([400, true]);
+  const wrong = await call(w.token, "DELETE", `${w.ns}/issues/x`, none, {});
+  expect([wrong.status, header(wrong, "allow")]).toEqual([405, "PUT, GET, PATCH"]);
+  expect((await send(w.token, "POST", "/v1/tokens/revoke", { tid: "t", exp: 1, before: 1 })).status).toBe(400);
 });

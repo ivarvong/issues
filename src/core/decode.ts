@@ -94,3 +94,12 @@ export const tri =
 export const bytesOf = (binary: string): Uint8Array<ArrayBuffer> => Uint8Array.from(binary, (c) => c.charCodeAt(0));
 export const binaryOf = (bytes: Uint8Array): string => Array.from(bytes, (b) => String.fromCharCode(b)).join("");
 export const hexOf = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
+// What a JSON object's field holds: nothing, null, or a value. PATCH and strict bodies tell the three apart.
+export type Slot = Readonly<{ t: "missing" }> | Readonly<{ t: "null" }> | Readonly<{ t: "value"; value: unknown }>;
+export const slot = (u: unknown): Slot => (u === undefined ? { t: "missing" } : u === null ? { t: "null" } : { t: "value", value: u });
+export const anything: Decoder<unknown> = (u) => (u === undefined ? none : some(u));
+// An integer written as text (a query parameter).
+export const intText: Decoder<number> = (u) => andThen(str(u), intOf);
+// The slot a record holds under a key. Unlike `lookup`, a stored null stays a null.
+export const slotAt = (m: Readonly<Record<string, unknown>>, k: string): Slot => (Object.hasOwn(m, k) ? slot(m[k]) : { t: "missing" });

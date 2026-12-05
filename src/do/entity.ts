@@ -23,7 +23,7 @@ export type EntityReply = Readonly<{
   pool_version: number; // the newest pool version a shard echoed during this request (0: none heard)
   touched: Touched;
 }>;
-export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; touched: Touched }>;
+export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; replayed: boolean; touched: Touched }>;
 export type CommentsReply = Readonly<{ outcome: Outcome; comments: readonly E.Comment[]; touched: Touched }>;
 
 // What differs between an issue and a namespace: its table, its own name, and how its row is stored.
@@ -289,18 +289,21 @@ export abstract class EntityDO extends DurableObject {
   }
 
   protected commentRequest(m: E.Msg): CommentReply {
+    // An add whose op already has a comment is a replay: the comment is returned, nothing is added.
+    const replayed = m.t === "comment_add" && m.replay.t === "some";
+    (replayed ? [m.t] : []).forEach((method) => annotate("idempotency.replay", { method, outcome: "replayed" }));
     const reply = this.dispatch(m);
-    const touched = [this.self()];
+    const base = { replayed, touched: [this.self()] };
     switch (reply.t) {
       case "comment":
-        return { outcome: "ok", comment: some(reply.comment), touched };
+        return { ...base, outcome: "ok", comment: some(reply.comment) };
       case "removed":
-        return { outcome: "ok", comment: none, touched };
+        return { ...base, outcome: "ok", comment: none };
       case "fail":
-        return { outcome: reply.outcome, comment: none, touched };
+        return { ...base, outcome: reply.outcome, comment: none };
       case "none":
       case "entity":
-        return { outcome: "conflict", comment: none, touched };
+        return { ...base, outcome: "conflict", comment: none };
     }
   }
 
