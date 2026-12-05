@@ -1,0 +1,124 @@
+// Focused unit tests for what the checker does not reach: names, tokens, paging.
+import { expect, test } from "vitest";
+import * as M from "../../src/core/merge.ts";
+import * as names from "../../src/core/names.ts";
+import { head, none, some } from "../../src/core/option.ts";
+import type { Option } from "../../src/core/option.ts";
+import { defaultRecord } from "../../src/core/pool.ts";
+import { selectTop } from "../../src/core/query.ts";
+import type { Cursor, Dir, Order } from "../../src/core/query.ts";
+import * as T from "../../src/core/token.ts";
+import type { Row } from "../../src/core/types.ts";
+
+test("names: validate first, then fold; reserved and non-ASCII characters are rejected", () => {
+  expect(names.key("Fix-Login")).toEqual(some("fix-login"));
+  expect(names.key("FIX-LOGIN")).toEqual(names.key("fix-login"));
+  expect(["a/b", "a#1", "a:b", "ａ", "é", "", "x".repeat(129)].map(names.key)).toEqual(Array(7).fill(none));
+  expect(names.ns("x".repeat(65))).toEqual(none);
+  expect(names.parseShard("idx:acme/main#12")).toEqual(some({ pool: "idx:acme/main", n: 12 }));
+});
+
+const claims: T.Claims = { tid: "t", acc: "acme", scope: "main", act: ["read", "write", "mint"], iat: 100, exp: 1000 };
+
+test("tokens: scope levels and actions", () => {
+  expect(T.allows(claims, "read", "main")).toBe(true);
+  expect(T.allows(claims, "read", "main/k1")).toBe(true);
+  expect(T.allows(claims, "read", "mainx")).toBe(false);
+  expect(T.allows(claims, "read", "other/k1")).toBe(false);
+  expect(T.allows(claims, "read", "")).toBe(false); // account-level calls need "*"
+  expect(T.allows(claims, "admin", "main")).toBe(false);
+  expect(T.allows({ ...claims, scope: "*" }, "read", "")).toBe(true);
+  expect(T.allows({ ...claims, scope: "main/k1" }, "write", "main")).toBe(false);
+});
+
+test("tokens: expiry and revocation", () => {
+  expect(T.validity(claims, 999, T.noRevocations)).toBe("valid");
+  expect(T.validity(claims, 1000, T.noRevocations)).toBe("expired");
+  expect(T.validity(claims, 500, { revoked_before: 0, revoked: ["t"] })).toBe("revoked");
+  expect(T.validity(claims, 500, { revoked_before: 101, revoked: [] })).toBe("revoked");
+});
+
+test("tokens: parse round-trips and rejects malformed input", () => {
+  const token = `${T.signingInput("k1", claims)}.mac`;
+  expect(T.parse(token)).toMatchObject({ t: "some", value: { kid: "k1", mac: "mac", claims } });
+  expect([token.replace("iss_v1", "iss_v2"), "a.b.c", `iss_v1.k1.${btoa("{}")}.m`, ""].map(T.parse)).toEqual(Array(4).fill(none));
+});
+
+test("tokens: a token cannot mint wider scope, more actions, a later expiry or another account", () => {
+  const minter: T.Minter = { t: "token", claims };
+  const env = { now_s: 200, tid: "new" };
+  const ask = (over: Partial<T.MintRequest>): string =>
+    T.mint(minter, { acc: none, scope: "main/k1", act: ["read"], ttl_seconds: 100, ...over }, env).t;
+  expect(ask({})).toBe("ok");
+  expect(ask({ scope: "main" })).toBe("ok");
+  expect([ask({ scope: "*" }), ask({ scope: "other" }), ask({ act: ["admin"] }), ask({ ttl_seconds: 801 }), ask({ acc: some("evil") })]).toEqual(
+    Array(5).fill("err"),
+  );
+  expect(T.mint({ t: "token", claims: { ...claims, act: ["read"] } }, { acc: none, scope: "main", act: ["read"], ttl_seconds: 1 }, env).t).toBe("err");
+  expect(T.mint({ t: "magic" }, { acc: some("any"), scope: "*", act: ["admin", "mint"], ttl_seconds: T.MAX_TTL_S }, env).t).toBe("ok");
+  expect(T.mint({ t: "magic" }, { acc: some("any"), scope: "*", act: ["admin"], ttl_seconds: T.MAX_TTL_S + 1 }, env).t).toBe("err");
+});
+
+// 1,000 rows spread over 2 shards with ties in the sort value; walk every page through the real list machine.
+const rows: readonly Row[] = Array.from({ length: 1000 }, (_, i) => ({
+  id: `k${String(i).padStart(4, "0")}`,
+  display_id: `K${i}`,
+  revision: 1,
+  created_at: 1000 + Math.floor(i / 3),
+  updated_at: 5000 - Math.floor(i / 7),
+  state: i % 4 === 0 ? "closed" : "open",
+  title: "t",
+  creator: "u",
+  assignee: none,
+  comment_count: 0,
+  labels: [],
+}));
+const record = defaultRecord("idx:acme/main");
+const shardRows = (shard: string): readonly Row[] => rows.filter((_, i) => (i % 5 < 2 ? 0 : 1) === record.listable.indexOf(shard));
+
+const page = (q: M.ListQ): M.Page => {
+  const run = (st: M.ListStep, pending: readonly M.ListEffect[]): M.ListReply =>
+    st.reply.t !== "pending"
+      ? st.reply
+      : run(
+          ...((): [M.ListStep, readonly M.ListEffect[]] => {
+            const e = head(pending);
+            const next =
+              e.t === "some" && e.value.t === "top"
+                ? M.listStep(st.state, {
+                    t: "read",
+                    shard: e.value.shard,
+                    result: some({ rows: selectTop(shardRows(e.value.shard), e.value.q), version: 1, pool_version: 0, counts: {} }),
+                  })
+                : M.listStep(st.state, { t: "pool", record: none });
+            return [next, [...pending.slice(1), ...next.effects]];
+          })(),
+        );
+  const start = M.listStart(q, record);
+  const reply = run(start, start.effects);
+  return reply.t === "page" ? reply.page : { rows: [], next: none, counts: {}, etag: "", k: 0, pool_version: 0, stats: start.state.stats };
+};
+
+const walk = (order: Order, dir: Dir, after: Option<Cursor>, seen: readonly string[]): readonly string[] => {
+  const p = page({ order, dir, filter: M.noFilter, after, per_page: 30 });
+  const all = [...seen, ...p.rows.map((r) => r.id)];
+  return p.next.t === "some" ? walk(order, dir, p.next, all) : all;
+};
+
+test.each([
+  ["created", "desc"],
+  ["created", "asc"],
+  ["updated", "desc"],
+  ["updated", "asc"],
+] as const)("paging: a %s %s walk over 1,000 rows returns each exactly once, in order", (order, dir) => {
+  const ids = walk(order, dir, none, []);
+  expect(ids.length).toBe(1000);
+  expect(new Set(ids).size).toBe(1000);
+  const expected = selectTop(rows, { order, dir, filter: M.noFilter, after: none, limit: 1000 }).map((r) => r.id);
+  expect(ids).toEqual(expected);
+});
+
+test("cursor round-trips; garbage decodes to none", () => {
+  expect(M.decodeCursor(M.encodeCursor([123, "k1"]))).toEqual(some([123, "k1"]));
+  expect(M.decodeCursor("!!!")).toEqual(none);
+});

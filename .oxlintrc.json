@@ -68,7 +68,9 @@
     "house/no-optional": "error",
     "house/no-typeof": "error",
     "house/no-early-return": "error",
-    "typescript/consistent-return": "off"
+    "typescript/consistent-return": "off",
+    "oxc/no-accumulating-spread": "off",
+    "oxc/no-map-spread": "off"
   },
   "overrides": [
     {
