@@ -661,11 +661,16 @@ const REALM = 'Bearer realm="issues"';
 const challenge = (a: Answer, value: string): Answer => ({ ...a, headers: { ...a.headers, "www-authenticate": value } });
 const insufficient = (message: string): Answer => challenge(refuse(403, "forbidden", message), `${REALM}, error="insufficient_scope"`);
 
+const PARAMS: readonly string[] = ["state", "labels", "assignee", "creator", "since", "sort", "direction", "per_page", "after", "shard", "limit"];
+
 type Known = Exclude<Route, { t: "invalid_name" | "unknown" }>;
 
 const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Known, ok: Extract<Authn, { t: "ok" }>, now: number): Promise<Handled> => {
   const n = need(r);
-  const base: Attrs = { op: n.op };
+  // Query parameters the service does not read are ignored today. Count them, so a client whose filter is
+  // silently doing nothing shows up in telemetry. A count only: parameter names are client text.
+  const ignored = [...new URL(request.url).searchParams.keys()].filter((k) => !PARAMS.includes(k)).length;
+  const base: Attrs = { op: n.op, "params.ignored": ignored };
   const principal = ok.principal;
   switch (principal.t) {
     case "magic":

@@ -121,3 +121,24 @@ test("an archived namespace refuses creates and still serves reads", async () =>
   expect([refused.status, errorCode(refused)]).toEqual([409, "archived"]);
   expect((await get(w.token, `${w.ns}/issues/one`)).status).toBe(200);
 });
+
+// Property (customer finding H1): replaying ANY earlier Idempotency-Key changes nothing, in any order.
+test("a patch replayed with an earlier key changes nothing", async () => {
+  const w = await world("api-patch-replay");
+  const path = `${w.ns}/issues/replay`;
+  await send(w.token, "PUT", path, { title: "start" }, idem("create"));
+  const titles = ["A", "B", "C"];
+  const first = await titles.reduce<Promise<readonly number[]>>(async (acc, title) => {
+    const done = await acc;
+    const got = await send(w.token, "PATCH", path, { title }, idem(`k-${title}`));
+    return [...done, got.status];
+  }, Promise.resolve([]));
+  expect(first).toEqual([200, 200, 200]);
+  const replays = await titles.toReversed().reduce<Promise<readonly number[]>>(async (acc, title) => {
+    const done = await acc;
+    const got = await send(w.token, "PATCH", path, { title }, idem(`k-${title}`));
+    return [...done, got.status];
+  }, Promise.resolve([]));
+  expect(replays).toEqual([200, 200, 200]);
+  expect(map(read(await get(w.token, path), issue), (i) => [i.title, i.revision])).toEqual(some(["C", 4]));
+});

@@ -33,6 +33,7 @@ export const LIMITS = {
   rpc_shard_read_ms: 3_000,
   rpc_config_ms: 5_000,
   rpc_stream_ms: 5_000,
+  op_log: 64, // Idempotency-Keys an entity remembers: the most recent this many writes
   list_max_age_cap_s: 300, // the longest list lifetime a namespace may ask for
   // The list lifetime used when a namespace's record cannot be read. See entry/gateway.ts `list`.
   list_max_age_degraded_s: 60,

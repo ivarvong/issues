@@ -83,6 +83,9 @@ const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
 
 // `since`: the number of shard calls sent before this request began. A request owns only the calls sent
 // after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
+// The bounded log of applied ops. `n` is the rowid: pruning keeps the newest LIMITS.op_log by max(n).
+const OP_DDL = "CREATE TABLE IF NOT EXISTS op (n INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE)";
+
 type Watch = { since: number; touched: Touch[]; pool_version: number };
 
 export abstract class EntityDO extends DurableObject {
@@ -136,9 +139,23 @@ export abstract class EntityDO extends DurableObject {
       case "delete_comment":
         sql.exec("DELETE FROM comment WHERE seq = ?", e.seq);
         break;
+      case "store_op":
+        sql.exec(OP_DDL);
+        sql.exec("INSERT OR IGNORE INTO op (key) VALUES (?)", e.op);
+        sql.exec("DELETE FROM op WHERE n <= (SELECT max(n) FROM op) - ?", LIMITS.op_log);
+        break;
       case "call_shard":
         break;
     }
+  }
+
+  // Has this entity already applied a write with this op id? A replay is reported: it means a client or the
+  // runtime retried, which is worth seeing.
+  protected seen(op: string): boolean {
+    const sql = this.ctx.storage.sql;
+    const found = hasTable(sql, "op") && [...sql.exec("SELECT 1 FROM op WHERE key = ?", op)].length > 0;
+    (found ? [op] : []).forEach(() => annotate("idempotency.replay", { method: "patch", outcome: "replayed" }));
+    return found;
   }
 
   // One transition: decide, commit, then let the calls leave.
@@ -180,6 +197,10 @@ export abstract class EntityDO extends DurableObject {
       w.touched.push({ cls: "shard", name: e.shard, via: "direct" });
       w.pool_version = Math.max(w.pool_version, getOr(map(answer, (a) => a.pool_version), 0));
     });
+    // Trouble is always reported: a put the shard did not acknowledge leaves this entity behind in lists.
+    (result === "ok" || result === "stale_revision" ? [] : [result]).forEach((outcome) =>
+      annotate("index.behind", { method: "put", outcome: answer.t === "none" ? "timeout" : outcome, revision: e.row.revision }),
+    );
     this.dispatch({ t: "shard_reply", shard: e.shard, revision: e.row.revision, result });
     const entity = this.current().entity;
     const said: ShardSaid = match(answer, {

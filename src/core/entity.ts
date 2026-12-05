@@ -22,8 +22,10 @@
 // There is no other repair mechanism and no second shard: a put that fails leaves the entity correct and its
 // list row behind, and the write's response says so (`indexed: false`).
 //
-// Every request carries an `op` id. A request whose `op` equals the last applied one is a replay
-// (the runtime re-ran a retryable RPC): it answers from current state and changes nothing.
+// Every write carries an `op` id (the client's Idempotency-Key, or a random one). The entity keeps a bounded
+// log of the ops it has applied (LIMITS.op_log of them; the shell stores it and says whether it has `seen`
+// this one). A patch whose op is in the log is a replay: it answers from current state and changes nothing,
+// whatever was written in between. Older than the log, an op is new again: the bound is the contract.
 
 import type { Option } from "./option.ts";
 import { getOr, head, is, match, none, some } from "./option.ts";
@@ -109,7 +111,7 @@ export type Msg =
       shards: readonly string[];
     }>
   | Readonly<{ t: "get" }>
-  | Readonly<{ t: "patch"; op: string; if_revision: Option<number>; change: Change; shards: readonly string[] }>
+  | Readonly<{ t: "patch"; op: string; seen: boolean; if_revision: Option<number>; change: Change; shards: readonly string[] }>
   | Readonly<{ t: "comment_add"; op: string; author: string; body: string; replay: Option<Comment> }>
   | Readonly<{ t: "comment_edit"; op: string; body: string; existing: Option<Comment> }>
   | Readonly<{ t: "comment_remove"; op: string; existing: Option<Comment> }>
@@ -118,6 +120,7 @@ export type Msg =
 export type Effect =
   | Readonly<{ t: "store_identity"; identity: Identity }>
   | Readonly<{ t: "store"; live: Live }>
+  | Readonly<{ t: "store_op"; op: string }>
   | Readonly<{ t: "store_comment"; comment: Comment }>
   | Readonly<{ t: "delete_comment"; seq: number }>
   | Readonly<{ t: "call_shard"; shard: string; row: Row }>;
@@ -320,7 +323,8 @@ const create = (s0: State, m: Create, env: Env): Step => {
 type Patch = Extract<Msg, { t: "patch" }>;
 const patchLive = (s: State, l: Live, m: Patch, env: Env): Step => {
   const a: Applied = apply(l.data, m.change);
-  const replayed = l.last_op === m.op;
+  const replayed = m.seen || l.last_op === m.op;
+  const noted: Effect = { t: "store_op", op: m.op };
   const stale = !replayed && m.if_revision.t === "some" && m.if_revision.value !== l.sync.revision;
   switch (a.t) {
     case "mismatch":
@@ -335,14 +339,14 @@ const patchLive = (s: State, l: Live, m: Patch, env: Env): Step => {
         : stale
           ? failing(s, "precondition_failed")
           : a.listed
-            ? replying(drive(stored, [store(live)]), {
+            ? replying(drive(stored, [store(live), noted]), {
                 t: "entity",
                 created: false,
                 live,
                 wait: some(live.sync.revision),
               })
             : // A body-only patch changes nothing listed: commit and return. A later request syncs the revision.
-              { state: stored, effects: [store(live)], reply: { t: "entity", created: false, live, wait: none } };
+              { state: stored, effects: [store(live), noted], reply: { t: "entity", created: false, live, wait: none } };
     }
   }
 };

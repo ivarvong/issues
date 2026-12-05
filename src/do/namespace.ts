@@ -118,7 +118,7 @@ export class NamespaceDO extends EntityDO {
   }
 
   patch(i: PatchNamespace): Promise<EntityReply> {
-    return this.request({ t: "patch", op: i.op, if_revision: i.if_revision, change: { t: "ns", archived: i.archived, list_max_age: i.list_max_age }, shards: i.shards });
+    return this.request({ t: "patch", op: i.op, seen: this.seen(i.op), if_revision: i.if_revision, change: { t: "ns", archived: i.archived, list_max_age: i.list_max_age }, shards: i.shards });
   }
 
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.

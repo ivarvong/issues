@@ -13,7 +13,7 @@ Every example below was captured from the production service on 2026-12-05. This
 
 These were found by a customer on 2026-12-05 ([issue 6](https://github.com/ivarvong/issues/issues/6)). They are not fixed yet. Each is described where it applies below; this is the list to code around.
 
-1. **A retried `PATCH` is only recognised if it was the most recent write to that issue.** Re-sending an older patch applies it again and can undo newer changes. Use `If-Match` on every patch (see "Change").
+1. ~~A retried `PATCH` was only recognised if it was the most recent write to that issue.~~ **Fixed 2026-12-05.** A patch re-sent with its `Idempotency-Key` now changes nothing, whatever was written in between, for the issue's 64 most recent keyed writes (see "Change").
 2. **Unknown query parameters and body fields are ignored, not rejected.** A misspelled filter (`label=` for `labels=`) returns the unfiltered list with `200`.
 3. **A list `ETag` identifies the state of the namespace, not your query.** Reuse an `ETag` only with the exact URL that returned it.
 4. **Only a token with scope `*` can mint.** A namespace- or issue-scoped token holding `mint` gets `403`.
@@ -56,7 +56,7 @@ curl         "$B/v1/namespaces/backend/issues?state=all" -H "$H"
 3. **Names** (namespace, issue key) use only `A-Z a-z 0-9 . _ -`. Namespaces are at most 64 characters, keys at most 128. Names are **case-insensitive**: `Fix-Login` and `fix-login` are the same issue, and the casing given at create is what is displayed.
 4. **Nothing is deleted.** Issues are closed, namespaces are archived. Only comments can be removed.
 5. **Reads of one issue are always current.** Lists are derived and can trail a write briefly (see "Lists and freshness").
-6. **Retry on `503` and on a timeout**, with backoff. Creates and comment adds are safe to retry with the same `Idempotency-Key`, however late. **Patches are not** (known problem 1): a patch replay is recognised only while it is still the latest write to that issue, so guard patches with `If-Match`.
+6. **Retry on `503` and on a timeout**, with backoff, re-sending the same `Idempotency-Key`. Creates and comment adds are recognised however late the retry. A patch is recognised while its key is among the issue's 64 most recent writes; after that it would be applied as a new change, so do not retry a patch that old.
 
 ## Endpoints
 
@@ -132,15 +132,15 @@ If-Match: "1"
 - `If-Match: "<revision>"` makes the change conditional. If the issue has moved on you get `412` (`precondition_failed`): read it again and retry. Without `If-Match` the last write wins.
 - `If-Match` accepts `"3"`, `W/"3"` and `3`. `If-Match: *` is not supported (`400`).
 - A field set to its current value changes nothing and does not raise `revision`. `{"body": null}` is ignored.
-- **Retrying a patch (known problem 1).** The service remembers only the `Idempotency-Key` of the latest write to an issue. Re-send that same patch and you get the stored result. Re-send an *older* patch, after another write has landed, and it is applied again as a new change:
+- **Retrying a patch.** Send an `Idempotency-Key` with every patch and re-send the same key on a retry. An issue remembers the keys of its 64 most recent writes; a patch whose key it remembers changes nothing and returns the issue as it is now:
 
   ```
   PATCH  Idempotency-Key: K1  {"title":"A"}  -> 200 ETag "2"
   PATCH  Idempotency-Key: K2  {"title":"B"}  -> 200 ETag "3"
-  PATCH  Idempotency-Key: K1  {"title":"A"}  -> 200 ETag "4"   title is "A" again
+  PATCH  Idempotency-Key: K1  {"title":"A"}  -> 200 ETag "3"   still "B": the replay changed nothing
   ```
 
-  Until this is fixed, send `If-Match` with every patch. A late retry then fails with `412` instead of undoing newer work; on `412`, read the issue and decide again.
+  The response to a replay is the current issue, not a copy of the first response. A key reused with a different body is treated as a replay too: the new body is ignored.
 
 ### Comments
 
@@ -333,7 +333,7 @@ A create waits up to about 200 ms for the list index to confirm, which is most o
 - Derive issue keys from something stable in your task (a ticket id, a slug) so that re-running your work addresses the same issues instead of creating duplicates.
 - Use a fresh UUID as `Idempotency-Key` for each logical write and reuse it on every retry of that write.
 - A `409 conflict` on create means the issue already exists: read it and continue. It is not a failure of your run.
-- Send `If-Match` on every `PATCH`, set to the `ETag` of the version you are changing. On `412` start again from a read. Never blind-retry a patch (known problem 1).
+- To change an issue based on what it currently says, read it, then `PATCH` with `If-Match` set to its `ETag`, and on `412` start again from the read. Retry a failed or timed-out patch with the same `Idempotency-Key`.
 - After creating issues and before listing them, pass the last write's `X-Read-Token`. If a create returned `X-Indexed: false`, `GET` that issue once before trusting a list to be complete.
 - For a quick size of a namespace, use `per_page=0`: it returns an estimated total. For an exact count, page through the list.
 - Search is exact-match filters only: `state`, `labels` (one), `assignee`, `creator`, `since`. There is no text search. If a filter returns everything, check its spelling: unknown parameters are ignored.

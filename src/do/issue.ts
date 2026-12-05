@@ -141,7 +141,7 @@ export class IssueDO extends EntityDO {
   }
 
   patch(i: PatchIssue): Promise<EntityReply> {
-    return this.request({ t: "patch", op: i.op, if_revision: i.if_revision, change: i.change, shards: i.shards });
+    return this.request({ t: "patch", op: i.op, seen: this.seen(i.op), if_revision: i.if_revision, change: i.change, shards: i.shards });
   }
 
   addComment(i: Readonly<{ op: string; author: string; body: string }>): CommentReply {

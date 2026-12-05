@@ -161,9 +161,9 @@ const msgOf = (w: World, op: Op, shards: readonly string[]): E.Msg => {
         shards,
       };
     case "retitle":
-      return { t: "patch", op: `op${w.clock}`, if_revision: none, change: { ...unchanged, title: some(op.title) }, shards };
+      return { t: "patch", op: `op${w.clock}`, seen: false, if_revision: none, change: { ...unchanged, title: some(op.title) }, shards };
     case "rebody":
-      return { t: "patch", op: `op${w.clock}`, if_revision: none, change: { ...unchanged, body: some(`b${w.clock}`) }, shards };
+      return { t: "patch", op: `op${w.clock}`, seen: false, if_revision: none, change: { ...unchanged, body: some(`b${w.clock}`) }, shards };
     case "comment":
       return { t: "comment_add", op: `op${w.clock}`, author: "u", body: "c", replay: none };
   }
