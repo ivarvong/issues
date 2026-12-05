@@ -130,7 +130,10 @@
         "src/core/decode.ts"
       ],
       "rules": {
-        "house/no-typeof": "off"
+        "house/no-typeof": "off",
+        "house/no-null": "off",
+        "house/no-early-return": "off",
+        "typescript/no-unsafe-type-assertion": "off"
       }
     }
   ],

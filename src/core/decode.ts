@@ -1,0 +1,70 @@
+// Decoders: the one place untyped data (JSON, base64) becomes typed data. typeof and null live here and
+// nowhere else. A decoder is total: it answers Option, never throws.
+import type { Option } from "./option.ts";
+import { andThen, map, none, some, somes } from "./option.ts";
+
+export type Decoder<T> = (u: unknown) => Option<T>;
+
+export const str: Decoder<string> = (u) => (typeof u === "string" ? some(u) : none);
+export const num: Decoder<number> = (u) => (typeof u === "number" && Number.isFinite(u) ? some(u) : none);
+export const int: Decoder<number> = (u) => (typeof u === "number" && Number.isInteger(u) ? some(u) : none);
+export const bool: Decoder<boolean> = (u) => (typeof u === "boolean" ? some(u) : none);
+
+export const oneOf =
+  <const T extends string>(values: readonly T[]): Decoder<T> =>
+  (u) => {
+    const hit = values.filter((v) => v === u);
+    return hit.length === 1 ? some(hit[0] as T) : none; // hit[0] exists: length is 1
+  };
+
+export const array =
+  <T>(d: Decoder<T>): Decoder<readonly T[]> =>
+  (u) => {
+    const items: readonly Option<T>[] = Array.isArray(u) ? u.map(d) : [none];
+    const values = somes(items);
+    return values.length === items.length ? some(values) : none;
+  };
+
+// A field that may be missing or null: decodes to none when absent, fails only when present and wrong.
+export const maybe =
+  <T>(d: Decoder<T>): Decoder<Option<T>> =>
+  (u) =>
+    u === undefined || u === null ? some(none) : map(d(u), some);
+
+type Shape = Readonly<Record<string, Decoder<unknown>>>;
+type Decoded<S extends Shape> = { readonly [K in keyof S]: S[K] extends Decoder<infer T> ? T : never };
+
+export const object =
+  <S extends Shape>(shape: S): Decoder<Decoded<S>> =>
+  (u) => {
+    const source: Readonly<Record<string, unknown>> =
+      typeof u === "object" && u !== null && !Array.isArray(u) ? (u as Readonly<Record<string, unknown>>) : {};
+    const fields = Object.entries(shape).map(([k, d]) => map(d(source[k]), (v) => [k, v] as const));
+    const values = somes(fields);
+    return typeof u === "object" && u !== null && values.length === fields.length
+      ? some(Object.fromEntries(values) as Decoded<S>)
+      : none;
+  };
+
+export const pair =
+  <A, B>(a: Decoder<A>, b: Decoder<B>): Decoder<readonly [A, B]> =>
+  (u) =>
+    Array.isArray(u) && u.length === 2 ? andThen(a(u[0]), (x) => map(b(u[1]), (y) => [x, y] as const)) : none;
+
+export const json = (s: string): Option<unknown> => {
+  try {
+    return some(JSON.parse(s) as unknown);
+  } catch {
+    return none;
+  }
+};
+
+// base64url <-> ASCII text. Claims and cursors are ASCII by construction.
+export const b64url = (s: string): string => btoa(s).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+export const unb64url = (s: string): Option<string> => {
+  try {
+    return some(atob(s.replaceAll("-", "+").replaceAll("_", "/")));
+  } catch {
+    return none;
+  }
+};
