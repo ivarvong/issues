@@ -1,0 +1,81 @@
+# Internals
+
+How the service is built, how it is measured, and how to work on it. The API reference is the [README](../README.md).
+
+## How it works
+
+Each issue is its own Durable Object: a single-threaded, strongly consistent unit with its own SQLite database. That object is the source of truth for the issue, which is why one issue is always read current and why a write to one issue never waits on another.
+
+Lists come from index shards, also Durable Objects. An issue has one home shard for life. After an issue commits, it sends its row to that shard and waits up to 200 ms for the answer; that wait is what `X-Indexed` reports. A list reads every shard of the namespace in parallel, merges the pages, and is cached at the edge under a key built from the canonical query.
+
+![A create in production: the gateway, the issue's commit, and the put to its index shard](../evidence/img/create-one-home.png)
+
+*One create, traced in production. The issue commits first; the row reaches its shard second.*
+
+A few rules hold the design together:
+
+- **Entity first, index second.** The index is derived. If it is slow or down, writes still commit.
+- **Shards never refuse.** A shard reports its size and write rate in every answer; the pool seals full shards and adds new ones. Growth is announced to readers before any writer uses it.
+- **Every call between objects has a time bound, is idempotent and is safe to retry.**
+- **The state machines are plain functions** ([`src/core/`](../src/core)), checked by a model checker that explores interleavings and lost messages ([`test/checker/`](../test/checker)), with mutation tests that prove the checker catches each broken rule.
+- **Requests are decoded against one declared contract** ([`src/entry/check.ts`](../src/entry/check.ts)): what is not declared is refused.
+
+The full design is in [`spec.md`](../spec.md). The build log, with every production measurement and every mistake, is in [`notebook/`](../notebook/).
+
+## Reliability
+
+| | |
+|---|---|
+| **Indicator** | The share of requests answered without a server error. A `4xx` is the client's and counts as good; any `5xx` counts as bad |
+| **Objective** | 99.99% over a rolling 7 days |
+| **Error budget** | The remaining 0.01%: 1 request in 10,000 |
+| **Alerts** | Burn rate over two windows: page above 14.4x over 1 hour and 5 minutes; ticket above 6x over 6 hours and 30 minutes |
+| **Policy** | While the budget is overspent, reliability work comes before features |
+
+- **A `500` is a bug.** The service is built never to answer one; each is recorded and fixed. To date: 0.
+- **A `503` means a part of the service did not answer within its time bound.** Every internal call has one (5 seconds at most for a write, 10 for a list), so a request never hangs. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
+
+**Where it stands (2026-12-05):** 99.9675% since launch, 46 bad requests of 141,683 against a budget of 14. The budget is overspent 3.2 times, so the objective is not being met. 34 of the 46 are creates, most from a deliberate overload test; the last 30 minutes of customer traffic had 1 bad request in 10,673.
+
+[`bin/q.ts`](../bin/q.ts) computes all of this from production traces, together with the design's invariants (a read touches no index shard, a write touches one issue and at most one shard, no `5xx` other than `503`). It exits non-zero when an invariant fails or an alert fires.
+
+## Read-your-writes, measured
+
+A customer measured this independently on 2026-12-05: 4,999 creates at about 14 per second, each followed at once by a list of the namespace, across 20 new namespaces and several established ones. Half of the lists carried `X-Read-Token`. The service's own traces for that run agree with their figures.
+
+| | Result |
+|---|---|
+| Creates answered `X-Indexed: true` | 99.74% |
+| Lists sent with `X-Read-Token` that missed the new issue | 0 of 2,499 |
+| Lists sent without it that missed the new issue | 3 of 2,500 (visible after 0.3 s, 0.8 s and 5.4 s, with no action by the client) |
+| Creates answered `503` | 1 (the retry with the same `Idempotency-Key` succeeded) |
+
+The service's traces show 14 creates in that run that answered `X-Indexed: false` (the customer counted 13):
+
+- 8 were the first write to a new namespace, whose index was starting.
+- 13 of the index writes completed within 0.4 seconds of the response, most of them before the response had reached the client.
+- 1 completed 4.7 seconds after the request: the index object stalled, the issue's 2-second bound on that call expired, and the write finished late. The next touch of that issue confirmed it.
+
+In short: read `X-Indexed`, send `X-Read-Token`, and a list that follows a write includes it. A client that does neither sees its own write about 999 times in 1,000, and the rest within seconds.
+
+## Developing
+
+TypeScript in a deliberately strict style: algebraic data types, exhaustive matches, `Option` in place of `null`, no early returns, enforced by `tsc` and type-aware `oxlint` rules.
+
+```sh
+npm install
+npm run check          # typecheck, lint, core tests (state machines and model checker)
+npm run test:workers   # API tests against a local runtime
+npm run dev            # serve locally on :8787
+bin/ship.sh            # every gate, then deploy, then smoke-test production
+```
+
+| Tool | Does |
+|---|---|
+| [`bin/examples.ts`](../bin/examples.ts) | Runs this document's examples against the live service and prints the exchanges |
+| [`bin/smoke.ts`](../bin/smoke.ts) | End-to-end check of a deployment |
+| [`bin/trace.ts`](../bin/trace.ts) | Renders a production trace to a picture |
+| [`bin/q.ts`](../bin/q.ts) | Checks the invariants, the SLO and its burn-rate alerts against production traces |
+| [`bin/audit.ts`](../bin/audit.ts), [`bin/repair.ts`](../bin/repair.ts) | Compare the index with the issues, and re-list anything missing |
+
+Telemetry is Workers Observability traces plus one wide event per write to a Cloudflare Pipeline. Neither carries tokens, titles or bodies.

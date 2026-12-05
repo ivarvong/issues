@@ -23,7 +23,7 @@ export type EntityReply = Readonly<{
   pool_version: number; // the newest pool version a shard echoed during this request (0: none heard)
   touched: Touched;
 }>;
-export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; replayed: boolean; touched: Touched }>;
+export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; replayed: boolean; indexed: boolean; touched: Touched }>;
 export type CommentsReply = Readonly<{ outcome: Outcome; comments: readonly E.Comment[]; touched: Touched }>;
 
 // What differs between an issue and a namespace: its table, its own name, and how its row is stored.
@@ -85,6 +85,7 @@ const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
 // after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
 // The bounded log of applied ops. `n` is the rowid: pruning keeps the newest LIMITS.op_log by max(n).
 const OP_DDL = "CREATE TABLE IF NOT EXISTS op (n INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE)";
+const GONE_DDL = "CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY)";
 
 type Watch = { since: number; touched: Touch[]; pool_version: number };
 
@@ -137,6 +138,9 @@ export abstract class EntityDO extends DurableObject {
         break;
       }
       case "delete_comment":
+        // Remember the op, so a retry of the add that made this comment does not add it again.
+        sql.exec(GONE_DDL);
+        sql.exec("INSERT OR IGNORE INTO gone (op) SELECT op FROM comment WHERE seq = ?", e.seq);
         sql.exec("DELETE FROM comment WHERE seq = ?", e.seq);
         break;
       case "store_op":
@@ -288,22 +292,48 @@ export abstract class EntityDO extends DurableObject {
     }
   }
 
-  protected commentRequest(m: E.Msg): CommentReply {
+  // A write refused before it reaches the machine (an archived namespace).
+  protected refused(outcome: Fail): EntityReply {
+    return { outcome, entity: none, created: false, indexed: false, index_lag_ms: none, pool_version: 0, touched: [this.self()] };
+  }
+
+  // This entity exists and was created with this token: a create carrying it is a replay.
+  protected createdWith(token: string): boolean {
+    const entity = this.current().entity;
+    return entity.t === "live" && entity.identity.create_token === token;
+  }
+
+  // The op of a comment that was added and later removed. A retry of that add must not add it again.
+  protected removedOp(op: string): boolean {
+    this.ctx.storage.sql.exec(GONE_DDL);
+    return this.ctx.storage.sql.exec("SELECT 1 FROM gone WHERE op = ?", op).toArray().length > 0;
+  }
+
+  // `archived`: the namespace takes no new writes. A replay is still answered: it changes nothing.
+  protected async commentRequest(m: E.Msg, archived: boolean): Promise<CommentReply> {
+    const started = Date.now();
     // An add whose op already has a comment is a replay: the comment is returned, nothing is added.
     const replayed = m.t === "comment_add" && m.replay.t === "some";
-    (replayed ? [m.t] : []).forEach((method) => annotate("idempotency.replay", { method, outcome: "replayed" }));
-    const reply = this.dispatch(m);
+    const gone = m.t === "comment_add" && !replayed && this.exists() && this.removedOp(m.op);
+    (replayed || gone ? [m.t] : []).forEach((method) => annotate("idempotency.replay", { method, outcome: gone ? "removed" : "replayed" }));
     const base = { replayed, touched: [this.self()] };
+    const refusal: Option<Fail> = gone ? some("conflict") : archived && !replayed ? some("archived") : none;
+    const reply: E.Reply = refusal.t === "some" ? { t: "fail", outcome: refusal.value } : this.dispatch(m);
+    // Adding or removing a comment changes the issue's row: wait for the index like any listed write.
+    const entity = this.current().entity;
+    const revision = entity.t === "live" ? entity.sync.revision : 0;
+    const listed = (reply.t === "comment" && m.t === "comment_add" && !replayed) || reply.t === "removed";
+    const indexed = listed ? await this.indexedWithin(revision, started + LIMITS.awaited_put_ms) : this.indexedNow(revision);
     switch (reply.t) {
       case "comment":
-        return { ...base, outcome: "ok", comment: some(reply.comment) };
+        return { ...base, indexed, outcome: "ok", comment: some(reply.comment) };
       case "removed":
-        return { ...base, outcome: "ok", comment: none };
+        return { ...base, indexed, outcome: "ok", comment: none };
       case "fail":
-        return { ...base, outcome: reply.outcome, comment: none };
+        return { ...base, indexed: false, outcome: reply.outcome, comment: none };
       case "none":
       case "entity":
-        return { ...base, outcome: "conflict", comment: none };
+        return { ...base, indexed: false, outcome: "conflict", comment: none };
     }
   }
 

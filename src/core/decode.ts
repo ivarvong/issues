@@ -82,7 +82,7 @@ export const record =
   (u) => {
     const entries = typeof u === "object" && u !== null && !Array.isArray(u) ? Object.entries(u) : [];
     const values = somes(entries.map(([k, v]) => map(d(v), (x) => [k, x] as const)));
-    return typeof u === "object" && u !== null && values.length === entries.length ? some(Object.fromEntries(values)) : none;
+    return typeof u === "object" && u !== null && !Array.isArray(u) && values.length === entries.length ? some(Object.fromEntries(values)) : none;
   };
 
 // A PATCH field with three meanings: missing (leave it), null (clear it), a value (set it).

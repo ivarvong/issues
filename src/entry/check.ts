@@ -67,7 +67,10 @@ const strict =
     const checked = Object.entries(spec).map(([k, check]) => ({ k, result: check(slotAt(source, k)) }));
     const broken = head(checked.flatMap(({ k, result }) => (result.t === "err" ? [{ k, rule: result.error }] : [])));
     return unknown.t === "some"
-      ? err({ reason: `unknown ${noun}`, message: `unknown ${noun} \`${quoted(unknown.value)}\`. Known ${noun}s: ${known.join(", ")}` })
+      ? err({
+          reason: `unknown ${noun}`,
+          message: `unknown ${noun} \`${quoted(unknown.value)}\`. ${known.length === 0 ? `This endpoint takes no ${noun}s` : `Known ${noun}s: ${known.join(", ")}`}`,
+        })
       : broken.t === "some"
         ? err({ reason: `${broken.value.k} ${broken.value.rule}`, message: `\`${broken.value.k}\` ${broken.value.rule}` })
         : // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- every key of the spec was checked just above

@@ -232,3 +232,46 @@ test("a scoped token with mint can mint inside its scope and nowhere else; wrong
   expect([wrong.status, header(wrong, "allow")]).toEqual([405, "PUT, GET, PATCH"]);
   expect((await send(w.token, "POST", "/v1/tokens/revoke", { tid: "t", exp: 1, before: 1 })).status).toBe(400);
 });
+
+// ---- found by a reader with only the README and a token (GitHub #7 to #13) ----
+
+test("a comment add retried after the comment was removed adds nothing", async () => {
+  const w = await world("api-gone");
+  const path = `${w.ns}/issues/g/comments`;
+  await send(w.token, "PUT", `${w.ns}/issues/g`, { title: "g" }, idem("g"));
+  const added = await send(w.token, "POST", path, { body: "one" }, idem("k"));
+  expect([added.status, header(added, "x-indexed")]).toEqual([201, "true"]);
+  const removed = await call(w.token, "DELETE", `${path}/1`, none, {});
+  expect([removed.status, header(removed, "x-indexed")]).toEqual([204, "true"]);
+  const retried = await send(w.token, "POST", path, { body: "one" }, idem("k"));
+  expect([retried.status, message(retried).includes("removed")]).toEqual([409, true]);
+  expect(getOr(map(read(await get(w.token, path), object({ items: array(object({ seq: int })) })), (b) => b.items.length), 9)).toBe(0);
+});
+
+test("a replay is answered in an archived namespace; a new write is refused there", async () => {
+  const w = await world("api-arch2");
+  await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "c" }, idem("c"));
+  await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"));
+  expect((await send(w.token, "PATCH", w.ns, { archived: true })).status).toBe(200);
+  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"))).status).toBe(200);
+  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "c" }, idem("c"))).status).toBe(200);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
+  const fresh = await send(w.token, "PUT", `${w.ns}/issues/new`, { title: "n" }, idem("n"));
+  expect([fresh.status, message(fresh).includes("archived")]).toEqual([409, true]);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "z" }, idem("q"))).status).toBe(409);
+  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "d" }, idem("d"))).status).toBe(409);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/a/comments/1`, { body: "e" })).status).toBe(409);
+});
+
+test("bodies where none belong, array bodies and namespace-list filters are refused; refusals say what", async () => {
+  const w = await world("api-shape");
+  expect((await send(w.token, "PUT", "/v1/namespaces/api-shape-b", { x: 1 }, idem("b"))).status).toBe(400);
+  const arr = await send(w.token, "PUT", `${w.ns}/issues/a`, [1], idem("a"));
+  expect([arr.status, message(arr)]).toEqual([400, "the body must be a JSON object"]);
+  expect((await get(w.token, "/v1/namespaces?labels=x")).status).toBe(400);
+  expect((await get(w.token, "/v1/namespaces?state=active")).status).toBe(200);
+  expect(message(await get(w.token, `${w.ns}/issues/nope`))).toBe("no such issue in this namespace");
+  expect(message(await get(w.token, "/v1/namespaces/api-shape-none/issues"))).toBe("no such namespace");
+  expect(message(await get(w.token, `${w.ns}?x=1`)).includes("takes no parameters")).toBe(true);
+});

@@ -106,8 +106,9 @@ export type CreateIssue = Readonly<{
   labels: readonly string[];
   assignee: Option<string>;
   shards: readonly string[];
+  archived: boolean; // the namespace takes no new writes; a replay is still answered
 }>;
-export type PatchIssue = Readonly<{ op: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[] }>;
+export type PatchIssue = Readonly<{ op: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[]; archived: boolean }>;
 
 export class IssueDO extends EntityDO {
   protected kind(): Kind {
@@ -126,7 +127,9 @@ export class IssueDO extends EntityDO {
 
   create(i: CreateIssue): Promise<EntityReply> {
     const identity = { acc: i.acc, ns: i.ns, id: i.key, display: i.display_key, create_token: i.create_token, creator: i.creator };
-    return this.request({
+    return i.archived && !this.createdWith(i.create_token)
+      ? Promise.resolve(this.refused("archived"))
+      : this.request({
       t: "create",
       // The object recomputes its own name from the fields it is asked to store, and refuses a mismatch.
       address_ok: match(kind.selfName(identity), { some: (name) => this.isSelf(name), none: () => false }),
@@ -141,20 +144,23 @@ export class IssueDO extends EntityDO {
   }
 
   patch(i: PatchIssue): Promise<EntityReply> {
-    return this.request({ t: "patch", op: i.op, seen: this.seen(i.op), if_revision: i.if_revision, change: i.change, shards: i.shards });
+    const seen = this.seen(i.op);
+    return i.archived && !seen
+      ? Promise.resolve(this.refused("archived"))
+      : this.request({ t: "patch", op: i.op, seen, if_revision: i.if_revision, change: i.change, shards: i.shards });
   }
 
-  addComment(i: Readonly<{ op: string; author: string; body: string }>): CommentReply {
+  addComment(i: Readonly<{ op: string; author: string; body: string; archived: boolean }>): Promise<CommentReply> {
     const replay = this.exists() ? one(this.ctx.storage.sql, commentRow, "SELECT * FROM comment WHERE op = ?", i.op) : none;
-    return this.commentRequest({ t: "comment_add", op: i.op, author: i.author, body: i.body, replay });
+    return this.commentRequest({ t: "comment_add", op: i.op, author: i.author, body: i.body, replay }, i.archived);
   }
 
-  editComment(i: Readonly<{ op: string; seq: number; body: string }>): CommentReply {
-    return this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) });
+  editComment(i: Readonly<{ op: string; seq: number; body: string; archived: boolean }>): Promise<CommentReply> {
+    return this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) }, i.archived);
   }
 
-  removeComment(i: Readonly<{ op: string; seq: number }>): CommentReply {
-    return this.commentRequest({ t: "comment_remove", op: i.op, existing: this.comment(i.seq) });
+  removeComment(i: Readonly<{ op: string; seq: number; archived: boolean }>): Promise<CommentReply> {
+    return this.commentRequest({ t: "comment_remove", op: i.op, existing: this.comment(i.seq) }, i.archived);
   }
 
   listComments(i: Readonly<{ after: number; limit: number }>): CommentsReply {
