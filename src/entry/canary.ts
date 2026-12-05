@@ -22,8 +22,9 @@ const item = object({ key: str, revision: int });
 const items: Decoder<readonly Readonly<{ key: string; revision: number }>[]> = (u) => map(object({ items: array(item) })(u), (b) => b.items);
 
 type Check = Readonly<{ name: string; pass: boolean }>;
+type Flow = Readonly<{ checks: readonly Check[]; indexed: number }>;
 
-const flow = async (send: Send, run: string): Promise<readonly Check[]> => {
+const flow = async (send: Send, run: string): Promise<Flow> => {
   const idem = { "idempotency-key": run };
   const ns = await send("PUT", BASE, none, { "idempotency-key": "canary" });
   const created = await send("POST", `${BASE}/issues`, some({ title: `canary ${run}` }), idem);
@@ -40,18 +41,19 @@ const flow = async (send: Send, run: string): Promise<readonly Check[]> => {
   // Guarantee: a single-entity read returns the latest committed revision.
   const read = await send("GET", `${BASE}/issues/${key}`, none, {});
   const closed = await send("PATCH", `${BASE}/issues/${key}`, some({ state: "closed" }), {});
-  return [
+  // `indexed=false` is an honest answer, not a broken guarantee (the awaited put has a 200 ms bound and the
+  // cron may run far from the objects). It is reported, and the list checks apply only when it was true.
+  const checks = [
     { name: "ns", pass: ns.status === 200 || ns.status === 201 },
     { name: "create", pass: created.status === 201 && key !== "" },
-    { name: "create_indexed", pass: created.indexed },
     { name: "list_after_create", pass: list1 },
     { name: "patch", pass: patched.status === 200 },
-    { name: "patch_indexed", pass: patched.indexed },
     { name: "list_after_patch", pass: list2 },
     { name: "comment", pass: commented.status === 201 },
     { name: "read_latest", pass: getOr(map(andThen(read.body, item), (i) => i.revision === 3), false) },
     { name: "close", pass: closed.status === 200 },
   ];
+  return { checks, indexed: (created.indexed ? 1 : 0) + (patched.indexed ? 1 : 0) };
 };
 
 type Answered = Readonly<{ answer: Readonly<{ status: number; body: Option<string>; headers: Readonly<Record<string, string>> }> }>;
@@ -76,8 +78,16 @@ export const runCanary = async (ctx: ExecutionContext, env: Cloudflare.Env, hand
       indexed: getOr(lookup(answer.headers, "x-indexed"), "false") === "true",
     };
   };
-  const checks = token.t === "some" ? await flow(send, `${now}-${crypto.randomUUID().slice(0, 8)}`) : [{ name: "token", pass: false }];
+  const ran: Flow = token.t === "some" ? await flow(send, `${now}-${crypto.randomUUID().slice(0, 8)}`) : { checks: [{ name: "token", pass: false }], indexed: 0 };
+  const checks = ran.checks;
   const failed = checks.filter((c) => !c.pass).map((c) => c.name);
-  annotate("canary", { op: "canary", pass: failed.length === 0, failed: failed.join(","), checks: checks.length });
+  annotate("canary", {
+    op: "canary",
+    pass: failed.length === 0,
+    result: failed.length === 0 ? "pass" : "fail",
+    failed: failed.join(","),
+    checks: checks.length,
+    "canary.indexed": ran.indexed, // of 2 awaited writes
+  });
   return checks;
 };
