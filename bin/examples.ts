@@ -22,12 +22,12 @@ const call = async (token: string, method: string, path: string, body: string, h
 const tokenOf = (g: Got): string => getOr(map(andThen(json(g.text), object({ token: str })), (b) => b.token), "");
 const h = (g: Got, name: string): string => getOr(option(g.headers.get(name)), "");
 
-const acc = "readme";
+const account = "readme";
 const run = Date.now().toString(36);
 const namespace = `/v1/namespaces/Docs-${run}`;
 const J = JSON.stringify;
 
-const minted = await call(magic, "POST", "/v1/tokens", J({ acc, scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 3600 }), {}, true);
+const minted = await call(magic, "POST", "/v1/tokens", J({ account, scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 3600 }), {}, true);
 const t = tokenOf(minted);
 await call(magic, "GET", "/v1/namespaces", "", {}, true);
 await call(magic, "POST", "/v1/tokens", J({ scope: "*", act: ["read"], ttl_seconds: 60 }), {}, true);

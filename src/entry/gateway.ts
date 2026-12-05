@@ -10,7 +10,7 @@ import type { IssueChange } from "../core/entity.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
 import { cursorOf } from "../core/query.ts";
 import * as names from "../core/names.ts";
-import type { Acc, Key, Namespace } from "../core/names.ts";
+import type { Account, Key, Namespace } from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, last, map, match, none, nullable, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
@@ -50,7 +50,7 @@ type Call = Readonly<{
   request: Request;
   url: URL;
   now: number;
-  acc: Acc;
+  account: Account;
   home: T.Place; // the account's place, from the token: its namespaces, their list and its revocations live here
   where: T.Place; // the place of what this request addresses: `home`, or for issues the namespace's place
   tid: string;
@@ -149,8 +149,8 @@ const place = async (c: Call, pool: string): Promise<Placed> => {
 // ---- entities ----------------------------------------------------------------------------------------
 
 const issueStub = (c: Call, namespace: Namespace, key: Key) =>
-  stubOf(c.ctx.exports.IssueDO, c.where, names.issueName(c.acc, namespace, key), P.LIMITS.rpc_entity_ms);
-const namespaceStub = (c: Call, namespace: Namespace) => stubOf(c.ctx.exports.NamespaceDO, c.home, names.namespaceName(c.acc, namespace), P.LIMITS.rpc_entity_ms);
+  stubOf(c.ctx.exports.IssueDO, c.where, names.issueName(c.account, namespace, key), P.LIMITS.rpc_entity_ms);
+const namespaceStub = (c: Call, namespace: Namespace) => stubOf(c.ctx.exports.NamespaceDO, c.home, names.namespaceName(c.account, namespace), P.LIMITS.rpc_entity_ms);
 
 type Shown = Readonly<{ noun: Noun; created_status: number; write: "read" | "write"; touched: Touched; attrs: Attrs }>;
 
@@ -260,7 +260,7 @@ const namespacePatchSpec = fields({
 });
 const MAX_TTL_S = 90 * 86_400;
 const mintSpec = fields({
-  acc: optional(str, "must be an account name"),
+  account: optional(str, "must be an account name"),
   scope: required(str, 'must be "*", "{namespace}" or "{namespace}/{key}", in lower case'),
   act: required(array(oneOf(T.ACTIONS)), `must be a non-empty list drawn from ${T.ACTIONS.join(", ")}`, (a) => a.length > 0),
   ttl_seconds: required(int, "must be a whole number of seconds from 1 to 7,776,000 (90 days)", (n) => n >= 1 && n <= MAX_TTL_S),
@@ -326,7 +326,7 @@ const derivedUuid = async (seed: string): Promise<string> => {
 // new write there, and still answers the replay of one that already happened.
 type Gate = Readonly<{ t: "open"; archived: boolean; touched: Touched }> | Readonly<{ t: "shut"; answer: Answer }>;
 const gate = async (c: Call, namespace: Namespace): Promise<Gate> => {
-  const record = await readNamespace(c.ctx, c.home, c.acc, namespace, c.now);
+  const record = await readNamespace(c.ctx, c.home, c.account, namespace, c.now);
   // What this request believed about the namespace, where the belief came from and how old it was.
   // Without it, a write accepted after an archive cannot be told from a write accepted before it.
   annotate("gate", { "gate.namespace": record.value.status, "gate.source": record.source, "gate.age_ms": record.age_ms });
@@ -350,18 +350,18 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   const idem = input.t === "ok" ? input.value[0][1] : none;
   const body = input.t === "ok" ? some(input.value[1]) : none;
-  const generated = given.t === "none" && idem.t === "some" ? await derivedUuid(`${c.acc}/${namespace}/${idem.value}`) : "";
+  const generated = given.t === "none" && idem.t === "some" ? await derivedUuid(`${c.account}/${namespace}/${idem.value}`) : "";
   const target = given.t === "some" ? given : map(names.key(generated), (key) => ({ key, display_key: generated }));
   return gated.t === "shut" || idem.t === "none" || body.t === "none" || target.t === "none"
     ? gated.t === "shut"
       ? gated.answer
       : refuse(400, "invalid_request", "invalid create")
     : (async () => {
-        const placed = await place(c, names.issuePool(c.acc, namespace));
+        const placed = await place(c, names.issuePool(c.account, namespace));
         const answer = await call(
           "entity",
           () => issueStub(c, namespace, target.value.key).create({
-            acc: c.acc,
+            account: c.account,
             namespace,
             key: target.value.key,
             display_key: target.value.display_key,
@@ -407,7 +407,7 @@ const patchIssue = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
       : (async () => {
         const [body, if_revision] = input.value[1];
         const change: IssueChange = { t: "issue", ...body };
-        const placed = await place(c, names.issuePool(c.acc, namespace));
+        const placed = await place(c, names.issuePool(c.account, namespace));
         const answer = await call("entity", () => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived }), P.LIMITS.rpc_entity_ms);
         return showEntity(c, answer, { noun: "issue", created_status: 200, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
@@ -533,7 +533,7 @@ const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "namespa
 //   - a client that needs its own write still gets it: a list sent with X-Read-Token has its own cache entry.
 // Lists of namespaces have no namespace record to read and use 0.
 const list = async (c: Call, pool: string, kind: "issues" | "namespaces", default_state: string, of: Option<Namespace>): Promise<Answer> => {
-  const view = of.t === "some" ? some(await readNamespace(c.ctx, c.home, c.acc, of.value, c.now)) : none;
+  const view = of.t === "some" ? some(await readNamespace(c.ctx, c.home, c.account, of.value, c.now)) : none;
   const max_age = getOr(map(view, (v) => v.value.list_max_age), 0);
   const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
   const made = await listing(c, pool, kind, default_state, max_age);
@@ -597,14 +597,14 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
   return input.t === "err" || idem.t === "none"
     ? invalid(input.t === "err" ? input.error : { reason: "Idempotency-Key missing", message: "a create needs an Idempotency-Key header (1 to 128 characters)" })
     : (async () => {
-        const placed = await place(c, names.namespacePool(c.acc));
+        const placed = await place(c, names.namespacePool(c.account));
         const answer = await call(
           "entity",
-          () => namespaceStub(c, namespace).create({ acc: c.acc, namespace, display_name, create_token: idem.value, hash: sent.hash, creator: c.tid, place: chosen, shards: placed.shards }),
+          () => namespaceStub(c, namespace).create({ account: c.account, namespace, display_name, create_token: idem.value, hash: sent.hash, creator: c.tid, place: chosen, shards: placed.shards }),
           P.LIMITS.rpc_entity_ms,
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
-        map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.home, c.acc, namespace, { status: "active", list_max_age: 0, place: chosen }, c.now) : none));
+        map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.home, c.account, namespace, { status: "active", list_max_age: 0, place: chosen }, c.now) : none));
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
@@ -618,7 +618,7 @@ const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> =>
     ? invalid(input.error)
     : (async () => {
         const [body, if_revision] = input.value[1];
-        const placed = await place(c, names.namespacePool(c.acc));
+        const placed = await place(c, names.namespacePool(c.account));
         const answer = await call(
           "entity",
           () => namespaceStub(c, namespace).patch({ op: opOf(c), hash: sent.hash, if_revision, archived: body.archived, list_max_age: body.list_max_age_seconds, shards: placed.shards }),
@@ -628,7 +628,7 @@ const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> =>
           andThen(answer, (r) => r.entity),
           (live) =>
             live.data.t === "namespace"
-              ? noteNamespace(c.home, c.acc, namespace, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age, place: live.data.place }, c.now)
+              ? noteNamespace(c.home, c.account, namespace, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age, place: live.data.place }, c.now)
               : none,
         );
         return showEntity(c, answer, { noun: "namespace", created_status: 200, write: "write", touched: placed.touched, attrs: placed.attrs });
@@ -649,7 +649,7 @@ const mintToken = async (env: Cloudflare.Env, request: Request, principal: Princ
   const text = await bounded(request.text(), P.LIMITS.rpc_entity_ms);
   const body = both(noQuery(new URL(request.url).searchParams), mintSpec(andThen(text, json)));
   const minter: T.Minter = principal.t === "magic" ? { t: "magic" } : { t: "token", claims: principal.claims };
-  const lacking = body.t === "ok" && principal.t === "magic" && body.value[1].acc.t === "none";
+  const lacking = body.t === "ok" && principal.t === "magic" && body.value[1].account.t === "none";
   const minted =
     body.t === "ok" && !lacking
       ? some(T.mint(minter, { ...body.value[1], act: [...new Set(body.value[1].act)] }, { now_s: Math.floor(now / 1000), tid: crypto.randomUUID() }))
@@ -658,27 +658,27 @@ const mintToken = async (env: Cloudflare.Env, request: Request, principal: Princ
   return body.t === "err"
     ? invalid(body.error)
     : minted.t === "none"
-      ? invalid({ reason: "acc required", message: "`acc` is required with an operator token: the name of the account to mint for" })
+      ? invalid({ reason: "account required", message: "`account` is required with an operator token: the name of the account to mint for" })
       : minted.value.t === "err"
         ? minted.value.error === "invalid"
-          ? invalid({ reason: "scope or acc malformed", message: '`scope` must be "*", "{namespace}" or "{namespace}/{key}" in lower case, and `acc` a lower-case name' })
+          ? invalid({ reason: "scope or account malformed", message: '`scope` must be "*", "{namespace}" or "{namespace}/{key}" in lower case, and `account` a lower-case name' })
           : insufficient("a token cannot mint more than it holds: it needs the mint action, and the new token must stay in its account, jurisdiction, location hint and scope, use only its actions, and expire no later")
         : token.t === "none"
           ? refuse(503, "unavailable", "signing key unavailable")
           : jsonOk(
               201,
-              { token: token.value, tid: minted.value.value.tid, acc: minted.value.value.acc, ...placeJson(minted.value.value), scope: minted.value.value.scope, act: minted.value.value.act, exp: minted.value.value.exp },
+              { token: token.value, tid: minted.value.value.tid, account: minted.value.value.account, ...placeJson(minted.value.value), scope: minted.value.value.scope, act: minted.value.value.act, exp: minted.value.value.exp },
               { "cache-control": "no-store" }, // a response that carries a credential is never stored
               "ok",
               [],
-              { "minted.tid": minted.value.value.tid, "minted.acc": minted.value.value.acc, "minted.scope": minted.value.value.scope },
+              { "minted.tid": minted.value.value.tid, "minted.account": minted.value.value.account, "minted.scope": minted.value.value.scope },
             );
 };
 
 const revokeToken = async (c: Call): Promise<Answer> => {
   const sent = await readBody(c);
   const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
-  const config = stubOf(c.ctx.exports.AccountConfigDO, c.where, names.accountName(c.acc), P.LIMITS.rpc_config_ms);
+  const config = stubOf(c.ctx.exports.AccountConfigDO, c.where, names.accountName(c.account), P.LIMITS.rpc_config_ms);
   // Exactly one form: {tid, exp} for one token, or {before} for every token issued earlier.
   const revoke: Option<Revoke> =
     body.t === "err"
@@ -698,7 +698,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
           none: () => unavailable([]),
           some: (r) => {
             // Even when refused the record is the current one: note it.
-            noteRevocations(c.home, c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
+            noteRevocations(c.home, c.account, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
             return r.full
               ? refuse(409, "revocation_limit", `this account already holds ${r.revoked.length} single-token revocations, the most it can: revoke by time with {"before": <unix seconds>}`, r.touched)
               : jsonOk(200, { revoked_before: r.revoked_before, revoked: r.revoked.length }, {}, "ok", r.touched, {});
@@ -711,7 +711,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
 // Everything about issues happens where the namespace lives. Find that first; the handler then runs with
 // `where` set to it, so every object it reaches (issue, shard, pool record) is reached there.
 const inNamespace = async (c: Call, namespace: Namespace, handle: (at: Call) => Promise<Answer>): Promise<Answer> => {
-  const found = await locateNamespace(c.ctx, c.home, c.acc, namespace, c.now);
+  const found = await locateNamespace(c.ctx, c.home, c.account, namespace, c.now);
   const status = found.value.status;
   annotate("locate", { "locate.namespace": status, "locate.source": found.source, "locate.jurisdiction": found.value.place.jur, "locate.location_hint": found.value.place.loc });
   return status === "missing"
@@ -729,7 +729,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "token_revoke":
       return revokeToken(c);
     case "namespace_list":
-      return list(c, names.namespacePool(c.acc), "namespaces", "all", none);
+      return list(c, names.namespacePool(c.account), "namespaces", "all", none);
     case "namespace_create":
       return createNamespace(c, r.namespace, r.display_name);
     case "namespace_get":
@@ -739,7 +739,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "namespace_audit":
       return inNamespace(c, r.namespace, (at) => audit(at, r.namespace));
     case "issue_list":
-      return inNamespace(c, r.namespace, (at) => list(at, names.issuePool(c.acc, r.namespace), "issues", "open", some(r.namespace)));
+      return inNamespace(c, r.namespace, (at) => list(at, names.issuePool(c.account, r.namespace), "issues", "open", some(r.namespace)));
     case "issue_post":
       return inNamespace(c, r.namespace, (at) => createIssue(at, r.namespace, none));
     case "issue_put":
@@ -774,7 +774,7 @@ const audit = async (c: Call, namespace: Namespace): Promise<Answer> => {
   const index = getOr(andThen(q("shard"), intOf), 0);
   const limit = Math.min(AUDIT_PAGE, Math.max(1, getOr(andThen(q("limit"), intOf), AUDIT_PAGE)));
   const after = andThen(q("after"), decodeCursor);
-  const pool = names.issuePool(c.acc, namespace);
+  const pool = names.issuePool(c.account, namespace);
   // Shard 0 always exists and echoes the pool's version: follow it, so the walk covers shards added by growth.
   const first = await readPool(c.ctx, c.where, pool, c.now);
   const probe = await bounded(
@@ -854,8 +854,8 @@ const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Kn
         ? { answer: await mintToken(env, request, principal, now), attrs: base }
         : { answer: insufficient("a magic token only mints tokens"), attrs: base };
     case "token": {
-      const attrs: Attrs = { ...base, acc: principal.acc, jurisdiction: principal.claims.jur, location_hint: principal.claims.loc, "token.tid": principal.claims.tid, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
-      const c: Call = { ctx, env, request, url: new URL(request.url), now, acc: principal.acc, home: { jur: principal.claims.jur, loc: principal.claims.loc }, where: { jur: principal.claims.jur, loc: principal.claims.loc }, tid: principal.claims.tid, touched: authn.touched };
+      const attrs: Attrs = { ...base, account: principal.account, jurisdiction: principal.claims.jur, location_hint: principal.claims.loc, "token.tid": principal.claims.tid, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
+      const c: Call = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jur: principal.claims.jur, loc: principal.claims.loc }, where: { jur: principal.claims.jur, loc: principal.claims.loc }, tid: principal.claims.tid, touched: authn.touched };
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace.
       return r.t === "token_mint"

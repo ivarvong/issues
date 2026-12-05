@@ -30,7 +30,7 @@ const behind = async (): Promise<readonly string[]> => {
 const call = (token: string, method: string, path: string, body: string): Promise<Response> =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(body === "" ? {} : { body }) });
 
-const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ acc: "smoke", scope: "*", act: ["read", "write", "admin"], ttl_seconds: 3600 }));
+const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ account: "smoke", scope: "*", act: ["read", "write", "admin"], ttl_seconds: 3600 }));
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
 
 const keys = await behind();
@@ -38,8 +38,8 @@ const started = performance.now();
 const worker = (w: number): Promise<number> =>
   keys
     .filter((_, i) => i % width === w)
-    .reduce<Promise<number>>(async (acc, key) => {
-      const n = await acc;
+    .reduce<Promise<number>>(async (sum, key) => {
+      const n = await sum;
       const res = await call(token, "GET", `/v1/namespaces/${namespace}/issues/${key}`, "");
       await res.text();
       return n + (res.status === 200 ? 1 : 0);

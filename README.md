@@ -316,7 +316,7 @@ POST /v1/tokens
 
 201
 Cache-Control: no-store
-{"token":"<token>","tid":"32bb7188-9639-4e47-823a-9257914b4919","acc":"readme","scope":"docs/fix-login","act":["read"],"exp":1796497721}
+{"token":"<token>","tid":"32bb7188-9639-4e47-823a-9257914b4919","account":"readme","scope":"docs/fix-login","act":["read"],"exp":1796497721}
 ```
 
 | Field | Rule |
@@ -326,7 +326,7 @@ Cache-Control: no-store
 | `ttl_seconds` | required. 1 to 7,776,000 (90 days). There is no default |
 | `jurisdiction` | optional, operator token only. `eu`, `us` or `fedramp`. See [Data location](#data-location) |
 | `location_hint` | optional, operator token only. `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me` |
-| `acc` | only with an operator token, where it is required: the account to mint for |
+| `account` | only with an operator token, where it is required: the account to mint for |
 
 - Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`.
 - The namespace or issue named by the scope need not exist yet.
@@ -360,12 +360,12 @@ What a jurisdiction does **not** cover:
 The operator gives you one of two things.
 
 - **An account token.** Use it as is.
-- **An operator token.** It does one thing: mint. Mint yourself an account token with it, naming the account in `acc`. The name is your choice (lower case), and the account exists once a token for it does:
+- **An operator token.** It does one thing: mint. Mint yourself an account token with it, naming the account in `account`. The name is your choice (lower case), and the account exists once a token for it does:
 
   ```
   POST /v1/tokens
   Authorization: Bearer <operator token>
-  {"acc":"readme","scope":"*","act":["read","write","admin","mint"],"ttl_seconds":3600}
+  {"account":"readme","scope":"*","act":["read","write","admin","mint"],"ttl_seconds":3600}
   ```
 
   On any other endpoint an operator token gets `403`.

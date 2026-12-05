@@ -47,9 +47,9 @@ const run = async (ctx: Ctx, place: Place, pool: string, st: M.ListStep, touched
   const answers = st.reply.t === "pending" ? await Promise.all(st.effects.map((e) => perform(ctx, place, pool, e))) : [];
   // Feed every answer through the machine; the first decisive reply stands.
   const next = answers.reduce<M.ListStep>(
-    (acc, a) => {
-      const s = M.listStep(acc.state, a.msg);
-      return { state: s.state, effects: [...acc.effects, ...s.effects], reply: acc.reply.t === "pending" ? s.reply : acc.reply };
+    (sum, a) => {
+      const s = M.listStep(sum.state, a.msg);
+      return { state: s.state, effects: [...sum.effects, ...s.effects], reply: sum.reply.t === "pending" ? s.reply : sum.reply };
     },
     { state: st.state, effects: [], reply: st.reply },
   );

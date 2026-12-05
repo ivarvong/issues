@@ -82,9 +82,9 @@ export class AccountConfigDO extends DurableObject {
     const folded = answers
       .filter((a) => a.acked)
       .reduce<Readonly<{ record: P.PoolRecord; effects: readonly P.ConfigEffect[] }>>(
-        (acc, a) => {
-          const next = P.poolStep(pool, acc.record, { t: "ack", shard: a.call.shard, version: a.call.pool_version }, limits);
-          return { record: next.record, effects: [...acc.effects, ...next.effects] };
+        (sum, a) => {
+          const next = P.poolStep(pool, sum.record, { t: "ack", shard: a.call.shard, version: a.call.pool_version }, limits);
+          return { record: next.record, effects: [...sum.effects, ...next.effects] };
         },
         // Folded onto the record as stored NOW, not as it was before the calls: another request may have
         // moved the pool while this one waited, and an ack for a version that is no longer current counts

@@ -11,7 +11,7 @@ import * as T from "../core/token.ts";
 import { annotate } from "../telemetry.ts";
 import { sign } from "./auth.ts";
 
-const ACC = "canary";
+const ACCOUNT = "canary";
 const NAMESPACE = "canary";
 const BASE = `https://canary.internal/v1/namespaces/${NAMESPACE}`;
 
@@ -63,7 +63,7 @@ export const runCanary = async (ctx: ExecutionContext, env: Cloudflare.Env, hand
   const now = Date.now();
   const claims = T.mint(
     { t: "magic" },
-    { acc: some(ACC), scope: "*", act: ["read", "write", "admin"], ttl_seconds: 300, jurisdiction: none, location_hint: none },
+    { account: some(ACCOUNT), scope: "*", act: ["read", "write", "admin"], ttl_seconds: 300, jurisdiction: none, location_hint: none },
     { now_s: Math.floor(now / 1000), tid: crypto.randomUUID() },
   );
   const token = claims.t === "ok" ? await sign(env, "k1", claims.value) : none;

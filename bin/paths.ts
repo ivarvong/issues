@@ -68,7 +68,7 @@ const prune = (u: unknown): unknown =>
   Array.isArray(u)
     ? u.map(prune)
     : match(bag(u), { some: (r) => Object.fromEntries(Object.entries(r).filter(([k]) => !DROP.includes(k)).map(([k, x]) => [k, prune(x)])), none: () => u });
-const scrub = (s: string): string => [...secrets].filter((t) => t.length >= 16).reduce((acc, t) => acc.replaceAll(t, "<token>"), s);
+const scrub = (s: string): string => [...secrets].filter((t) => t.length >= 16).reduce((sum, t) => sum.replaceAll(t, "<token>"), s);
 const write = (file: string, value: unknown): void => writeFileSync(file, `${scrub(JSON.stringify(value, (_k, x: unknown) => x, 1))}\n`);
 
 // ---- the paths -------------------------------------------------------------------------------------------------
@@ -103,11 +103,11 @@ const WROTE = ["issue.transition", "IndexShard.put", "shard.put"];
 // A fresh object has no send in flight, so its first revision's stream.send is its own. Later revisions may ride on
 // an earlier request's send (one send at a time per object), so only creates require the line.
 const CREATED = [...WROTE, "stream.send"];
-const mint = (scope: string, act: readonly string[], ttl_seconds: number, auth: string, acc: Flat = {}): Req => SEND("POST", "/v1/tokens", { ...acc, scope, act, ttl_seconds }, {}, auth);
+const mint = (scope: string, act: readonly string[], ttl_seconds: number, auth: string, account: Flat = {}): Req => SEND("POST", "/v1/tokens", { ...account, scope, act, ttl_seconds }, {}, auth);
 
 const table: readonly Path[] = [
   // ---- tokens
-  path("token-mint-magic-201", "token", "A magic token mints an account token. Minting verifies and signs: it calls no object and writes nothing.", { status: 201, op: "token.mint", ...QUIET, "calls.AccountConfigDO": 0, "sql.writes": 0 }, [], () => mint("*", ["read", "write", "admin", "mint"], 3600, "magic", { acc: "smoke" }), tokenOf("admin")),
+  path("token-mint-magic-201", "token", "A magic token mints an account token. Minting verifies and signs: it calls no object and writes nothing.", { status: 201, op: "token.mint", ...QUIET, "calls.AccountConfigDO": 0, "sql.writes": 0 }, [], () => mint("*", ["read", "write", "admin", "mint"], 3600, "magic", { account: "smoke" }), tokenOf("admin")),
   path("token-mint-narrow-201", "token", "A token mints a narrower token (one issue, read only). Still no object is called on the request path.", { status: 201, op: "token.mint", ...QUIET }, [], () => mint(`${run_id}/fix-login`, ["read"], 1800, "admin"), tokenOf("narrow")),
   path("token-mint-short-201", "token", "A token with a one-second lifetime can be minted; its expiry is a claim inside the token.", { status: 201, op: "token.mint", ...QUIET }, [], () => mint("*", ["read"], 1, "admin"), tokenOf("short")),
   path("token-mint-victim-201", "token", "A token minted to be revoked later in this run.", { status: 201, op: "token.mint", ...QUIET }, [], () => mint("*", ["read"], 1800, "admin"), tokenOf("victim")),
@@ -357,7 +357,7 @@ const byId = (events: readonly unknown[]): readonly unknown[] =>
 
 const ACTORS = ["IssueDO", "NamespaceDO", "IndexShard", "AccountConfigDO", "ListEntry", "ConfigEntry"];
 const HOSTS: Readonly<Record<string, string>> = { "config.internal": "ConfigEntry", "list.internal": "ListEntry" };
-const GATEWAY_KEYS = ["op", "outcome", "status", "acc", "namespace", "indexed", "rehome", "index_lag_ms", "pool.k", "pool.version", "cache.status", "config.miss", "minted.scope"];
+const GATEWAY_KEYS = ["op", "outcome", "status", "account", "namespace", "indexed", "rehome", "index_lag_ms", "pool.k", "pool.version", "cache.status", "config.miss", "minted.scope"];
 const LOG_DROP = ["span", "token.tid", "minted.tid", "level"];
 
 type Span = Readonly<{

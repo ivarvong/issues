@@ -9,9 +9,9 @@ import { getOr, option } from "../src/core/option.ts";
 
 const ACCOUNT = "5ad2236b39de4c8bd8f6270ea63f3ea9";
 const BUCKET = "issues-events";
-const DEFAULT = `SELECT ns AS namespace, count(*) AS issues, sum(CASE WHEN state = 'open' THEN 1 ELSE 0 END) AS open
-FROM (SELECT ns, key, state, row_number() OVER (PARTITION BY acc, ns, key ORDER BY revision DESC) AS n FROM issues.events WHERE kind = 'issue')
-WHERE n = 1 GROUP BY ns ORDER BY issues DESC LIMIT 20`;
+const DEFAULT = `SELECT namespace, count(*) AS issues, sum(CASE WHEN state = 'open' THEN 1 ELSE 0 END) AS open
+FROM (SELECT namespace, key, state, row_number() OVER (PARTITION BY account, namespace, key ORDER BY revision DESC) AS n FROM issues.events WHERE kind = 'issue')
+WHERE n = 1 GROUP BY namespace ORDER BY issues DESC LIMIT 20`;
 
 const token = readFileSync(getOr(option(process.env["BASIN_TOKEN_FILE"]), `${homedir()}/.config/ephem/r2-admin-token`), "utf8").trim();
 const query = getOr(option(process.argv[2]), DEFAULT);

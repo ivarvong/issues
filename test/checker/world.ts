@@ -138,7 +138,7 @@ const tell = (w: World, core: Core, id: string, msg: E.Msg): Told => {
       [!same(step.state.entity, durable), `${id}: state not stored (entity first)`],
       [firstCall >= 0 && firstCall < lastStore, `${id}: shard called before commit`],
       [calls.length > 1, `${id}: more than one shard call in flight`],
-    ].reduce<World>((acc, [bad, message]) => flag(acc, bad === true, String(message)), next),
+    ].reduce<World>((sum, [bad, message]) => flag(sum, bad === true, String(message)), next),
     reply: step.reply,
   };
 };
@@ -159,7 +159,7 @@ const msgOf = (w: World, op: Op, shards: readonly string[]): E.Msg => {
       return {
         t: "create",
         address_ok: true,
-        identity: { acc: "acme", namespace: "main", id: op.id, display: op.id.toUpperCase(), create_token: op.token, create_hash: "", creator: "u" },
+        identity: { account: "acme", namespace: "main", id: op.id, display: op.id.toUpperCase(), create_token: op.token, create_hash: "", creator: "u" },
         data: { t: "issue", title: "t", body: "", state: "open", labels: [], assignee: none, comment_count: 0, next_comment_seq: 1 },
         shards,
       };
@@ -197,16 +197,16 @@ const countsOf = (m: ShardModel): M.Counts => ({ total: Object.keys(m.rows).leng
 
 const applyShard = (m: ShardModel, shard: S.Shard, effects: readonly S.ShardEffect[]): ShardModel =>
   effects.reduce<ShardModel>(
-    (acc, e) => {
+    (sum, e) => {
       switch (e.t) {
         case "row_put":
-          return { ...acc, rows: sorted({ ...acc.rows, [e.row.id]: e.row }) };
+          return { ...sum, rows: sorted({ ...sum.rows, [e.row.id]: e.row }) };
         case "meta":
         case "label_add":
         case "label_del":
         case "ask_grow":
         case "ask_seal":
-          return acc;
+          return sum;
       }
     },
     { ...m, shard },
@@ -247,7 +247,7 @@ const configure = (w: World, core: Core, sc: Scenario, msg: P.ConfigMsg): World 
 
 const settleConfig = (w: World, core: Core, sc: Scenario): World =>
   w.wire.reduce<World>(
-    (acc, m) => (m.t === "config" ? configure(acc, core, sc, m.msg) : acc),
+    (sum, m) => (m.t === "config" ? configure(sum, core, sc, m.msg) : sum),
     { ...w, wire: w.wire.filter((m) => m.t !== "config") },
   );
 
@@ -534,7 +534,7 @@ const drain = (w: World, core: Core, sc: Scenario, fuel: number): World =>
 const nudge = (w: World, core: Core, sc: Scenario): World => {
   // No client returns: the only thing that moves an entity now is its own retry timer.
   const poked = Object.entries(w.entities).reduce<World>(
-    (acc, [id, cell]) => (cell.alarm ? tell(acc, core, id, { t: "alarm" }).world : acc),
+    (sum, [id, cell]) => (cell.alarm ? tell(sum, core, id, { t: "alarm" }).world : sum),
     { ...w, wire: [...w.wire, { t: "config", msg: { t: "get" } }] },
   );
   return drain(poked, core, sc, 500);
@@ -569,7 +569,7 @@ export const initialWorld = (sc: Scenario): World => {
 };
 
 export const quiescent = (w0: World, core: Core, sc: Scenario): readonly string[] => {
-  const w = [1, 2, 3, 4].reduce<World>((acc) => nudge(acc, core, sc), drain(w0, core, sc, 500));
+  const w = [1, 2, 3, 4].reduce<World>((sum) => nudge(sum, core, sc), drain(w0, core, sc, 500));
   const live = Object.entries(w.entities).flatMap(([id, c]) => (c.durable.t === "live" ? [[id, c.durable] as const] : []));
   const paged = walk(w, core, none, [], 20);
   return [

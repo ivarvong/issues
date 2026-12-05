@@ -35,7 +35,7 @@ const fresh = (write: Got): Readonly<Record<string, string>> => ({ "x-read-token
 const listed = async (w: Readonly<{ token: string; namespace: string }>, after: Got): Promise<readonly string[]> => keys(await get(w.token, `${w.namespace}/issues?state=all`, fresh(after)));
 // Fire the issue's retry timer now, as the runtime would when it comes due. true: a timer was armed.
 const stubOf = (namespace: string, key: string): Option<DurableObjectStub> =>
-  andThen(names.acc("acme"), (a) => andThen(names.namespace(namespace), (n) => map(names.key(key), (k) => exports.IssueDO.getByName(names.issueName(a, n, k)))));
+  andThen(names.account("acme"), (a) => andThen(names.namespace(namespace), (n) => map(names.key(key), (k) => exports.IssueDO.getByName(names.issueName(a, n, k)))));
 const alarm = (namespace: string, key: string): Promise<boolean> =>
   match(stubOf(namespace, key), { some: (stub) => runDurableObjectAlarm(stub), none: () => Promise.resolve(false) });
 const settle = (): Promise<void> => new Promise((done) => setTimeout(done, 50));
@@ -200,7 +200,7 @@ test("an unanswered call is reported with its site, how it failed and how long i
 // ---- the pool record under concurrent change ---------------------------------------------------------
 
 test("a seal that lands while a growth step waits on its shards is not overwritten when that step resumes", async () => {
-  const named = andThen(names.acc("acme"), (a) => map(names.namespace("f-race"), (n) => ({ pool: names.issuePool(a, n), account: names.accountName(a) })));
+  const named = andThen(names.account("acme"), (a) => map(names.namespace("f-race"), (n) => ({ pool: names.issuePool(a, n), account: names.accountName(a) })));
   const { pool, account } = getOr(named, { pool: "", account: "" });
   const config = exports.AccountConfigDO.getByName(account);
   const gate = Promise.withResolvers<boolean>();

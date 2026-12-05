@@ -130,14 +130,14 @@ test("a patch replayed with an earlier key changes nothing", async () => {
   const path = `${w.namespace}/issues/replay`;
   await send(w.token, "PUT", path, { title: "start" }, idem("create"));
   const titles = ["A", "B", "C"];
-  const first = await titles.reduce<Promise<readonly number[]>>(async (acc, title) => {
-    const done = await acc;
+  const first = await titles.reduce<Promise<readonly number[]>>(async (sum, title) => {
+    const done = await sum;
     const got = await send(w.token, "PATCH", path, { title }, idem(`k-${title}`));
     return [...done, got.status];
   }, Promise.resolve([]));
   expect(first).toEqual([200, 200, 200]);
-  const replays = await titles.toReversed().reduce<Promise<readonly number[]>>(async (acc, title) => {
-    const done = await acc;
+  const replays = await titles.toReversed().reduce<Promise<readonly number[]>>(async (sum, title) => {
+    const done = await sum;
     const got = await send(w.token, "PATCH", path, { title }, idem(`k-${title}`));
     return [...done, got.status];
   }, Promise.resolve([]));
@@ -371,7 +371,7 @@ test("the body survives writes that do not touch it, and an eviction", async () 
 test("a place is set at mint, shown on the token, inherited, and cannot be changed by a minted token", async () => {
   const minted = object({ token: str, location_hint: str });
   const unset = { token: "", location_hint: "" };
-  const ask = { acc: "placed", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 };
+  const ask = { account: "placed", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 };
   const hinted = getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, location_hint: "weur" }), minted), unset);
   expect(hinted.location_hint).toBe("weur");
   const namespace = "/v1/namespaces/home";

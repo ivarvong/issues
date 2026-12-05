@@ -39,7 +39,7 @@ export type Kind = Readonly<{
 
 const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
   one INTEGER PRIMARY KEY CHECK (one = 1),
-  acc TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
+  account TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
   create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
 
 export type AuditVerdict = "ok" | "absent" | "orphan" | "behind" | "ahead";
@@ -63,9 +63,8 @@ const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
   return {
     ts: new Date().toISOString(),
     kind: cls,
-    acc: l.identity.acc,
-    // The one place the short name survives: the event stream's column is `ns`, and a stream's schema is fixed.
-    ns: l.identity.namespace,
+    account: l.identity.account,
+    namespace: l.identity.namespace,
     key: r.id,
     display_key: r.display_id,
     revision: r.revision,
@@ -126,8 +125,8 @@ export abstract class EntityDO extends DurableObject {
         [IDENTITY_DDL, ...this.kind().ddl, OP_DDL, GONE_DDL].forEach((ddl) => sql.exec(ddl));
         const i = e.identity;
         sql.exec(
-          "INSERT INTO identity (one, acc, namespace, key, display_key, create_token, create_hash, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
-          ...[i.acc, i.namespace, i.id, i.display, i.create_token, i.create_hash, i.creator, i.created_at],
+          "INSERT INTO identity (one, account, namespace, key, display_key, create_token, create_hash, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+          ...[i.account, i.namespace, i.id, i.display, i.create_token, i.create_hash, i.creator, i.created_at],
         );
         break;
       }

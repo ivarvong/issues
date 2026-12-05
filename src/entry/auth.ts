@@ -45,7 +45,7 @@ const isMagic = (env: Cloudflare.Env, hash: string): boolean =>
     .map((h) => h.length === hash.length && crypto.subtle.timingSafeEqual(text.encode(h), text.encode(hash)))
     .some((hit) => hit);
 
-export type Principal = Readonly<{ t: "magic" }> | Readonly<{ t: "token"; claims: T.Claims; acc: names.Acc }>;
+export type Principal = Readonly<{ t: "magic" }> | Readonly<{ t: "token"; claims: T.Claims; account: names.Account }>;
 export type Authn =
   | Readonly<{ t: "ok"; principal: Principal; touched: Touched }>
   | Readonly<{ t: "denied"; status: 401 | 503; code: string; touched: Touched }>;
@@ -69,12 +69,12 @@ export const authenticate = async (ctx: ExecutionContext, env: Cloudflare.Env, h
   const hash = token.t === "some" ? await sha256Hex(token.value) : "";
   const magic = token.t === "some" && isMagic(env, hash);
   const claims = token.t === "some" && !magic ? await claimsOf(env, token.value, hash, now) : none;
-  const acc = andThen(claims, (c) => names.acc(c.acc));
-  const revocations = acc.t === "some" ? await readRevocations(ctx, getOr(map(claims, (c): T.Place => ({ jur: c.jur, loc: c.loc })), T.ANYWHERE), acc.value, now) : none;
+  const account = andThen(claims, (c) => names.account(c.account));
+  const revocations = account.t === "some" ? await readRevocations(ctx, getOr(map(claims, (c): T.Place => ({ jur: c.jur, loc: c.loc })), T.ANYWHERE), account.value, now) : none;
   const denied = (status: 401 | 503, code: string): Authn => ({ t: "denied", status, code, touched: [] });
   return magic
     ? { t: "ok", principal: { t: "magic" }, touched: [] }
-    : claims.t === "none" || acc.t === "none"
+    : claims.t === "none" || account.t === "none"
       ? denied(401, "invalid_token")
       : match(revocations, {
           // Unreadable and no copy under an hour old: fail closed.
@@ -82,7 +82,7 @@ export const authenticate = async (ctx: ExecutionContext, env: Cloudflare.Env, h
           some: (r): Authn => {
             switch (T.validity(claims.value, Math.floor(now / 1000), r.value)) {
               case "valid":
-                return { t: "ok", principal: { t: "token", claims: claims.value, acc: acc.value }, touched: r.touched };
+                return { t: "ok", principal: { t: "token", claims: claims.value, account: account.value }, touched: r.touched };
               case "expired":
                 return denied(401, "token_expired");
               case "revoked":

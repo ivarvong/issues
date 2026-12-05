@@ -36,7 +36,7 @@ import type { Fail, Outcome, Row } from "./types.ts";
 // ---- data --------------------------------------------------------------------------------------------
 
 export type Identity = Readonly<{
-  acc: string;
+  account: string;
   namespace: string; // normalized
   id: string; // normalized issue key, or the normalized namespace name for a namespace
   display: string; // casing as given at create, display only
@@ -111,7 +111,7 @@ export type ShardResult = Outcome | "error"; // "error": exception or timeout, t
 export type Msg =
   | Readonly<{
       t: "create";
-      address_ok: boolean; // the shell recomputed its own name from acc/namespace/id and compared ids
+      address_ok: boolean; // the shell recomputed its own name from account/namespace/id and compared ids
       identity: Omit<Identity, "created_at">;
       data: Data;
       shards: readonly string[];

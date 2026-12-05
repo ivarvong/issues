@@ -13,7 +13,7 @@ const width = Number(getOr(option(process.argv[4]), "50"));
 const call = (token: string, method: string, path: string, body: string, headers: Readonly<Record<string, string>>): Promise<Response> =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, ...(body === "" ? {} : { body }) });
 
-const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ acc: "smoke", scope: "*", act: ["read", "write", "admin"], ttl_seconds: 3600 }), {});
+const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ account: "smoke", scope: "*", act: ["read", "write", "admin"], ttl_seconds: 3600 }), {});
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
 await call(token, "PUT", `/v1/namespaces/${namespace}`, "", { "idempotency-key": namespace });
 
@@ -21,8 +21,8 @@ await call(token, "PUT", `/v1/namespaces/${namespace}`, "", { "idempotency-key":
 type Tally = Readonly<{ created: number; indexed: number; failed: number; ms: readonly number[] }>;
 const worker = async (w: number): Promise<Tally> => {
   const mine = [...Array.from({ length: fill }).keys()].filter((i) => i % width === w);
-  return mine.reduce<Promise<Tally>>(async (acc, i) => {
-    const t = await acc;
+  return mine.reduce<Promise<Tally>>(async (sum, i) => {
+    const t = await sum;
     const started = performance.now();
     const res = await call(token, "PUT", `/v1/namespaces/${namespace}/issues/i-${i}`, JSON.stringify({ title: `issue ${i}`, labels: [`l${i % 5}`] }), { "idempotency-key": `i-${i}` });
     await res.text();

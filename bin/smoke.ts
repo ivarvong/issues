@@ -24,7 +24,7 @@ const call = async (token: string, method: string, path: string, body: Option<un
   return { status: res.status, body: json(text), headers: res.headers, ms };
 };
 
-const minted = await call(magic, "POST", "/v1/tokens", some({ acc: "smoke", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), {}, 201);
+const minted = await call(magic, "POST", "/v1/tokens", some({ account: "smoke", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), {}, 201);
 const token = getOr(map(andThen(minted.body, object({ token: str })), (b) => b.token), "");
 const namespace = `/v1/namespaces/${run}`;
 
@@ -78,7 +78,7 @@ await call(token, "POST", "/v1/tokens", some({ scope: "*", act: ["read"], ttl_se
 // accounts, and inside the EU one the issue, its shard, the pool record and the revocations must find each
 // other: created, indexed, listed by label, archived, revoked.
 const placed = (extra: Readonly<Record<string, string>>) =>
-  call(magic, "POST", "/v1/tokens", some({ acc: "smoke-resident", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600, ...extra }), {}, 201);
+  call(magic, "POST", "/v1/tokens", some({ account: "smoke-resident", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600, ...extra }), {}, 201);
 const tokenIn = async (extra: Readonly<Record<string, string>>): Promise<string> => getOr(map(andThen((await placed(extra)).body, object({ token: str })), (b) => b.token), "");
 const eu = await tokenIn({ jurisdiction: "eu", location_hint: "weur" });
 const plain = await tokenIn({});

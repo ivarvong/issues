@@ -10,12 +10,12 @@
     "required": true
   },
   {
-    "name": "acc",
+    "name": "account",
     "type": "string",
     "required": true
   },
   {
-    "name": "ns",
+    "name": "namespace",
     "type": "string",
     "required": true
   },

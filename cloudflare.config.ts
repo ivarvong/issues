@@ -13,7 +13,7 @@ export default defineConfig({
       MODE: bindings.text("production"),
       LIMITS: bindings.text("{}"),
       // Stream issues_events -> sink issues_events_sink -> Basin table issues.events in R2 bucket issues-events.
-      EVENTS: bindings.pipeline({ streamId: "47df871f12364d3c99ac05687fbe214d" }),
+      EVENTS: bindings.pipeline({ streamId: "7c6fea3d38c347d892dfe751b718c38c" }),
       TOKEN_KEY_k1: bindings.secret(),
       MAGIC_TOKEN_HASHES: bindings.secret(),
     },

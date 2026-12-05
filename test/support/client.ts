@@ -30,9 +30,9 @@ export const errorCode = (got: Got): string => getOr(map(read(got, object({ erro
 
 const tokenOf = (got: Got): string => getOr(map(read(got, object({ token: str })), (b) => b.token), "");
 
-// Mint from the magic token: an account-wide token for `acc`.
-export const mint = async (acc: string): Promise<string> =>
-  tokenOf(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { acc, scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 }));
+// Mint from the magic token: an account-wide token for `account`.
+export const mint = async (account: string): Promise<string> =>
+  tokenOf(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account, scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 }));
 // Mint a narrower token from one already held.
 export const narrow = async (token: string, scope: string, act: readonly string[]): Promise<string> =>
   tokenOf(await send(token, "POST", "/v1/tokens", { scope, act, ttl_seconds: 60 }));

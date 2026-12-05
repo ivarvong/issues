@@ -150,7 +150,7 @@ Each of these looks reasonable and breaks a rule. Do not introduce any of them, 
 | Do not | Why it fails here | Do instead |
 | --- | --- | --- |
 | Look tokens up in a store on each request | Puts shared state on every request path | Verify the signature. Only revocation is fetched, through the cache |
-| Take the account from the URL or a display name | It can be forged or renamed | The `acc` claim |
+| Take the account from the URL or a display name | It can be forged or renamed | The `account` claim |
 | Log tokens, bodies or free-text errors | Leaks secrets and cannot be queried | Token ID, fixed outcome values, structured attributes |
 | Call a Durable Object with `fetch`, or pass data outside RPC return values | It escapes the touch set and the trace | RPC methods that return `outcome` and `touched` |
 | Treat a load test as proof | It shows one run, not every interleaving | Touch-set tests, the interleaving checker, invariant queries |
@@ -162,7 +162,7 @@ There are three levels, and every object's name is a pure function of the accoun
 
 | Level | Identity | Authoritative object | Listed through |
 | --- | --- | --- | --- |
-| Account | `acc` claim in the token | none on request paths | not listable |
+| Account | `account` claim in the token | none on request paths | not listable |
 | Namespace | customer-supplied name | `NamespaceDO` | the account's namespace pool |
 | Issue | customer-supplied key, or a v4 UUID | `IssueDO` | the namespace's issue pool |
 
@@ -170,11 +170,11 @@ There are three levels, and every object's name is a pure function of the accoun
 
 | Class | `idFromName` argument |
 | --- | --- |
-| `IssueDO` | `issue:{acc}/{namespace}/{key}` |
-| `NamespaceDO` | `namespace:{acc}/{namespace}` |
-| `IndexShard`, issues of a namespace | `idx:{acc}/{namespace}#{n}` |
-| `IndexShard`, namespaces of an account | `idx:{acc}#{n}` |
-| `AccountConfigDO` | `account:{acc}` |
+| `IssueDO` | `issue:{account}/{namespace}/{key}` |
+| `NamespaceDO` | `namespace:{account}/{namespace}` |
+| `IndexShard`, issues of a namespace | `idx:{account}/{namespace}#{n}` |
+| `IndexShard`, namespaces of an account | `idx:{account}#{n}` |
+| `AccountConfigDO` | `account:{account}` |
 
 `{namespace}` and `{key}` are always the normalized forms. `{n}` is a decimal shard number starting at 0.
 
@@ -183,7 +183,7 @@ There are three levels, and every object's name is a pure function of the accoun
 - **Names are case-insensitive and case-preserving.** `Fix-Login`, `fix-login` and `FIX-LOGIN` are the same issue. The casing given at creation is stored and returned.
 - **Validate first, then fold.** Reject the raw input unless every character is in `A-Z a-z 0-9 . _ -`. Only then lowercase it. Do not apply Unicode normalization, because it would let look-alike characters alias ASCII names.
 - **Namespace name:** 1 to 64 characters. **Issue key:** 1 to 128 characters. A v4 UUID is generated when the client supplies no key.
-- **Reserved characters:** `/`, `#` and `:` are outside the allowed set, so names cannot collide across levels. Validate the `acc` claim the same way.
+- **Reserved characters:** `/`, `#` and `:` are outside the allowed set, so names cannot collide across levels. Validate the `account` claim the same way.
 - **One implementation,** in `core/names.ts`, used by the gateway, token scopes, cache paths and telemetry. Nothing else lowercases or compares names.
 - **The function never changes for an existing name.** A later version may accept more characters, but it must return the same result for every name valid today. The allowed set can be widened and never narrowed.
 - **No renames.** A new name is a new object.
@@ -195,7 +195,7 @@ Each entity stores who it is in a row that is written once and never changed. Th
 - **Separate table.** Identity lives in its own `identity` table, apart from mutable state. No code path contains an `UPDATE` or `DELETE` against it.
 - **Existence is the identity row.** An entity exists if and only if that row is present. "Is this name taken" is answered by nothing else.
 - **Atomic claim.** Create checks for the row and inserts it in one synchronous transaction, with no `await` between the check and the insert.
-- **Address check.** Create receives `acc`, `namespace` and `key`. Before writing, the object recomputes its own name from them and confirms that `idFromName` of that name equals its own ID. On a mismatch it returns `conflict` and writes nothing. This stops a caller bug from storing one identity at another address.
+- **Address check.** Create receives `account`, `namespace` and `key`. Before writing, the object recomputes its own name from them and confirms that `idFromName` of that name equals its own ID. On a mismatch it returns `conflict` and writes nothing. This stops a caller bug from storing one identity at another address.
 - **Original casing is display only.** `display_key` is returned in responses and carried in index rows as `display_id`. It is never used to address, compare, authorize or build a cache key.
 - **A second create never alters identity.** The same key in any casing with the same token returns the stored issue with its original `display_key`. A different token returns `conflict`.
 - **Reads of a missing name write nothing.** Schema creation happens on the first successful create, never in the constructor and never on a read. A probe for a name that does not exist must leave the object with empty storage.
@@ -232,7 +232,7 @@ Tokens are stateless signed bearer tokens. Verifying one on a warm isolate perfo
 | Claim | Type | Meaning |
 | --- | --- | --- |
 | `tid` | string | Token ID, a v4 UUID |
-| `acc` | string | Account ID |
+| `account` | string | Account ID |
 | `scope` | string | `*`, `{namespace}` or `{namespace}/{key}`, normalized |
 | `act` | string array | Any of `read`, `write`, `admin`, `mint` |
 | `iat` | number | Issued at, seconds |
@@ -259,11 +259,11 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 
 ### Minting
 
-`POST /v1/tokens` with `{acc?, scope, act, ttl_seconds}`.
+`POST /v1/tokens` with `{account?, scope, act, ttl_seconds}`.
 
-- **Magic tokens:** the secret `MAGIC_TOKEN_HASHES` holds SHA-256 hashes of root tokens. A magic token may mint any token for any `acc`. Compare hashes in constant time.
-- **Ordinary tokens** need `mint`. The new token must have the same `acc`, a scope equal to or inside the minter's, actions that are a subset of the minter's, and an expiry no later than the minter's.
-- Minting writes nothing. Record `tid`, `acc`, `scope` and the minter's `tid` as span attributes.
+- **Magic tokens:** the secret `MAGIC_TOKEN_HASHES` holds SHA-256 hashes of root tokens. A magic token may mint any token for any `account`. Compare hashes in constant time.
+- **Ordinary tokens** need `mint`. The new token must have the same `account`, a scope equal to or inside the minter's, actions that are a subset of the minter's, and an expiry no later than the minter's.
+- Minting writes nothing. Record `tid`, `account`, `scope` and the minter's `tid` as span attributes.
 
 ### Revocation
 
@@ -310,7 +310,7 @@ interface Row {
 ### IssueDO
 
 ```ts
-create(i: { acc; namespace; key; display_key; create_token; creator;
+create(i: { account; namespace; key; display_key; create_token; creator;
             title; body; labels; assignee; shards: [string, string] })
   : { outcome; issue?; indexed: boolean; touched }
 get(): { outcome; issue?; touched }
@@ -328,7 +328,7 @@ ensureIndexed(i: { shards: [string, string] }): { outcome; indexed: boolean; tou
 -- Written once at create. Never updated, never deleted.
 CREATE TABLE identity (
   one INTEGER PRIMARY KEY CHECK (one = 1),
-  acc TEXT NOT NULL,
+  account TEXT NOT NULL,
   namespace TEXT NOT NULL,                    -- normalized
   key TEXT NOT NULL,                   -- normalized
   display_key TEXT NOT NULL,           -- casing as given at create
@@ -398,7 +398,7 @@ A shard created by its first call starts with `version = 0`, `pool_version = 0`.
 ### NamespaceDO
 
 ```ts
-create(i: { acc; namespace; display_name; create_token; creator; shards: [string, string] })
+create(i: { account; namespace; display_name; create_token; creator; shards: [string, string] })
   : { outcome; namespace?; indexed: boolean; touched }
 get(): { outcome; namespace?; touched }
 patch(i: { if_revision?: number; archived?: boolean; shards: [string, string] })
@@ -722,7 +722,7 @@ Use Workers Observability only. Tracing is automatic for RPC calls into Durable 
 | Attribute | Values |
 | --- | --- |
 | `op` | `issue.create`, `issue.get`, `issue.patch`, `comment.add`, `comment.edit`, `comment.remove`, `issue.list`, `namespace.create`, `namespace.get`, `namespace.patch`, `namespace.list`, `token.mint`, `token.revoke` |
-| `acc`, `namespace` | Account ID and normalized namespace |
+| `account`, `namespace` | Account ID and normalized namespace |
 | `outcome` | The `Outcome` value, or the HTTP status for errors with none |
 | `touch.issue`, `touch.namespace`, `touch.shard`, `touch.config` | Counts from the merged `touched` list |
 | `indexed` | `true` or `false` on writes |

@@ -25,8 +25,8 @@ const DDL = [
 
 // The identity table is shared with issues: for a namespace, `key` holds the normalized namespace name.
 const identityRow: Decoder<E.Identity> = (u) =>
-  map(object({ acc: str, namespace: str, display_key: str, create_token: str, create_hash: str, creator: str, created_at: int })(u), (r) => ({
-    acc: r.acc,
+  map(object({ account: str, namespace: str, display_key: str, create_token: str, create_hash: str, creator: str, created_at: int })(u), (r) => ({
+    account: r.account,
     namespace: r.namespace,
     id: r.namespace,
     display: r.display_key,
@@ -51,7 +51,7 @@ const namespaceRow = object({
 const kind: Kind = {
   cls: "namespace",
   ddl: DDL,
-  selfName: (i) => andThen(names.acc(i.acc), (a) => map(names.namespace(i.namespace), (n) => names.namespaceName(a, n))),
+  selfName: (i) => andThen(names.account(i.account), (a) => map(names.namespace(i.namespace), (n) => names.namespaceName(a, n))),
   load: (sql, identity) =>
     map(one(sql, namespaceRow, "SELECT * FROM namespace"), (r) => ({
       t: "live",
@@ -77,7 +77,7 @@ const kind: Kind = {
 };
 
 export type CreateNamespace = Readonly<{
-  acc: string;
+  account: string;
   namespace: string;
   display_name: string;
   create_token: string;
@@ -107,7 +107,7 @@ export class NamespaceDO extends EntityDO {
   }
 
   create(i: CreateNamespace): Promise<EntityReply> {
-    const identity = { acc: i.acc, namespace: i.namespace, id: i.namespace, display: i.display_name, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
+    const identity = { account: i.account, namespace: i.namespace, id: i.namespace, display: i.display_name, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
     const refusal = this.gate(this.createdWith(i.create_token, i.hash), false);
     return refusal.t === "some" ? Promise.resolve(this.refused(refusal.value)) : this.request({
       t: "create",

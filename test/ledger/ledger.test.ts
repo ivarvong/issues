@@ -18,7 +18,7 @@ const MISSING: Counts = { issue: -1, namespace: -1, shard: -1, config: -1 };
 const direct = (got: Got): Counts => getOr(map(got.touched, count), MISSING);
 
 test("minting a token touches nothing, by any route", async () => {
-  const minted = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { acc: "acme", scope: "*", act: ["read"], ttl_seconds: 60 });
+  const minted = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "acme", scope: "*", act: ["read"], ttl_seconds: 60 });
   expect([minted.status, getOr(minted.touched, [{ cls: "config", name: "missing header", via: "direct" }])]).toEqual([201, []]);
 });
 

@@ -174,7 +174,7 @@ export class IndexShard extends DurableObject {
 
   private async ask(name: string, e: Extract<S.ShardEffect, { t: "ask_grow" | "ask_seal" }>): Promise<void> {
     const ref = names.parseShard(name);
-    const account = match(ref, { some: (r) => names.poolAcc(r.pool), none: () => none });
+    const account = match(ref, { some: (r) => names.poolAccount(r.pool), none: () => none });
     await (ref.t === "some" && account.t === "some"
       ? call(
           "config.ask",
