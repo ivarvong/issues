@@ -13,6 +13,8 @@ export default defineConfig({
       MODE: bindings.text("production"),
       LIMITS: bindings.text("{}"),
       // Stream issues_events -> sink issues_events_sink -> Basin table issues.events in R2 bucket issues-events.
+      // Stream issues_reads -> sink issues_reads_sink -> Basin table issues.reads: one row per read through a cache.
+      READS: bindings.pipeline({ streamId: "e7f66b97909742ecb3d400570bad6d7b" }),
       EVENTS: bindings.pipeline({ streamId: "7c6fea3d38c347d892dfe751b718c38c" }),
       TOKEN_KEY_k1: bindings.secret(),
       MAGIC_TOKEN_HASHES: bindings.secret(),

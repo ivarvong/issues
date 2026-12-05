@@ -20,7 +20,7 @@ import type { Touched } from "../core/types.ts";
 import { poolRecordOf } from "../do/account-config.ts";
 import type { Place } from "../core/token.ts";
 import { ANYWHERE, jurisdictionOf, locationOf } from "../core/token.ts";
-import { bounded, call, named, placeFrom, stubOf } from "../rpc.ts";
+import { bounded, cachedFetch, call, named, origin, placeFrom, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 
 const POOL_VERSION = "max-age=31536000, immutable";
@@ -93,11 +93,11 @@ export class ConfigEntry extends WorkerEntrypoint {
     annotate("config.read", { route });
     switch (sound ? route : "") {
       case "GET pool":
-        return servePool({ ctx: this.ctx, place, pool: at("pool"), version: intOf(at("version")) });
+        return origin({ read: "pool", place, work: () => servePool({ ctx: this.ctx, place, pool: at("pool"), version: intOf(at("version")) }) });
       case "GET namespace":
-        return serveNamespace({ ctx: this.ctx, place, account: names.account(at("account")), namespace: names.namespace(at("namespace")) });
+        return origin({ read: "namespace", place, work: () => serveNamespace({ ctx: this.ctx, place, account: names.account(at("account")), namespace: names.namespace(at("namespace")) }) });
       case "GET revocations":
-        return serveRevocations(this.ctx, place, names.account(at("account")));
+        return origin({ read: "revocations", place, work: () => serveRevocations(this.ctx, place, names.account(at("account"))) });
       default: {
         annotate("config.bad_path", { outcome: "bad_path", names: given.join(",") });
         return new Response("{}", { status: 404, headers: { "cache-control": "no-store" } });
@@ -136,7 +136,7 @@ const urlOf = (asked: Asked, place: Place): string =>
   `https://config.internal/config?${named([["read", some(asked.read)], ...own(asked), ["jurisdiction", some(place.jurisdiction)], ["location_hint", some(place.location_hint)]])}`;
 
 const read = async <T>({ ctx, place, asked, decoder }: Readonly<{ ctx: Ctx; place: Place; asked: Asked; decoder: Decoder<T> }>): Promise<Option<Fetched<T>>> => {
-  const res = await call("config", () => ctx.exports.ConfigEntry.fetch(new Request(urlOf(asked, place))), P.LIMITS.rpc_config_ms);
+  const res = await cachedFetch({ site: "config", read: asked.read, place, work: () => ctx.exports.ConfigEntry.fetch(new Request(urlOf(asked, place))), bound_ms: P.LIMITS.rpc_config_ms });
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.rpc_config_ms) : none;
   return res.t === "some" && text.t === "some" && res.value.status !== 503
     ? some({

@@ -1,0 +1,9 @@
+[
+  { "name": "ts", "type": "timestamp", "required": true },
+  { "name": "layer", "type": "string", "required": true },
+  { "name": "read", "type": "string", "required": true },
+  { "name": "cache", "type": "string", "required": true },
+  { "name": "status", "type": "int32", "required": true },
+  { "name": "took_ms", "type": "int32", "required": true },
+  { "name": "jurisdiction", "type": "string", "required": true }
+]

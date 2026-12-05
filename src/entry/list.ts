@@ -15,7 +15,7 @@ import { andThen, getOr, map, match, none, option, some } from "../core/option.t
 import { LIMITS } from "../core/pool.ts";
 import type { Touch, Touched } from "../core/types.ts";
 import type { Place } from "../core/token.ts";
-import { bounded, call, placeFrom, stubOf } from "../rpc.ts";
+import { bounded, call, origin, placeFrom, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import { readPool, readPoolVersion } from "./config.ts";
 import { issueRowJson, namespaceRowJson } from "./http.ts";
@@ -114,7 +114,11 @@ const noStore = (status: number, code: string, touched: Touched): Response =>
   });
 
 export class ListEntry extends WorkerEntrypoint {
-  override async fetch(request: Request): Promise<Response> {
+  override fetch(request: Request): Promise<Response> {
+    return origin({ read: "list", place: placeFrom(new URL(request.url)), work: () => this.serve(request) });
+  }
+
+  private async serve(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const place = placeFrom(url);
     const parsed = parse(url.searchParams);

@@ -10,6 +10,7 @@ import { JURISDICTIONS, LOCATIONS } from "./core/token.ts";
 import { LIMITS } from "./core/pool.ts";
 import type { Limits } from "./core/pool.ts";
 import type { Place } from "./core/token.ts";
+import { env as bindings, waitUntil } from "cloudflare:workers";
 import { annotate } from "./telemetry.ts";
 
 // none: the call failed or outlived its bound. Either way the outcome is unknown.
@@ -70,6 +71,51 @@ export const hedged = async <T>(site: Site, work: () => T | Promise<T>, ms: numb
     return winner.a;
   };
   return early.t === "some" ? early.value : late();
+};
+
+// ---- reads through a cache -------------------------------------------------------------------------------
+// The claim to be able to cite: an object behind Workers Cache is read at the rate its value changes, not at
+// the rate it is asked for, and the caller's wait is the cache's, not the object's. So every such read is
+// recorded twice over:
+//   layer "cache":  what the caller saw. `cache` is the cf-cache-status (HIT, MISS, EXPIRED, STALE, UPDATING...),
+//                   `took_ms` the caller's whole wait. "UNANSWERED": nothing came back within the bound.
+//   layer "origin": the entrypoint behind the cache ran, which is the only time an object is read.
+// One log line each (percentiles to p99.9 in Workers Observability, kept 7 days) and one row each in the Basin
+// table issues.reads (exact percentiles to any depth, kept for good). Times are whole milliseconds: the
+// runtime's clock only advances across I/O, and not more finely than that.
+export type ReadLine = Readonly<{ layer: "cache" | "origin"; read: string; cache: string; status: number; took_ms: number; jurisdiction: string }>;
+export const noteRead = (line: ReadLine): void => {
+  annotate("read", { "read.layer": line.layer, "read.kind": line.read, "read.cache": line.cache, "read.status": line.status, "read.took_ms": line.took_ms, jurisdiction: line.jurisdiction });
+  waitUntil(
+    bounded(
+      door.pass("stream.send", () => bindings.READS.send([{ ts: new Date().toISOString(), ...line }])).then(
+        () => true,
+        () => false,
+      ),
+      LIMITS.rpc_stream_ms,
+    ),
+  );
+};
+// A fetch through Workers Cache to one of this Worker's own cached entrypoints, measured.
+export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonly<{ site: Site; read: string; place: Place; work: () => Promise<Response>; bound_ms: number }>): Promise<Option<Response>> => {
+  const started = Date.now();
+  const res = await call(site, work, bound_ms);
+  noteRead({
+    layer: "cache",
+    read,
+    cache: res.t === "some" ? getOr(option(res.value.headers.get("cf-cache-status")), "NONE") : "UNANSWERED",
+    status: res.t === "some" ? res.value.status : 0,
+    took_ms: Date.now() - started,
+    jurisdiction: place.jurisdiction,
+  });
+  return res;
+};
+// The entrypoint behind the cache, measured: it runs only when the cache did not answer by itself.
+export const origin = async ({ read, place, work }: Readonly<{ read: string; place: Place; work: () => Promise<Response> }>): Promise<Response> => {
+  const started = Date.now();
+  const res = await work();
+  noteRead({ layer: "origin", read, cache: "", status: res.status, took_ms: Date.now() - started, jurisdiction: place.jurisdiction });
+  return res;
 };
 
 // Stub options: the runtime may retry a retryable method, but starts no retry after our bound has passed.

@@ -8,6 +8,8 @@ declare namespace Cloudflare {
     MAGIC_TOKEN_HASHES: string;
     MODE: string; // "test" returns X-Touched and accepts LIMITS overrides; anything else is production
     // Pipelines stream `issues_events` -> Basin table issues.events (ops/basin/events.schema.json).
+    // Pipelines stream `issues_reads` -> Basin table issues.reads (ops/basin/reads.schema.json).
+    READS: { send(rows: readonly Readonly<Record<string, string | number | boolean>>[]): Promise<void> };
     EVENTS: { send(rows: readonly Readonly<Record<string, string | number | boolean>>[]): Promise<void> };
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only
   }

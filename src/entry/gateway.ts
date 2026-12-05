@@ -21,7 +21,7 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { bounded, call, hedged, named, stubOf } from "../rpc.ts";
+import { bounded, cachedFetch, call, hedged, named, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
@@ -556,7 +556,7 @@ const list = async ({ call: c, pool, kind, default_state, of }: Readonly<{ call:
   const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
   const made = await listing({ call: c, pool, kind, default_state, max_age });
   // Called through ctx.exports with no Authorization header, so Workers Cache can serve and coalesce it.
-  const res = made.t === "ok" && !missing ? await call("list", () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), P.LIMITS.list_ms) : none;
+  const res = made.t === "ok" && !missing ? await cachedFetch({ site: "list", read: "list", place: c.where, work: () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), bound_ms: P.LIMITS.list_ms }) : none;
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.list_ms) : none;
   return made.t === "err"
     ? invalid(made.error)

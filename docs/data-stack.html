@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloudflare data stack map</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&family=Instrument+Serif&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one wide drawing on a ruled sheet, read left to right; three short columns of notes under it. */
+:root {
+  --paper: #f3f2ee;
+  --sheet: #fbfaf8;
+  --ink: #17160f;
+  --muted: #6d6a60;
+  --rule: #d9d6cc;
+  --accent: #8a2433;
+  --display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+  --body: "Hanken Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #121210;
+    --sheet: #191917;
+    --ink: #ecebe4;
+    --muted: #98958a;
+    --rule: #33322d;
+    --accent: #e58a97;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --paper: #121210;
+  --sheet: #191917;
+  --ink: #ecebe4;
+  --muted: #98958a;
+  --rule: #33322d;
+  --accent: #e58a97;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--body);
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+main { max-width: 1320px; margin: 0 auto; padding: 48px 24px 72px; display: flex; flex-direction: column; gap: 36px; }
+header { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
+.eyebrow { font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+h1 { font-family: var(--display); font-weight: 400; font-size: clamp(34px, 5vw, 52px); line-height: 1.05; margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+header p { margin: 0; color: var(--muted); font-size: 16.5px; max-width: 62ch; }
+header p strong { color: var(--ink); font-weight: 500; }
+
+figure { margin: 0; display: flex; flex-direction: column; gap: 14px; }
+.sheet { background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px; overflow-x: auto; }
+.sheet svg { display: block; width: 100%; min-width: 980px; height: auto; }
+figcaption { color: var(--muted); font-size: 13.5px; max-width: 78ch; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 8px 28px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 10px; }
+.legend i { display: inline-block; width: 30px; height: 0; border-top: 1.5px solid var(--ink); }
+.legend i.w { border-top: 2px solid var(--accent); }
+.legend i.e { border-top: 1.5px dashed var(--muted); }
+.legend i.p { width: 22px; height: 12px; border: 1px dashed var(--muted); border-radius: 2px; }
+
+.notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--ink); }
+.notes section { padding: 18px 24px 4px 0; display: flex; flex-direction: column; gap: 10px; }
+.notes section + section { padding-left: 24px; border-left: 1px solid var(--rule); }
+h2 { font-family: var(--mono); font-weight: 500; font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; margin: 0; }
+h2 b { color: var(--accent); font-weight: 500; }
+ol { margin: 0; padding: 0; list-style: none; counter-reset: step; display: flex; flex-direction: column; gap: 8px; }
+ol li { counter-increment: step; position: relative; padding-left: 22px; font-size: 14.5px; }
+ol li::before { position: absolute; left: 0; top: 0; content: counter(step); font-family: var(--mono); font-size: 11.5px; color: var(--muted); padding-top: 3px; font-variant-numeric: tabular-nums; }
+dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 7px 16px; font-size: 14.5px; }
+dt { color: var(--ink); }
+dd { margin: 0; font-family: var(--mono); font-size: 12.5px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; padding-top: 2px; }
+code { font-family: var(--mono); font-size: 0.88em; }
+
+@media (max-width: 860px) {
+  .notes { grid-template-columns: 1fr; }
+  .notes section, .notes section + section { padding: 18px 0 12px; border-left: 0; }
+  .notes section + section { border-top: 1px solid var(--rule); }
+  main { padding: 32px 16px 56px; }
+}
+
+/* the drawing */
+.box { fill: var(--sheet); stroke: var(--ink); stroke-width: 1.25; }
+.box.key { stroke: var(--accent); stroke-width: 1.75; }
+.group { fill: none; stroke: var(--rule); stroke-width: 1; }
+.place { fill: none; stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 4; }
+.cache { fill: none; stroke: var(--ink); stroke-width: 1; stroke-dasharray: 5 4; }
+.t { font-family: var(--body); font-size: 14.5px; font-weight: 600; fill: var(--ink); }
+.s { font-family: var(--mono); font-size: 10.5px; fill: var(--muted); }
+.g { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--muted); }
+.l { font-family: var(--mono); font-size: 10.5px; fill: var(--ink); }
+.l.a { fill: var(--accent); }
+.l.m { fill: var(--muted); }
+.flow { fill: none; stroke: var(--ink); stroke-width: 1.4; }
+.flow.w { stroke: var(--accent); stroke-width: 2; }
+.flow.e { stroke: var(--muted); stroke-dasharray: 4 4; }
+.head { fill: var(--ink); }
+.head.w { fill: var(--accent); }
+.head.e { fill: var(--muted); }
+
+.used { stroke: var(--accent); stroke-width: 1.75; }
+.lane { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--muted); }
+.col { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--ink); }
+.band { stroke: var(--rule); stroke-width: 1; }
+.tablewrap { overflow-x: auto; border-top: 1px solid var(--ink); }
+table { border-collapse: collapse; width: 100%; min-width: 900px; font-size: 14px; }
+th { font-family: var(--mono); font-weight: 500; font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; text-align: left; color: var(--muted); padding: 14px 16px 10px 0; }
+td { vertical-align: top; padding: 12px 16px 12px 0; border-top: 1px solid var(--rule); }
+td:first-child { font-weight: 600; white-space: nowrap; }
+td.n { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+.pill { display: inline-block; font-family: var(--mono); font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--rule); color: var(--muted); white-space: nowrap; }
+.pill.on { border-color: var(--accent); color: var(--accent); }
+.prose { max-width: 70ch; display: flex; flex-direction: column; gap: 10px; }
+.prose p { margin: 0; }
+.small { color: var(--muted); font-size: 13.5px; max-width: 78ch; margin: 0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">Cloudflare data stack · mapped for the Issues API</div>
+    <h1>Four paths data can take, and the two we use</h1>
+    <p>Each row is one path from where data is produced to where someone acts on it. They differ in <strong>who decides what is recorded</strong> and <strong>how long it is kept</strong>: 7 days, 3 months, 30 days, or for good.</p>
+  </header>
+  <figure>
+    <div class="sheet"><svg viewBox="0 0 1250 600" role="img" aria-label="Four paths data takes on Cloudflare, each from where it is produced to where it is stored, queried and acted on: automatic telemetry into Workers Observability and Issues; chosen metrics into Analytics Engine; owned events through Basin Pipelines into Iceberg tables queried by Basin SQL; and a durable K2 log read by subscriptions. The Issues API uses the first and third today."><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0 L10 5 L0 10 z"/></marker></defs><text class="col" x="150" y="40">Produce</text><text class="col" x="430" y="40">Carry and keep</text><text class="col" x="710" y="40">Ask</text><text class="col" x="990" y="40">Act</text><line class="band" x1="30" y1="56" x2="1220" y2="56"/><text class="lane" x="30" y="104">Telemetry,</text><text class="lane" x="30" y="120">automatic</text><rect class="box used" x="150" y="78" width="230" height="70" rx="3"/><text class="t" x="164" y="106">Worker and objects</text><text class="s" x="164" y="125">logs and spans, automatic</text><line class="flow" x1="380" y1="113" x2="427" y2="113" marker-end="url(#ah)"/><rect class="box used" x="430" y="78" width="230" height="70" rx="3"/><text class="t" x="444" y="106">Workers Observability</text><text class="s" x="444" y="125">logs + traces · kept 7 days</text><line class="flow" x1="660" y1="113" x2="707" y2="113" marker-end="url(#ah)"/><rect class="box used" x="710" y="78" width="230" height="70" rx="3"/><text class="t" x="724" y="106">Query Builder · cf o11y</text><text class="s" x="724" y="125">filter, count, percentiles</text><line class="flow" x1="940" y1="113" x2="987" y2="113" marker-end="url(#ah)"/><rect class="box" x="990" y="78" width="230" height="70" rx="3"/><text class="t" x="1004" y="106">Issues</text><text class="s" x="1004" y="125">groups 5xx and exceptions</text><line class="band" x1="30" y1="186" x2="1220" y2="186"/><text class="lane" x="30" y="234">Numbers you</text><text class="lane" x="30" y="250">choose</text><rect class="box" x="150" y="208" width="230" height="70" rx="3"/><text class="t" x="164" y="236">writeDataPoint</text><text class="s" x="164" y="255">20 text, 20 number fields</text><line class="flow" x1="380" y1="243" x2="427" y2="243" marker-end="url(#ah)"/><rect class="box" x="430" y="208" width="230" height="70" rx="3"/><text class="t" x="444" y="236">Analytics Engine</text><text class="s" x="444" y="255">kept 3 months · sampled</text><line class="flow" x1="660" y1="243" x2="707" y2="243" marker-end="url(#ah)"/><rect class="box" x="710" y="208" width="230" height="70" rx="3"/><text class="t" x="724" y="236">SQL API</text><text class="s" x="724" y="255">aggregate by any field</text><line class="flow" x1="940" y1="243" x2="987" y2="243" marker-end="url(#ah)"/><rect class="box" x="990" y="208" width="230" height="70" rx="3"/><text class="t" x="1004" y="236">Custom dashboards</text><text class="s" x="1004" y="255">charts over the SQL</text><line class="band" x1="30" y1="316" x2="1220" y2="316"/><text class="lane" x="30" y="364">Events you</text><text class="lane" x="30" y="380">own for good</text><rect class="box used" x="150" y="338" width="230" height="70" rx="3"/><text class="t" x="164" y="366">EVENTS.send</text><text class="s" x="164" y="385">one row per revision</text><line class="flow" x1="380" y1="373" x2="427" y2="373" marker-end="url(#ah)"/><rect class="box used" x="430" y="338" width="230" height="70" rx="3"/><text class="t" x="444" y="366">Basin Pipelines</text><text class="s" x="444" y="385">stream → SQL → sink</text><line class="flow" x1="660" y1="373" x2="707" y2="373" marker-end="url(#ah)"/><rect class="box used" x="710" y="338" width="230" height="70" rx="3"/><text class="t" x="724" y="366">Iceberg table in R2</text><text class="s" x="724" y="385">Basin Catalog · no expiry</text><line class="flow" x1="940" y1="373" x2="987" y2="373" marker-end="url(#ah)"/><rect class="box used" x="990" y="338" width="230" height="70" rx="3"/><text class="t" x="1004" y="366">Basin SQL</text><text class="s" x="1004" y="385">or Spark, Trino, DuckDB</text><line class="band" x1="30" y1="446" x2="1220" y2="446"/><text class="lane" x="30" y="494">A log others</text><text class="lane" x="30" y="510">can follow</text><rect class="box" x="150" y="468" width="230" height="70" rx="3"/><text class="t" x="164" y="496">produce</text><text class="s" x="164" y="515">Worker binding or HTTP</text><line class="flow" x1="380" y1="503" x2="427" y2="503" marker-end="url(#ah)"/><rect class="box" x="430" y="468" width="230" height="70" rx="3"/><text class="t" x="444" y="496">K2 stream</text><text class="s" x="444" y="515">durable log · up to 30 days</text><line class="flow" x1="660" y1="503" x2="707" y2="503" marker-end="url(#ah)"/><rect class="box" x="710" y="468" width="230" height="70" rx="3"/><text class="t" x="724" y="496">Subscriptions</text><text class="s" x="724" y="515">up to 100, each sees all</text><line class="flow" x1="940" y1="503" x2="987" y2="503" marker-end="url(#ah)"/><rect class="box" x="990" y="468" width="230" height="70" rx="3"/><text class="t" x="1004" y="496">Consumers</text><text class="s" x="1004" y="515">at least once, in batches</text></svg></div>
+    <div class="legend"><span><i class="w"></i>used by the Issues API today</span><span><i></i>available, not used</span></div>
+    <figcaption>Durable Objects (SQLite) hold the truth and are not on this map: everything here is a copy of what they committed, made for looking, counting or following.</figcaption>
+  </figure>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Product</th><th>What it is</th><th>Keeps</th><th>Limits that matter</th><th>Here</th><th>Use for the Issues API</th></tr></thead>
+      <tbody><tr><td>Workers Observability</td><td>Logs and traces from every Worker and object, with no code</td><td class="n">7 days</td><td>50 GB a month included, then $0.25 per GB</td><td><span class="pill on">in use</span></td><td>Everything we know about production: the SLI, every root cause today</td></tr><tr><td>Issues</td><td>Groups uncaught exceptions, failed invocations, 5xx and error logs into issues; can hand one to a coding agent or webhook</td><td class="n">with the telemetry</td><td>Needs source maps for readable stacks</td><td><span class="pill">not used</span></td><td>Would have raised tonight's 24 RangeErrors as one issue the moment they happened. One config line</td></tr><tr><td>Analytics Engine</td><td>Metrics you write yourself, any cardinality, queried with SQL</td><td class="n">3 months</td><td>20 text + 20 number fields + 1 index per point; 250 points per request; sampled</td><td><span class="pill">not used</span></td><td>An SLI and per-account usage that outlive the 7-day telemetry. I had it and removed it; worth putting back for that reason only</td></tr><tr><td>Basin Pipelines</td><td>Stream in, SQL transform, sink out. Exactly-once into R2</td><td class="n">until delivered</td><td>Schema is fixed when the stream is made</td><td><span class="pill on">in use</span></td><td>Carries one row per committed revision</td></tr><tr><td>Basin Catalog</td><td>Iceberg tables inside an R2 bucket, open to any Iceberg engine</td><td class="n">no expiry</td><td>Compaction is a setting, hourly</td><td><span class="pill on">in use</span></td><td>Table issues.events: the history of every issue</td></tr><tr><td>Basin SQL</td><td>Serverless SQL over those tables</td><td class="n">n/a</td><td>Read only: no DDL or DML. About 0.7 s a query here</td><td><span class="pill on">in use</span></td><td>Audit and repair read from it; too slow to serve requests</td></tr><tr><td>K2</td><td>A durable log: produce records, many independent subscriptions read them, records stay until retention ends</td><td class="n">1 hour to 30 days</td><td>Public beta: 10 GB and 20 streams per account, 1 MB a record, 100 subscriptions. At least once, no ordering across workers, no dedup</td><td><span class="pill">not used</span></td><td>The missing piece: a change feed. One record per revision; subscribers are the list index repair, customer webhooks and the archive, each at its own pace</td></tr><tr><td>Queues</td><td>Messages for work to be done, delivered to a consumer and then gone</td><td class="n">until consumed</td><td>Not a log: one consumer, no replay</td><td><span class="pill">not used</span></td><td>Nothing here needs it once K2 exists</td></tr><tr><td>Logpush · OpenTelemetry export · Tail Workers</td><td>Three ways to send telemetry somewhere else</td><td class="n">n/a</td><td></td><td><span class="pill">not used</span></td><td>Not needed while everything stays on Cloudflare</td></tr><tr><td>Notifications</td><td>Alerts, delivered to chat, email, webhook</td><td class="n">n/a</td><td></td><td><span class="pill">not used</span></td><td>The burn-rate alerts are computed by a script I run by hand; they should page by themselves</td></tr></tbody>
+    </table>
+  </div>
+  <div class="prose">
+    <h2>What I would do, in order</h2>
+    <p><strong>Turn on Issues.</strong> It costs one line of config and reads the telemetry we already send. Today a 500 is found when someone runs the health report.</p>
+    <p><strong>Put a K2 change feed behind every committed revision.</strong> It gives customers webhooks and a way to sync, and gives us a replayable source for index repair that is faster than Basin SQL. It is in beta with a 10 GB cap, so it starts as a second copy beside the Pipelines stream, not a replacement.</p>
+    <p><strong>Write the SLI to Analytics Engine.</strong> One point per request: account, operation, status class. Three months of history where telemetry gives seven days.</p>
+    <p><strong>Let Notifications carry the burn-rate alerts.</strong></p>
+    <p>I would not add Queues, Logpush or an export: nothing here needs them, and using a product only to have used it is cost without a reader.</p>
+  </div>
+  <p class="small">Sources: Cloudflare developer docs for each product, read 2026-12-05 (K2 overview, limits, pricing and delivery guarantees; Workers Observability, Issues and pricing; Analytics Engine overview and limits; Basin Pipelines, Catalog and SQL). The Basin SQL latency and the "removed" note are from this project. Not checked: Custom dashboards and Notifications beyond their one-line descriptions, and whether Issues can be enabled through this project's config format.</p>
+</main>
+</body>
+</html>
