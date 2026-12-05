@@ -34,7 +34,8 @@ export const LIMITS = {
   rpc_shard_write_ms: 2_000,
   rpc_shard_read_ms: 3_000,
   rpc_config_ms: 5_000,
-  rpc_stream_ms: 5_000, // one send to the event stream
+  rpc_stream_ms: 5_000,
+  shard_report_ms: 60_000, // a shard that is being written reports its size at most this often // one send to the event stream
   list_ms: 10_000,
 } as const;
 export type Limits = Readonly<Record<keyof typeof LIMITS, number>>;

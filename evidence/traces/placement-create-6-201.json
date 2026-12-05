@@ -430,6 +430,1133 @@
   },
   {
    "source": {
+    "span": "issue.transition",
+    "method": "create",
+    "outcome": "ok",
+    "effects": "store_identity,store,store,call_shard",
+    "revision": 1,
+    "indexed_revision": 0
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796493655540,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "durableObjectId": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+    "eventType": "jsrpc",
+    "entrypoint": "IssueDO",
+    "executionModel": "durableObject",
+    "event": {
+     "rpcMethod": "create"
+    }
+   },
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000018",
+    "requestId": "1e945998bb933c18e56e487fd0f7940c",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "646052f2c5643390",
+    "trigger": "IssueDO.jsrpc",
+    "timestampNs": "1796493655540000000",
+    "service": "issues",
+    "type": "cf-worker",
+    "origin": "jsrpc",
+    "eventSize": 687
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b"
+     },
+     "invocation": {
+      "sequence": {
+       "number": 2
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "method": "shard_reply",
+    "outcome": "ok",
+    "effects": "store",
+    "jsrpc": {
+     "method": "create",
+     "target_kind": "entrypoint",
+     "operation": "call",
+     "caller_span_id": "7cc4954dabcabad1"
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "646052f2c5643390",
+    "parentSpanId": "15e4369dab81b2c2",
+    "name": "jsRpcCall",
+    "revision": 1,
+    "indexed_revision": 1,
+    "startTime": 1796493655540,
+    "endTime": 1796493655631,
+    "durationMS": 91
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000002",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "646052f2c5643390",
+    "trigger": "issues",
+    "parentSpanId": "15e4369dab81b2c2",
+    "transactionName": "RPC call: create",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000000",
+    "endTime": 1796493655631,
+    "endTimeNs": "1796493655631000000",
+    "timestampNs": "1796493655540000000",
+    "service": "issues",
+    "level": "info",
+    "message": "issues jsRpcCall OK",
+    "spanName": "jsRpcCall",
+    "type": "span",
+    "eventSize": 1163,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 1
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 0
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 3
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "0bd56a559c9c5fc8",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000003",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "0bd56a559c9c5fc8",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec SELECT name FROM sqlite_master WHERE typ",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000001",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000001",
+    "timestampNs": "1796493655540000001",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1425,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 0
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 2
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 4
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "CREATE TABLE IF NOT EXISTS identity (\n  one INTEGER PRIMARY KEY CHECK (one = 1),\n  acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,\n  create_token TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "9d2416eb79377cf2",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000004",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "9d2416eb79377cf2",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec CREATE TABLE IF NOT EXISTS identity ( on",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000002",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000002",
+    "timestampNs": "1796493655540000002",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1608,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 0
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 2
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 5
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "CREATE TABLE IF NOT EXISTS issue (\n    one INTEGER PRIMARY KEY CHECK (one = 1),\n    updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,\n    labels TEXT NOT NULL, assignee TEXT,\n    comment_count INTEGER NOT NULL DEFAULT 0, next_comment_seq INTEGER NOT NULL DEFAULT 1,\n    revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0, pending_remove TEXT,\n    last_op TEXT NOT NULL)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "5931af4f8960f990",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000005",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "5931af4f8960f990",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec CREATE TABLE IF NOT EXISTS issue ( one I",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000003",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000003",
+    "timestampNs": "1796493655540000003",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1803,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 0
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 2
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 6
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "CREATE TABLE IF NOT EXISTS comment (\n    seq INTEGER PRIMARY KEY, op TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,\n    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "02488b95e0c1171a",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000006",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "02488b95e0c1171a",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec CREATE TABLE IF NOT EXISTS comment ( seq",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000004",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000004",
+    "timestampNs": "1796493655540000004",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1548,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 0
+      },
+      "response": {
+       "rows_read": 2,
+       "rows_written": 1
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 7
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "b2256fa5adbd0f4e",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000007",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "b2256fa5adbd0f4e",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec CREATE INDEX IF NOT EXISTS comment_op ON",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000005",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000005",
+    "timestampNs": "1796493655540000005",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1414,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 7
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 1
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 8
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "INSERT INTO identity (one, acc, ns, key, display_key, create_token, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "6a325d6ff4d9a96a",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000008",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "6a325d6ff4d9a96a",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec INSERT INTO identity (one, acc, ns, key,",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000006",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000006",
+    "timestampNs": "1796493655540000006",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1481,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 13
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 1
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 9
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count,\n             next_comment_seq, revision, shard, indexed_revision, pending_remove, last_op)\n           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "99346cd31db001d7",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM0000000000000009",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "99346cd31db001d7",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec INSERT OR REPLACE INTO issue (one, updat",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000007",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000007",
+    "timestampNs": "1796493655540000007",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1612,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 13
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 1
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 10
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count,\n             next_comment_seq, revision, shard, indexed_revision, pending_remove, last_op)\n           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "1b83c8b5bffd4a65",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM000000000000000A",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "1b83c8b5bffd4a65",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec INSERT OR REPLACE INTO issue (one, updat",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000008",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000008",
+    "timestampNs": "1796493655540000008",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1612,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b"
+     },
+     "invocation": {
+      "sequence": {
+       "number": 11
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "objectId": "7f97afc277b751808119e50486467fcf2977f6b62592fa67690d495ec86dbdef",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "03ed78962c43ab87",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_subrequest",
+    "startTime": 1796493655540,
+    "endTime": 1796493655927,
+    "durationMS": 386
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM000000000000000B",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "03ed78962c43ab87",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "durable_object_subrequest",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000009",
+    "endTime": 1796493655927,
+    "endTimeNs": "1796493655927000000",
+    "timestampNs": "1796493655540000009",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_subrequest OK",
+    "spanName": "durable_object_subrequest",
+    "type": "span",
+    "eventSize": 1123,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b"
+     },
+     "invocation": {
+      "sequence": {
+       "number": 12
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "af834ef4b853017d",
+    "parentSpanId": "03ed78962c43ab87",
+    "name": "jsRpcSession",
+    "startTime": 1796493655540,
+    "endTime": 1796493655631,
+    "durationMS": 90
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM000000000000000C",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "af834ef4b853017d",
+    "trigger": "issues",
+    "parentSpanId": "03ed78962c43ab87",
+    "transactionName": "RPC session",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000010",
+    "endTime": 1796493655631,
+    "endTimeNs": "1796493655631000000",
+    "timestampNs": "1796493655540000010",
+    "service": "issues",
+    "level": "info",
+    "message": "issues jsRpcSession OK",
+    "spanName": "jsRpcSession",
+    "type": "span",
+    "eventSize": 984,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b"
+     },
+     "invocation": {
+      "sequence": {
+       "number": 13
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "jsrpc": {
+     "target_kind": "fetcher",
+     "operation": "call",
+     "method": "put"
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "2563bba2a831d73e",
+    "parentSpanId": "af834ef4b853017d",
+    "name": "jsRpcCall",
+    "startTime": 1796493655540,
+    "endTime": 1796493655631,
+    "durationMS": 90
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM000000000000000D",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "2563bba2a831d73e",
+    "trigger": "issues",
+    "parentSpanId": "af834ef4b853017d",
+    "transactionName": "RPC call: put",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000011",
+    "endTime": 1796493655631,
+    "endTimeNs": "1796493655631000000",
+    "timestampNs": "1796493655540000011",
+    "service": "issues",
+    "level": "info",
+    "message": "issues jsRpcCall OK",
+    "spanName": "jsRpcCall",
+    "type": "span",
+    "eventSize": 1037,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 1
+      },
+      "response": {
+       "rows_read": 4,
+       "rows_written": 0
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 14
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "731755215c5b65e0",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655540,
+    "endTime": 1796493655540,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM000000000000000E",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "731755215c5b65e0",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec SELECT name FROM sqlite_master WHERE typ",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000012",
+    "endTime": 1796493655540,
+    "endTimeNs": "1796493655540000012",
+    "timestampNs": "1796493655540000012",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1425,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
     "cloudflare": {
      "colo": "IAD",
      "script_name": "issues",
@@ -495,6 +1622,81 @@
     "spanName": "jsRpcSession",
     "type": "span",
     "eventSize": 984,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b"
+     },
+     "invocation": {
+      "sequence": {
+       "number": 16
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "jsrpc": {
+     "target_kind": "fetcher",
+     "operation": "call",
+     "method": "send"
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "78dfbefe5383dc39",
+    "parentSpanId": "47c480e47b0aa6dd",
+    "name": "jsRpcCall",
+    "startTime": 1796493655540,
+    "endTime": 1796493655927,
+    "durationMS": 386
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655540,
+   "$metadata": {
+    "id": "01M93NVFFM000000000000000G",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "78dfbefe5383dc39",
+    "trigger": "issues",
+    "parentSpanId": "47c480e47b0aa6dd",
+    "transactionName": "RPC call: send",
+    "startTime": 1796493655540,
+    "startTimeNs": "1796493655540000014",
+    "endTime": 1796493655927,
+    "endTimeNs": "1796493655927000000",
+    "timestampNs": "1796493655540000014",
+    "service": "issues",
+    "level": "info",
+    "message": "issues jsRpcCall OK",
+    "spanName": "jsRpcCall",
+    "type": "span",
+    "eventSize": 1040,
     "spanStatus": "unset"
    }
   },
@@ -1788,6 +2990,132 @@
   },
   {
    "source": {
+    "span": "issue.transition",
+    "method": "shard_reply",
+    "outcome": "ok",
+    "effects": "store",
+    "revision": 1,
+    "indexed_revision": 1
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796493655631,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "durableObjectId": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+    "eventType": "jsrpc",
+    "entrypoint": "IssueDO",
+    "executionModel": "durableObject",
+    "event": {
+     "rpcMethod": "create"
+    }
+   },
+   "$metadata": {
+    "id": "01M93NVFJF000000000000001K",
+    "requestId": "1e945998bb933c18e56e487fd0f7940c",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "646052f2c5643390",
+    "trigger": "IssueDO.jsrpc",
+    "timestampNs": "1796493655631000000",
+    "service": "issues",
+    "type": "cf-worker",
+    "origin": "jsrpc",
+    "eventSize": 660
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 13
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 1
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 17
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count,\n             next_comment_seq, revision, shard, indexed_revision, pending_remove, last_op)\n           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "32196191a471871b",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655631,
+    "endTime": 1796493655631,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655631,
+   "$metadata": {
+    "id": "01M93NVFJF000000000000000H",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "32196191a471871b",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec INSERT OR REPLACE INTO issue (one, updat",
+    "startTime": 1796493655631,
+    "startTimeNs": "1796493655631000000",
+    "endTime": 1796493655631,
+    "endTimeNs": "1796493655631000000",
+    "timestampNs": "1796493655631000000",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1612,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
     "level": "info",
     "message": "PUT https://issues.ivar.workers.dev/v1/namespaces/paths-mxapxmof/issues/spread-6"
    },
@@ -1949,6 +3277,262 @@
     "type": "cf-worker",
     "origin": "fetch",
     "eventSize": 1116
+   }
+  },
+  {
+   "source": {
+    "level": "info",
+    "message": "IssueDO.jsrpc"
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796493655927,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "durableObjectId": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+    "eventType": "jsrpc",
+    "entrypoint": "IssueDO",
+    "executionModel": "durableObject",
+    "event": {
+     "rpcMethods": [
+      "put",
+      "create",
+      "send"
+     ],
+     "rpcCallCount": 3
+    },
+    "outcome": "ok",
+    "wallTimeMs": 444,
+    "cpuTimeMs": 7
+   },
+   "$metadata": {
+    "id": "01M93NVFVQ0000000000000027",
+    "requestId": "1e945998bb933c18e56e487fd0f7940c",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "7cc4954dabcabad1",
+    "trigger": "IssueDO.jsrpc",
+    "timestampNs": "1796493655927000000",
+    "service": "issues",
+    "level": "info",
+    "message": "IssueDO.jsrpc",
+    "type": "cf-worker-event",
+    "origin": "jsrpc",
+    "eventSize": 795
+   }
+  },
+  {
+   "source": {
+    "span": "stream.send",
+    "method": "send",
+    "outcome": "ok",
+    "revision": 1
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796493655927,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "durableObjectId": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+    "eventType": "jsrpc",
+    "entrypoint": "IssueDO",
+    "executionModel": "durableObject",
+    "event": {
+     "rpcMethod": "create"
+    }
+   },
+   "$metadata": {
+    "id": "01M93NVFVQ0000000000000023",
+    "requestId": "1e945998bb933c18e56e487fd0f7940c",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "646052f2c5643390",
+    "trigger": "IssueDO.jsrpc",
+    "timestampNs": "1796493655927000000",
+    "service": "issues",
+    "type": "cf-worker",
+    "origin": "jsrpc",
+    "eventSize": 612
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 0
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 2
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 18
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "CREATE TABLE IF NOT EXISTS stream (one INTEGER PRIMARY KEY CHECK (one = 1), revision INTEGER NOT NULL)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "dafa54340a3a1071",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655927,
+    "endTime": 1796493655927,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655927,
+   "$metadata": {
+    "id": "01M93NVFVQ000000000000000J",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "dafa54340a3a1071",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec CREATE TABLE IF NOT EXISTS stream (one I",
+    "startTime": 1796493655927,
+    "startTimeNs": "1796493655927000000",
+    "endTime": 1796493655927,
+    "endTimeNs": "1796493655927000000",
+    "timestampNs": "1796493655927000000",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1463,
+    "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "IAD",
+     "script_name": "issues",
+     "entrypoint": "IssueDO",
+     "script_version": {
+      "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+     },
+     "durable_object": {
+      "id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "query": {
+       "bindings": 1
+      },
+      "response": {
+       "rows_read": 1,
+       "rows_written": 1
+      }
+     },
+     "invocation": {
+      "sequence": {
+       "number": 19
+      }
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "db": {
+     "system": {
+      "name": "cloudflare-durable-object-sql"
+     },
+     "operation": {
+      "name": "exec"
+     },
+     "query": {
+      "text": "INSERT OR REPLACE INTO stream (one, revision) VALUES (1, ?)"
+     }
+    },
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "6ef99e1dc403ca27",
+    "parentSpanId": "646052f2c5643390",
+    "name": "durable_object_storage_exec",
+    "startTime": 1796493655927,
+    "endTime": 1796493655927,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796493655927,
+   "$metadata": {
+    "id": "01M93NVFVQ000000000000000K",
+    "traceId": "c9f4d54d8cf3c94608cf91d5258ae6f3",
+    "spanId": "6ef99e1dc403ca27",
+    "trigger": "issues",
+    "parentSpanId": "646052f2c5643390",
+    "transactionName": "do sql exec INSERT OR REPLACE INTO stream (one, revi",
+    "startTime": 1796493655927,
+    "startTimeNs": "1796493655927000001",
+    "endTime": 1796493655927,
+    "endTimeNs": "1796493655927000001",
+    "timestampNs": "1796493655927000001",
+    "service": "issues",
+    "level": "info",
+    "message": "issues durable_object_storage_exec OK",
+    "spanName": "durable_object_storage_exec",
+    "type": "span",
+    "eventSize": 1420,
+    "spanStatus": "unset"
    }
   }
  ]

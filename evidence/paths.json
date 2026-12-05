@@ -2,7 +2,7 @@
  "run": {
   "id": "paths-mxapxmof",
   "started": "2026-12-05T18:00:48.399Z",
-  "finished": "2026-12-05T18:05:23.661Z",
+  "finished": "2026-12-05T18:06:38.058Z",
   "base": "https://issues.ivar.workers.dev",
   "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2",
   "versions": [
@@ -439,6 +439,81 @@
       "object_id": "66d5bc9a0382e1cbfc608bfd210bfddd461bef5d5135263586038e793ddbe5cd",
       "trace_id": "9ced3f9821e9741c451a3cf0287819d3",
       "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "91ad88b8f7b74761",
+     "parent_span_id": "5c7b5a00369e2862",
+     "start_ms": 157,
+     "duration_ms": 0,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "AccountConfigDO",
+     "from": "AccountConfigDO",
+     "to": "AccountConfigDO",
+     "method": "getRevocations",
+     "outcome": "",
+     "attrs": {
+      "object_id": "66d5bc9a0382e1cbfc608bfd210bfddd461bef5d5135263586038e793ddbe5cd",
+      "trace_id": "9ced3f9821e9741c451a3cf0287819d3",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "8f6882f091cc3041",
+     "parent_span_id": "91ad88b8f7b74761",
+     "start_ms": 157,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "AccountConfigDO",
+     "from": "AccountConfigDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "66d5bc9a0382e1cbfc608bfd210bfddd461bef5d5135263586038e793ddbe5cd",
+      "trace_id": "9ced3f9821e9741c451a3cf0287819d3",
+      "colo": "IAD",
+      "query": "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+     }
+    },
+    {
+     "span_id": "e49e74d2aa802bb0",
+     "parent_span_id": "91ad88b8f7b74761",
+     "start_ms": 157,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "AccountConfigDO",
+     "from": "AccountConfigDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "66d5bc9a0382e1cbfc608bfd210bfddd461bef5d5135263586038e793ddbe5cd",
+      "trace_id": "9ced3f9821e9741c451a3cf0287819d3",
+      "colo": "IAD",
+      "query": "SELECT revoked_before FROM revocation"
+     }
+    },
+    {
+     "span_id": "185ce3b91f9f9721",
+     "parent_span_id": "91ad88b8f7b74761",
+     "start_ms": 157,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "AccountConfigDO",
+     "from": "AccountConfigDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "66d5bc9a0382e1cbfc608bfd210bfddd461bef5d5135263586038e793ddbe5cd",
+      "trace_id": "9ced3f9821e9741c451a3cf0287819d3",
+      "colo": "IAD",
+      "query": "SELECT tid FROM revoked ORDER BY exp DESC LIMIT ?"
      }
     },
     {
@@ -11941,7 +12016,7 @@
     "calls.ConfigEntry": 0,
     "out.gateway": "IssueDO.create",
     "out.IssueDO": "IndexShard.put",
-    "sql.writes": 15,
+    "sql.writes": 19,
     "put.outcomes": "ok",
     "put.shards": 1,
     "put_after_commit": true,
@@ -12177,6 +12252,78 @@
      }
     },
     {
+     "span_id": "8cbfd37a3a008ebd",
+     "parent_span_id": "86c2227728250b54",
+     "start_ms": 196,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "b71aabc563fb19f647f84f4a337beb2f6040ad95e2ee13abcf325b1ed969e8e7",
+      "colo": "IAD",
+      "query": "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)"
+     }
+    },
+    {
+     "span_id": "a63a9907f6e400eb",
+     "parent_span_id": "86c2227728250b54",
+     "start_ms": 196,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "b71aabc563fb19f647f84f4a337beb2f6040ad95e2ee13abcf325b1ed969e8e7",
+      "colo": "IAD",
+      "query": "INSERT INTO identity (one, acc, ns, key, display_key, create_token, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?)"
+     }
+    },
+    {
+     "span_id": "fb0786188dd89712",
+     "parent_span_id": "86c2227728250b54",
+     "start_ms": 196,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "b71aabc563fb19f647f84f4a337beb2f6040ad95e2ee13abcf325b1ed969e8e7",
+      "colo": "IAD",
+      "query": "INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count, next_comment_seq, revision, shard, indexed_revision, pending"
+     }
+    },
+    {
+     "span_id": "50719a5b20c1bdbd",
+     "parent_span_id": "86c2227728250b54",
+     "start_ms": 196,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "b71aabc563fb19f647f84f4a337beb2f6040ad95e2ee13abcf325b1ed969e8e7",
+      "colo": "IAD",
+      "query": "INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count, next_comment_seq, revision, shard, indexed_revision, pending"
+     }
+    },
+    {
      "span_id": "1e5bbfc07df986ce",
      "parent_span_id": "86c2227728250b54",
      "start_ms": 196,
@@ -12225,6 +12372,24 @@
      "attrs": {
       "object_id": "b71aabc563fb19f647f84f4a337beb2f6040ad95e2ee13abcf325b1ed969e8e7",
       "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "8c5345fb0dbf98eb",
+     "parent_span_id": "86c2227728250b54",
+     "start_ms": 196,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "b71aabc563fb19f647f84f4a337beb2f6040ad95e2ee13abcf325b1ed969e8e7",
+      "colo": "IAD",
+      "query": "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
      }
     },
     {
@@ -12752,10 +12917,11 @@
     "calls.ListEntry": 0,
     "calls.ConfigEntry": 0,
     "out.gateway": "IssueDO.create",
-    "sql.writes": 9,
+    "out.IssueDO": "IndexShard.put",
+    "sql.writes": 19,
     "put.outcomes": "ok",
     "put.shards": 1,
-    "put_after_commit": false,
+    "put_after_commit": true,
     "body.key": "spread-6",
     "body.namespace": "paths-mxapxmof",
     "body.title": "Spread 6",
@@ -12769,7 +12935,7 @@
     "header.link": false,
     "header.x-indexed": "true"
    },
-   "verified": false,
+   "verified": true,
    "complete": true,
    "missing": [],
    "foreign_logs": 0,
@@ -12869,10 +13035,263 @@
      "from": "gateway",
      "to": "IssueDO",
      "method": "create",
+     "outcome": "ok",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "effects": "store_identity,store,store,call_shard",
+      "revision": 1,
+      "indexed_revision": 0
+     }
+    },
+    {
+     "span_id": "646052f2c5643390",
+     "parent_span_id": "15e4369dab81b2c2",
+     "start_ms": 148,
+     "duration_ms": 91,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "create",
      "outcome": "",
      "attrs": {
       "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
       "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "",
+     "parent_span_id": "646052f2c5643390",
+     "name": "issue.transition",
+     "kind": "log",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "create",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "outcome": "ok",
+     "attrs": {
+      "method": "create",
+      "outcome": "ok",
+      "effects": "store_identity,store,store,call_shard",
+      "revision": 1,
+      "indexed_revision": 0
+     }
+    },
+    {
+     "span_id": "0bd56a559c9c5fc8",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+     }
+    },
+    {
+     "span_id": "9d2416eb79377cf2",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "CREATE TABLE IF NOT EXISTS identity ( one INTEGER PRIMARY KEY CHECK (one = 1), acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL"
+     }
+    },
+    {
+     "span_id": "5931af4f8960f990",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "CREATE TABLE IF NOT EXISTS issue ( one INTEGER PRIMARY KEY CHECK (one = 1), updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT"
+     }
+    },
+    {
+     "span_id": "02488b95e0c1171a",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "CREATE TABLE IF NOT EXISTS comment ( seq INTEGER PRIMARY KEY, op TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, updated_a"
+     }
+    },
+    {
+     "span_id": "b2256fa5adbd0f4e",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)"
+     }
+    },
+    {
+     "span_id": "6a325d6ff4d9a96a",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "INSERT INTO identity (one, acc, ns, key, display_key, create_token, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?)"
+     }
+    },
+    {
+     "span_id": "99346cd31db001d7",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count, next_comment_seq, revision, shard, indexed_revision, pending"
+     }
+    },
+    {
+     "span_id": "1b83c8b5bffd4a65",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count, next_comment_seq, revision, shard, indexed_revision, pending"
+     }
+    },
+    {
+     "span_id": "03ed78962c43ab87",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 386,
+     "name": "durable_object_subrequest",
+     "kind": "other",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "af834ef4b853017d",
+     "parent_span_id": "03ed78962c43ab87",
+     "start_ms": 148,
+     "duration_ms": 90,
+     "name": "jsRpcSession",
+     "kind": "other",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "2563bba2a831d73e",
+     "parent_span_id": "af834ef4b853017d",
+     "start_ms": 148,
+     "duration_ms": 90,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "put",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "731755215c5b65e0",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 148,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
      }
     },
     {
@@ -12893,6 +13312,23 @@
      }
     },
     {
+     "span_id": "78dfbefe5383dc39",
+     "parent_span_id": "47c480e47b0aa6dd",
+     "start_ms": 148,
+     "duration_ms": 386,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "stream",
+     "method": "send",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD"
+     }
+    },
+    {
      "span_id": "d18d949d54acb5fe",
      "parent_span_id": "2563bba2a831d73e",
      "start_ms": 163,
@@ -12900,7 +13336,7 @@
      "name": "IndexShard.put",
      "kind": "do",
      "class": "IndexShard",
-     "from": "",
+     "from": "IssueDO",
      "to": "IndexShard",
      "method": "put",
      "outcome": "ok",
@@ -13178,6 +13614,44 @@
      }
     },
     {
+     "span_id": "32196191a471871b",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 239,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count, next_comment_seq, revision, shard, indexed_revision, pending"
+     }
+    },
+    {
+     "span_id": "",
+     "parent_span_id": "646052f2c5643390",
+     "name": "issue.transition",
+     "kind": "log",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "shard_reply",
+     "start_ms": 239,
+     "duration_ms": 0,
+     "outcome": "ok",
+     "attrs": {
+      "method": "shard_reply",
+      "outcome": "ok",
+      "effects": "store",
+      "revision": 1,
+      "indexed_revision": 1
+     }
+    },
+    {
      "span_id": "",
      "parent_span_id": "ff2f5ffb1c9d9827",
      "name": "gateway",
@@ -13201,6 +13675,60 @@
       "index_lag_ms": 91,
       "status": 201,
       "config.miss": 0
+     }
+    },
+    {
+     "span_id": "dafa54340a3a1071",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 535,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "CREATE TABLE IF NOT EXISTS stream (one INTEGER PRIMARY KEY CHECK (one = 1), revision INTEGER NOT NULL)"
+     }
+    },
+    {
+     "span_id": "",
+     "parent_span_id": "646052f2c5643390",
+     "name": "stream.send",
+     "kind": "log",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "stream",
+     "method": "send",
+     "start_ms": 535,
+     "duration_ms": 0,
+     "outcome": "ok",
+     "attrs": {
+      "method": "send",
+      "outcome": "ok",
+      "revision": 1
+     }
+    },
+    {
+     "span_id": "6ef99e1dc403ca27",
+     "parent_span_id": "646052f2c5643390",
+     "start_ms": 535,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "e2b096ea30bd0d0374cdc19dee63b466d54277491bf8cb3a4efa322ec8e1219b",
+      "colo": "IAD",
+      "query": "INSERT OR REPLACE INTO stream (one, revision) VALUES (1, ?)"
      }
     }
    ]
@@ -17089,7 +17617,7 @@
    "verified": true,
    "complete": true,
    "missing": [],
-   "foreign_logs": 0,
+   "foreign_logs": 1,
    "spans": [
     {
      "span_id": "990f489a91223f11",
@@ -17106,6 +17634,26 @@
      "attrs": {
       "object_id": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
       "colo": "EWR",
+      "effects": "",
+      "revision": 4,
+      "indexed_revision": 4
+     }
+    },
+    {
+     "span_id": "",
+     "parent_span_id": "b077d93788bd220b",
+     "name": "issue.transition",
+     "kind": "log",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "patch",
+     "start_ms": -1,
+     "duration_ms": 0,
+     "outcome": "ok",
+     "attrs": {
+      "method": "patch",
+      "outcome": "ok",
       "effects": "",
       "revision": 4,
       "indexed_revision": 4
@@ -20322,10 +20870,68 @@
      "from": "gateway",
      "to": "IssueDO",
      "method": "editComment",
+     "outcome": "not_found",
+     "attrs": {
+      "object_id": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
+      "colo": "EWR",
+      "effects": "",
+      "revision": 6,
+      "indexed_revision": 6
+     }
+    },
+    {
+     "span_id": "",
+     "parent_span_id": "306d8b05c168b075",
+     "name": "issue.transition",
+     "kind": "log",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "comment_edit",
+     "start_ms": -2,
+     "duration_ms": 0,
+     "outcome": "not_found",
+     "attrs": {
+      "method": "comment_edit",
+      "outcome": "not_found",
+      "effects": "",
+      "revision": 6,
+      "indexed_revision": 6
+     }
+    },
+    {
+     "span_id": "306d8b05c168b075",
+     "parent_span_id": "a6c1f46528287881",
+     "start_ms": -2,
+     "duration_ms": 0,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "editComment",
      "outcome": "",
      "attrs": {
       "object_id": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
       "colo": "EWR"
+     }
+    },
+    {
+     "span_id": "48b4ffa8402a9a6b",
+     "parent_span_id": "306d8b05c168b075",
+     "start_ms": -2,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
+      "colo": "EWR",
+      "query": "SELECT * FROM comment WHERE seq = ?"
      }
     },
     {
@@ -21714,7 +22320,7 @@
    "verified": true,
    "complete": true,
    "missing": [],
-   "foreign_logs": 1,
+   "foreign_logs": 0,
    "spans": [
     {
      "span_id": "a7c5d36d7ef8b5ab",
@@ -21727,10 +22333,68 @@
      "from": "gateway",
      "to": "IssueDO",
      "method": "removeComment",
+     "outcome": "not_found",
+     "attrs": {
+      "object_id": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
+      "colo": "EWR",
+      "effects": "",
+      "revision": 7,
+      "indexed_revision": 7
+     }
+    },
+    {
+     "span_id": "",
+     "parent_span_id": "7e2c23cdbd196f95",
+     "name": "issue.transition",
+     "kind": "log",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "comment_remove",
+     "start_ms": -10,
+     "duration_ms": 0,
+     "outcome": "not_found",
+     "attrs": {
+      "method": "comment_remove",
+      "outcome": "not_found",
+      "effects": "",
+      "revision": 7,
+      "indexed_revision": 7
+     }
+    },
+    {
+     "span_id": "7e2c23cdbd196f95",
+     "parent_span_id": "a7c5d36d7ef8b5ab",
+     "start_ms": -10,
+     "duration_ms": 0,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "IssueDO",
+     "method": "removeComment",
      "outcome": "",
      "attrs": {
       "object_id": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
       "colo": "EWR"
+     }
+    },
+    {
+     "span_id": "32fa282aba59a2b2",
+     "parent_span_id": "7e2c23cdbd196f95",
+     "start_ms": -10,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IssueDO",
+     "from": "IssueDO",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
+      "colo": "EWR",
+      "query": "SELECT * FROM comment WHERE seq = ?"
      }
     },
     {
@@ -23163,7 +23827,8 @@
    "ray": "a654f40e596bf3ba",
    "trace_id": "318f50122408dc3d28744df0fd5525f4",
    "trace_ids": [
-    "318f50122408dc3d28744df0fd5525f4"
+    "318f50122408dc3d28744df0fd5525f4",
+    "ac65e9a58128bd79b4975cde5d6320b1"
    ],
    "version": "aa989333-e0f5-4c4c-a973-f55b374ef7d2",
    "observed": {
@@ -23185,10 +23850,11 @@
     "observed_from": "span",
     "calls.IssueDO": 0,
     "calls.NamespaceDO": 0,
-    "calls.IndexShard": 0,
+    "calls.IndexShard": 2,
     "calls.AccountConfigDO": 0,
-    "calls.ListEntry": 0,
+    "calls.ListEntry": 1,
     "calls.ConfigEntry": 0,
+    "out.ListEntry": "IndexShard.top",
     "sql.writes": 0,
     "put.outcomes": "",
     "put.shards": 0,
@@ -23251,6 +23917,348 @@
       "url.path": "/list/idx%3Asmoke%2Fpaths-mxapxmof/created/desc/open/-/-/-/-/10/-/-",
       "http.status": 200,
       "side": "caller"
+     }
+    },
+    {
+     "span_id": "e379b0bf191bca13",
+     "parent_span_id": "",
+     "start_ms": 14,
+     "duration_ms": 28,
+     "name": "ListEntry GET /list",
+     "kind": "entry",
+     "class": "ListEntry",
+     "from": "",
+     "to": "ListEntry",
+     "method": "GET",
+     "outcome": "page",
+     "attrs": {
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD",
+      "url.path": "/list/idx%3Asmoke%2Fpaths-mxapxmof/created/desc/open/-/-/-/-/10/-/-",
+      "http.status": 200,
+      "side": "callee"
+     }
+    },
+    {
+     "span_id": "d80ea7c85a6dddb1",
+     "parent_span_id": "e379b0bf191bca13",
+     "start_ms": 14,
+     "duration_ms": 27,
+     "name": "durable_object_subrequest",
+     "kind": "other",
+     "class": "ListEntry",
+     "from": "ListEntry",
+     "to": "ListEntry",
+     "method": "",
+     "outcome": "",
+     "attrs": {
+      "object_id": "9d62796637051f7d9ec40a044faeb60b84dce3c2aa44c628fc64e964fd58f93f",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "dd36e9a895f7d4fb",
+     "parent_span_id": "d80ea7c85a6dddb1",
+     "start_ms": 14,
+     "duration_ms": 21,
+     "name": "jsRpcSession",
+     "kind": "other",
+     "class": "ListEntry",
+     "from": "ListEntry",
+     "to": "ListEntry",
+     "method": "",
+     "outcome": "",
+     "attrs": {
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "01f2f810eec10b98",
+     "parent_span_id": "dd36e9a895f7d4fb",
+     "start_ms": 14,
+     "duration_ms": 21,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "ListEntry",
+     "from": "ListEntry",
+     "to": "ListEntry",
+     "method": "top",
+     "outcome": "",
+     "attrs": {
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "6715a1d51b865caa",
+     "parent_span_id": "e379b0bf191bca13",
+     "start_ms": 14,
+     "duration_ms": 27,
+     "name": "durable_object_subrequest",
+     "kind": "other",
+     "class": "ListEntry",
+     "from": "ListEntry",
+     "to": "ListEntry",
+     "method": "",
+     "outcome": "",
+     "attrs": {
+      "object_id": "7f97afc277b751808119e50486467fcf2977f6b62592fa67690d495ec86dbdef",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "6531858760fd3cb5",
+     "parent_span_id": "6715a1d51b865caa",
+     "start_ms": 14,
+     "duration_ms": 27,
+     "name": "jsRpcSession",
+     "kind": "other",
+     "class": "ListEntry",
+     "from": "ListEntry",
+     "to": "ListEntry",
+     "method": "",
+     "outcome": "",
+     "attrs": {
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "e9cb0fb6a59677b4",
+     "parent_span_id": "6531858760fd3cb5",
+     "start_ms": 14,
+     "duration_ms": 27,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "ListEntry",
+     "from": "ListEntry",
+     "to": "ListEntry",
+     "method": "top",
+     "outcome": "",
+     "attrs": {
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "fe5f186c07bddae6",
+     "parent_span_id": "01f2f810eec10b98",
+     "start_ms": 32,
+     "duration_ms": 0,
+     "name": "IndexShard.top",
+     "kind": "do",
+     "class": "IndexShard",
+     "from": "ListEntry",
+     "to": "IndexShard",
+     "method": "top",
+     "outcome": "",
+     "attrs": {
+      "object_id": "9d62796637051f7d9ec40a044faeb60b84dce3c2aa44c628fc64e964fd58f93f",
+      "shard": "idx:smoke/paths-mxapxmof#0",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "a3b80d1d37b0a22f",
+     "parent_span_id": "fe5f186c07bddae6",
+     "start_ms": 32,
+     "duration_ms": 0,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "IndexShard",
+     "from": "IndexShard",
+     "to": "IndexShard",
+     "method": "top",
+     "outcome": "",
+     "attrs": {
+      "object_id": "9d62796637051f7d9ec40a044faeb60b84dce3c2aa44c628fc64e964fd58f93f",
+      "shard": "idx:smoke/paths-mxapxmof#0",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD"
+     }
+    },
+    {
+     "span_id": "d1c63c53c7b4e72e",
+     "parent_span_id": "a3b80d1d37b0a22f",
+     "start_ms": 32,
+     "duration_ms": 0,
+     "name": "sql.getDatabaseSize",
+     "kind": "storage",
+     "class": "IndexShard",
+     "from": "IndexShard",
+     "to": "storage",
+     "method": "getDatabaseSize",
+     "outcome": "",
+     "attrs": {
+      "object_id": "9d62796637051f7d9ec40a044faeb60b84dce3c2aa44c628fc64e964fd58f93f",
+      "shard": "idx:smoke/paths-mxapxmof#0",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD",
+      "query": ""
+     }
+    },
+    {
+     "span_id": "b6fed29125686346",
+     "parent_span_id": "a3b80d1d37b0a22f",
+     "start_ms": 32,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IndexShard",
+     "from": "IndexShard",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "9d62796637051f7d9ec40a044faeb60b84dce3c2aa44c628fc64e964fd58f93f",
+      "shard": "idx:smoke/paths-mxapxmof#0",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD",
+      "query": "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+     }
+    },
+    {
+     "span_id": "774235abc2c186d2",
+     "parent_span_id": "a3b80d1d37b0a22f",
+     "start_ms": 32,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IndexShard",
+     "from": "IndexShard",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "9d62796637051f7d9ec40a044faeb60b84dce3c2aa44c628fc64e964fd58f93f",
+      "shard": "idx:smoke/paths-mxapxmof#0",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "IAD",
+      "query": "SELECT row.* FROM row WHERE row.state = ? ORDER BY row.created_at DESC, row.id ASC LIMIT ?"
+     }
+    },
+    {
+     "span_id": "1b9f493f81832dcb",
+     "parent_span_id": "e9cb0fb6a59677b4",
+     "start_ms": 34,
+     "duration_ms": 0,
+     "name": "IndexShard.top",
+     "kind": "do",
+     "class": "IndexShard",
+     "from": "ListEntry",
+     "to": "IndexShard",
+     "method": "top",
+     "outcome": "",
+     "attrs": {
+      "object_id": "7f97afc277b751808119e50486467fcf2977f6b62592fa67690d495ec86dbdef",
+      "shard": "idx:smoke/paths-mxapxmof#1",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "EWR"
+     }
+    },
+    {
+     "span_id": "b03836a6dc39bcf8",
+     "parent_span_id": "1b9f493f81832dcb",
+     "start_ms": 34,
+     "duration_ms": 0,
+     "name": "jsRpcCall",
+     "kind": "other",
+     "class": "IndexShard",
+     "from": "IndexShard",
+     "to": "IndexShard",
+     "method": "top",
+     "outcome": "",
+     "attrs": {
+      "object_id": "7f97afc277b751808119e50486467fcf2977f6b62592fa67690d495ec86dbdef",
+      "shard": "idx:smoke/paths-mxapxmof#1",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "EWR"
+     }
+    },
+    {
+     "span_id": "355f1c8c18315480",
+     "parent_span_id": "b03836a6dc39bcf8",
+     "start_ms": 34,
+     "duration_ms": 0,
+     "name": "sql.getDatabaseSize",
+     "kind": "storage",
+     "class": "IndexShard",
+     "from": "IndexShard",
+     "to": "storage",
+     "method": "getDatabaseSize",
+     "outcome": "",
+     "attrs": {
+      "object_id": "7f97afc277b751808119e50486467fcf2977f6b62592fa67690d495ec86dbdef",
+      "shard": "idx:smoke/paths-mxapxmof#1",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "EWR",
+      "query": ""
+     }
+    },
+    {
+     "span_id": "86cad587ed2db8cf",
+     "parent_span_id": "b03836a6dc39bcf8",
+     "start_ms": 34,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IndexShard",
+     "from": "IndexShard",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "7f97afc277b751808119e50486467fcf2977f6b62592fa67690d495ec86dbdef",
+      "shard": "idx:smoke/paths-mxapxmof#1",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "EWR",
+      "query": "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+     }
+    },
+    {
+     "span_id": "70819042d3944a2e",
+     "parent_span_id": "b03836a6dc39bcf8",
+     "start_ms": 34,
+     "duration_ms": 0,
+     "name": "sql.exec",
+     "kind": "storage",
+     "class": "IndexShard",
+     "from": "IndexShard",
+     "to": "storage",
+     "method": "exec",
+     "outcome": "",
+     "attrs": {
+      "object_id": "7f97afc277b751808119e50486467fcf2977f6b62592fa67690d495ec86dbdef",
+      "shard": "idx:smoke/paths-mxapxmof#1",
+      "trace_id": "ac65e9a58128bd79b4975cde5d6320b1",
+      "colo": "EWR",
+      "query": "SELECT row.* FROM row WHERE row.state = ? ORDER BY row.created_at DESC, row.id ASC LIMIT ?"
+     }
+    },
+    {
+     "span_id": "",
+     "parent_span_id": "e379b0bf191bca13",
+     "name": "list",
+     "kind": "log",
+     "class": "ListEntry",
+     "from": "ListEntry",
+     "to": "ListEntry",
+     "method": "",
+     "start_ms": 42,
+     "duration_ms": 0,
+     "outcome": "page",
+     "attrs": {
+      "outcome": "page",
+      "pool.k": 2,
+      "pool.refetched": 0,
+      "shards.read": 2,
+      "rows.fetched": 7,
+      "rows.returned": 7,
+      "refills": 0
      }
     },
     {

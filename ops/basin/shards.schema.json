@@ -1,0 +1,13 @@
+[
+  { "name": "ts", "type": "timestamp", "required": true },
+  { "name": "pool", "type": "string", "required": true },
+  { "name": "shard", "type": "string", "required": true },
+  { "name": "n", "type": "int32", "required": true },
+  { "name": "db_bytes", "type": "int64", "required": true },
+  { "name": "rows", "type": "int64", "required": true },
+  { "name": "row_bytes", "type": "int64", "required": true },
+  { "name": "writes_per_s", "type": "float64", "required": true },
+  { "name": "version", "type": "int64", "required": true },
+  { "name": "pool_version", "type": "int32", "required": true },
+  { "name": "writable", "type": "bool", "required": true }
+]

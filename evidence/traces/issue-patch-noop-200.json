@@ -7,6 +7,44 @@
  "events": [
   {
    "source": {
+    "span": "issue.transition",
+    "method": "patch",
+    "outcome": "ok",
+    "effects": "",
+    "revision": 4,
+    "indexed_revision": 4
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796493656307,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "durableObjectId": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
+    "eventType": "jsrpc",
+    "entrypoint": "IssueDO",
+    "executionModel": "durableObject",
+    "event": {
+     "rpcMethod": "patch"
+    }
+   },
+   "$metadata": {
+    "id": "01M93NVG7K0000000000000008",
+    "requestId": "904b9cf0d06803672e6207b37d61d56c",
+    "traceId": "d0846ab0e826d4581278c9854b6bfb3c",
+    "spanId": "b077d93788bd220b",
+    "trigger": "IssueDO.jsrpc",
+    "timestampNs": "1796493656307000000",
+    "service": "issues",
+    "type": "cf-worker",
+    "origin": "jsrpc",
+    "eventSize": 648
+   }
+  },
+  {
+   "source": {
     "cloudflare": {
      "colo": "EWR",
      "script_name": "issues",
@@ -662,6 +700,81 @@
     "type": "cf-worker",
     "origin": "fetch",
     "eventSize": 1089
+   }
+  },
+  {
+   "source": {
+    "span": "stream.send",
+    "method": "send",
+    "outcome": "ok",
+    "revision": 2
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796493656414,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "durableObjectId": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
+    "eventType": "jsrpc",
+    "entrypoint": "IssueDO",
+    "executionModel": "durableObject"
+   },
+   "$metadata": {
+    "id": "01M93NVGAY000000000000000C",
+    "requestId": "904b9cf0d06803672e6207b37d61d56c",
+    "traceId": "d0846ab0e826d4581278c9854b6bfb3c",
+    "spanId": "3a20e18e7218646f",
+    "trigger": "IssueDO.jsrpc",
+    "timestampNs": "1796493656414000000",
+    "service": "issues",
+    "type": "cf-worker",
+    "origin": "jsrpc",
+    "eventSize": 596
+   }
+  },
+  {
+   "source": {
+    "level": "info",
+    "message": "IssueDO.jsrpc"
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796493656437,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "aa989333-e0f5-4c4c-a973-f55b374ef7d2"
+    },
+    "durableObjectId": "56b5fb2968a5765ecd1e5f049e6c11488791e0582e2ee0cb324740f0d6499ff2",
+    "eventType": "jsrpc",
+    "entrypoint": "IssueDO",
+    "executionModel": "durableObject",
+    "event": {
+     "rpcMethods": [
+      "patch"
+     ],
+     "rpcCallCount": 1
+    },
+    "outcome": "ok",
+    "wallTimeMs": 132,
+    "cpuTimeMs": 0
+   },
+   "$metadata": {
+    "id": "01M93NVGBN000000000000000D",
+    "requestId": "904b9cf0d06803672e6207b37d61d56c",
+    "traceId": "d0846ab0e826d4581278c9854b6bfb3c",
+    "spanId": "8ffd6ce54756e4f9",
+    "trigger": "IssueDO.jsrpc",
+    "timestampNs": "1796493656437000000",
+    "service": "issues",
+    "level": "info",
+    "message": "IssueDO.jsrpc",
+    "type": "cf-worker-event",
+    "origin": "jsrpc",
+    "eventSize": 733
    }
   }
  ]

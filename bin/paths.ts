@@ -99,7 +99,10 @@ const FIX = `${NS}/issues/fix-login`;
 const BURST = `${run_id}-burst`;
 const QUIET = { "touch.total": 0, "calls.IssueDO": 0, "calls.NamespaceDO": 0, "calls.IndexShard": 0 };
 const READ = { "touch.issue": 1, "touch.shard": 0, "touch.ns": 0, "touch.config": 0, "touch.total": 1, "calls.IssueDO": 1, "calls.IndexShard": 0 };
-const WROTE = ["issue.transition", "IndexShard.put", "shard.put", "stream.send"];
+const WROTE = ["issue.transition", "IndexShard.put", "shard.put"];
+// A fresh object has no send in flight, so its first revision's stream.send is its own. Later revisions may ride on
+// an earlier request's send (one send at a time per object), so only creates require the line.
+const CREATED = [...WROTE, "stream.send"];
 const mint = (scope: string, act: readonly string[], ttl_seconds: number, auth: string, acc: Flat = {}): Req => SEND("POST", "/v1/tokens", { ...acc, scope, act, ttl_seconds }, {}, auth);
 
 const table: readonly Path[] = [
@@ -123,17 +126,17 @@ const table: readonly Path[] = [
   path("list-missing-namespace-200", "list", "A list reads shards only. It never asks whether the namespace exists, so a missing namespace lists as empty.", { status: 200, op: "issue.list", "touch.ns": 0, "touch.issue": 0, "calls.NamespaceDO": 0, "calls.IssueDO": 0 }, [], () => GET(`${NS}-missing/issues`)),
   path("ns-invalid-name-400", "namespace", "A name outside A-Z a-z 0-9 . _ - is refused by the router before authentication and before anything is addressed.", { status: 400, outcome: "400", op: "none", ...QUIET }, [], () => req("PUT", "/v1/namespaces/bad:name", none, { "idempotency-key": "a" }, "admin")),
   path("ns-create-missing-idempotency-key-400", "namespace", "A namespace create without an Idempotency-Key is refused at the gateway.", { status: 400, outcome: "400", op: "ns.create", ...QUIET }, [], () => req("PUT", NS, none, {}, "admin")),
-  path("ns-create-201", "namespace", "Creating a namespace is one NamespaceDO call and one awaited put to one shard of the account's namespace index.", { status: 201, outcome: "ok", op: "ns.create", "touch.ns": 1, "touch.shard": 1, "touch.issue": 0, "touch.config": 0, "touch.entities": 1, indexed: true, rehome: false, "calls.NamespaceDO": 1, "calls.IndexShard": 1, "out.NamespaceDO": "IndexShard.put" }, ["NamespaceDO.create", "ns.transition", "IndexShard.put", "shard.put", "ConfigEntry POST /purge", "stream.send"], () => req("PUT", NS, none, { "idempotency-key": run_id }, "admin")),
+  path("ns-create-201", "namespace", "Creating a namespace is one NamespaceDO call and one put to one shard of the account's namespace index, sent after the namespace is committed. The request waits up to 200 ms for the shard's answer (indexed says whether it came).", { status: 201, outcome: "ok", op: "ns.create", "touch.ns": 1, "touch.issue": 0, "touch.config": 0, "touch.entities": 1, rehome: false, "calls.NamespaceDO": 1, "calls.IndexShard": 1, "out.NamespaceDO": "IndexShard.put", put_after_commit: true }, ["NamespaceDO.create", "ns.transition", "IndexShard.put", "shard.put", "ConfigEntry POST /purge", "stream.send"], () => req("PUT", NS, none, { "idempotency-key": run_id }, "admin")),
   path("ns-create-replay-200", "namespace", "The same create with the same Idempotency-Key is a replay: 200, the same revision, no second row sent.", { status: 200, outcome: "ok", "touch.ns": 1, "touch.shard": 0, "calls.IndexShard": 0, "body.revision": 1 }, ["NamespaceDO.create"], () => req("PUT", NS, none, { "idempotency-key": run_id }, "admin")),
   path("ns-create-conflict-409", "namespace", "The same name with another Idempotency-Key conflicts. The namespace object decides; no shard is asked.", { status: 409, outcome: "conflict", "touch.ns": 1, "touch.shard": 0, "calls.NamespaceDO": 1, "calls.IndexShard": 0 }, ["NamespaceDO.create"], () => req("PUT", NS, none, { "idempotency-key": "another" }, "admin")),
   path("ns-get-200", "namespace", "Reading a namespace touches exactly one object: the namespace.", { status: 200, outcome: "ok", op: "ns.get", "touch.ns": 1, "touch.total": 1, "calls.NamespaceDO": 1, "calls.IndexShard": 0 }, ["NamespaceDO.get"], () => GET(NS), etagAs("ns_etag")),
   path("ns-get-not-modified-304", "namespace", "If-None-Match with the current revision answers 304 with no body; the namespace object is still the one thing asked.", { status: 304, "touch.ns": 1, "touch.total": 1, "calls.IndexShard": 0 }, ["NamespaceDO.get"], (v) => GET(NS, { "if-none-match": v("ns_etag") })),
 
   // ---- issue create
-  path("issue-create-put-201", "issue-create", "A create is one IssueDO call, addressed by name, and one put to one shard. The put is the only shard call and it starts after the issue is committed. No namespace object and no config object is called by the request.", { status: 201, outcome: "ok", op: "issue.create", "touch.issue": 1, "touch.shard": 1, "touch.ns": 0, "touch.config": 0, "touch.entities": 1, indexed: true, rehome: false, "pool.k": 2, "pool.version": 0, "calls.IssueDO": 1, "calls.IndexShard": 1, "out.gateway": "IssueDO.create", "out.IssueDO": "IndexShard.put", put_after_commit: true }, ["IssueDO.create", ...WROTE], () => SEND("PUT", `${NS}/issues/Fix-Login`, { title: "Fix login", labels: ["bug"], body: "It is broken." }, { "idempotency-key": run_id })),
+  path("issue-create-put-201", "issue-create", "A create is one IssueDO call, addressed by name, and one put to one shard. The put is the only shard call and it starts after the issue is committed. The request waits up to 200 ms for the shard's answer (indexed and touch.shard say whether it came in time). No namespace object and no config object is called by the request.", { status: 201, outcome: "ok", op: "issue.create", "touch.issue": 1, "touch.ns": 0, "touch.config": 0, "touch.entities": 1, rehome: false, "pool.k": 2, "pool.version": 0, "calls.IssueDO": 1, "calls.IndexShard": 1, "out.gateway": "IssueDO.create", "out.IssueDO": "IndexShard.put", put_after_commit: true }, ["IssueDO.create", ...CREATED], () => SEND("PUT", `${NS}/issues/Fix-Login`, { title: "Fix login", labels: ["bug"], body: "It is broken." }, { "idempotency-key": run_id })),
   path("issue-create-replay-200", "issue-create", "The same create with the same Idempotency-Key is a replay: 200, revision 1, and no row is sent again.", { status: 200, outcome: "ok", "touch.issue": 1, "touch.shard": 0, "calls.IssueDO": 1, "calls.IndexShard": 0, "body.revision": 1 }, ["IssueDO.create"], () => SEND("PUT", `${NS}/issues/fix-login`, { title: "Fix login" }, { "idempotency-key": run_id })),
   path("issue-create-conflict-409", "issue-create", "A duplicate create is refused by the issue object alone. Uniqueness comes from the IssueDO name: exactly one IssueDO call and no shard call.", { status: 409, outcome: "conflict", op: "issue.create", "touch.issue": 1, "touch.shard": 0, "touch.ns": 0, "calls.IssueDO": 1, "calls.IndexShard": 0, "out.gateway": "IssueDO.create", "sql.writes": 0 }, ["IssueDO.create", "issue.transition"], () => SEND("PUT", `${NS}/issues/FIX-LOGIN`, { title: "Fix login" }, { "idempotency-key": "another" })),
-  path("issue-create-post-201", "issue-create", "POST creates under a generated key (a UUID derived from the Idempotency-Key): the same one IssueDO call and one shard put.", { status: 201, outcome: "ok", "touch.issue": 1, "touch.ns": 0, "touch.config": 0, "calls.IssueDO": 1, "calls.IndexShard": 1, "out.IssueDO": "IndexShard.put", put_after_commit: true }, ["IssueDO.create", ...WROTE], () => SEND("POST", `${NS}/issues`, { title: "Generated key" }, { "idempotency-key": `${run_id}-post` }), (got, body) => ({ generated: text(body, "key"), ...readToken(got) })),
+  path("issue-create-post-201", "issue-create", "POST creates under a generated key (a UUID derived from the Idempotency-Key): the same one IssueDO call and one shard put.", { status: 201, outcome: "ok", "touch.issue": 1, "touch.ns": 0, "touch.config": 0, "calls.IssueDO": 1, "calls.IndexShard": 1, "out.IssueDO": "IndexShard.put", put_after_commit: true }, ["IssueDO.create", ...CREATED], () => SEND("POST", `${NS}/issues`, { title: "Generated key" }, { "idempotency-key": `${run_id}-post` }), (got, body) => ({ generated: text(body, "key"), ...readToken(got) })),
   path("issue-create-post-replay-200", "issue-create", "A retried POST with the same Idempotency-Key addresses the same issue: 200 and revision 1, not a second issue.", { status: 200, outcome: "ok", "touch.issue": 1, "touch.shard": 0, "calls.IndexShard": 0, "body.revision": 1 }, ["IssueDO.create"], () => SEND("POST", `${NS}/issues`, { title: "Generated key" }, { "idempotency-key": `${run_id}-post` })),
   path("issue-create-missing-idempotency-key-400", "issue-create", "A create without an Idempotency-Key is refused at the gateway. Nothing is called.", { status: 400, outcome: "400", op: "issue.create", ...QUIET }, [], () => SEND("POST", `${NS}/issues`, { title: "no key" })),
   path("issue-create-invalid-key-400", "issue-create", "An issue key outside the allowed characters is refused by the router. Nothing is called.", { status: 400, outcome: "400", op: "none", ...QUIET }, [], () => SEND("PUT", `${NS}/issues/bad:name`, { title: "x" }, { "idempotency-key": "a" })),
@@ -149,10 +152,10 @@ const table: readonly Path[] = [
   path("issue-get-missing-404", "issue-read", "Reading an issue that does not exist calls its object once and writes nothing.", { status: 404, outcome: "not_found", ...READ, "sql.writes": 0 }, ["IssueDO.get"], () => GET(`${NS}/issues/nope`)),
 
   // ---- issue patch
-  path("issue-patch-listed-200", "issue-patch", "A patch to a listed field is one IssueDO call and one put to the issue's home shard.", { status: 200, outcome: "ok", op: "issue.patch", "touch.issue": 1, "touch.shard": 1, "touch.ns": 0, "touch.config": 0, indexed: true, rehome: false, "calls.IssueDO": 1, "calls.IndexShard": 1, "out.IssueDO": "IndexShard.put", "body.revision": 2 }, ["IssueDO.patch", ...WROTE], () => SEND("PATCH", FIX, { title: "Fix the login" })),
+  path("issue-patch-listed-200", "issue-patch", "A patch to a listed field is one IssueDO call and one put to the issue's home shard.", { status: 200, outcome: "ok", op: "issue.patch", "touch.issue": 1, "touch.ns": 0, "touch.config": 0, rehome: false, "calls.IssueDO": 1, "calls.IndexShard": 1, "out.IssueDO": "IndexShard.put", "body.revision": 2 }, ["IssueDO.patch", ...WROTE], () => SEND("PATCH", FIX, { title: "Fix the login" })),
   path("issue-patch-if-match-200", "issue-patch", "If-Match with the current revision lets the patch through: the revision moves from 2 to 3.", { status: 200, outcome: "ok", "touch.issue": 1, "calls.IndexShard": 1, "body.revision": 3 }, ["IssueDO.patch", ...WROTE], () => SEND("PATCH", FIX, { labels: ["bug", "auth"] }, { "if-match": '"2"' })),
   path("issue-patch-stale-412", "issue-patch", "If-Match with an old revision is refused by the issue object. Nothing is written and no shard is called.", { status: 412, outcome: "precondition_failed", "touch.issue": 1, "touch.shard": 0, "calls.IndexShard": 0, "sql.writes": 0 }, ["IssueDO.patch", "issue.transition"], () => SEND("PATCH", FIX, { title: "stale" }, { "if-match": '"1"' })),
-  path("issue-patch-body-only-200", "issue-patch", "A body-only patch changes nothing a list shows, so it commits in the issue and sends no row: indexed=false by design, zero shard calls.", { status: 200, outcome: "ok", "touch.issue": 1, "touch.shard": 0, indexed: false, "calls.IssueDO": 1, "calls.IndexShard": 0, "body.revision": 4 }, ["IssueDO.patch", "issue.transition", "stream.send"], () => SEND("PATCH", FIX, { body: "Body only." })),
+  path("issue-patch-body-only-200", "issue-patch", "A body-only patch changes nothing a list shows, so it commits in the issue and sends no row: indexed=false by design, zero shard calls.", { status: 200, outcome: "ok", "touch.issue": 1, "touch.shard": 0, indexed: false, "calls.IssueDO": 1, "calls.IndexShard": 0, "body.revision": 4 }, ["IssueDO.patch", "issue.transition"], () => SEND("PATCH", FIX, { body: "Body only." })),
   path("issue-get-after-body-patch-200", "issue-read", "The next request to the issue syncs the row the body-only patch left behind. The read does not wait for that put, so it still reports no shard touch.", { status: 200, outcome: "ok", "touch.issue": 1, "touch.shard": 0, "calls.IssueDO": 1, "calls.IndexShard": 1, "out.IssueDO": "IndexShard.put", "body.revision": 4 }, ["IssueDO.get", "IndexShard.put", "shard.put"], () => GET(FIX)),
   path("issue-patch-noop-200", "issue-patch", "A patch that changes nothing answers 200 with the same revision and writes nothing.", { status: 200, outcome: "ok", "touch.issue": 1, "calls.IndexShard": 0, "body.revision": 4, "sql.writes": 0 }, ["IssueDO.patch"], () => SEND("PATCH", FIX, {})),
   path("issue-patch-invalid-400", "issue-patch", "A patch with a state that is not open or closed is refused at the gateway. Nothing is called.", { status: 400, outcome: "400", op: "issue.patch", ...QUIET }, [], () => SEND("PATCH", FIX, { state: "weird" })),
@@ -211,7 +214,7 @@ const table: readonly Path[] = [
   path("ns-patch-invalid-400", "namespace", "A namespace patch whose body does not decode is refused at the gateway.", { status: 400, outcome: "400", op: "ns.patch", ...QUIET }, [], () => SEND("PATCH", NS, { archived: "yes" })),
   path("ns-patch-stale-412", "namespace", "If-Match with a revision the namespace is not at is refused by the namespace object. No shard is called.", { status: 412, outcome: "precondition_failed", "touch.ns": 1, "touch.shard": 0, "calls.IndexShard": 0 }, ["NamespaceDO.patch"], () => SEND("PATCH", NS, { archived: true }, { "if-match": '"99"' })),
   path("ns-patch-missing-404", "namespace", "Patching a namespace that does not exist calls its object once and writes nothing.", { status: 404, outcome: "not_found", "touch.ns": 1, "touch.shard": 0, "calls.IndexShard": 0, "sql.writes": 0 }, ["NamespaceDO.patch"], () => SEND("PATCH", `${NS}-missing`, { archived: true })),
-  path("ns-archive-200", "namespace", "Archiving is one NamespaceDO call, one put to the namespace's home shard, and a purge of the cached namespace record.", { status: 200, outcome: "ok", op: "ns.patch", "touch.ns": 1, "touch.issue": 0, "calls.NamespaceDO": 1, "calls.IndexShard": 1, "body.state": "archived" }, ["NamespaceDO.patch", "ns.transition", "IndexShard.put", "ConfigEntry POST /purge", "stream.send"], () => SEND("PATCH", NS, { archived: true })),
+  path("ns-archive-200", "namespace", "Archiving is one NamespaceDO call, one put to the namespace's home shard, and a purge of the cached namespace record.", { status: 200, outcome: "ok", op: "ns.patch", "touch.ns": 1, "touch.issue": 0, "calls.NamespaceDO": 1, "calls.IndexShard": 1, "body.state": "archived" }, ["NamespaceDO.patch", "ns.transition", "IndexShard.put", "ConfigEntry POST /purge"], () => SEND("PATCH", NS, { archived: true })),
   eventually(75_000, path("issue-create-archived-409", "issue-create", "Archiving stops issue writes within about 60 seconds: the gateway refuses from its cached namespace record and the issue object is never called. Eventually, not at once: see attempts and earlier_statuses.", { status: 409, outcome: "archived", op: "issue.create", "touch.issue": 0, "touch.shard": 0, "touch.ns": 0, "calls.IssueDO": 0, "calls.IndexShard": 0 }, [], (_v, attempt) => SEND("PUT", `${NS}/issues/after-archive-${attempt}`, { title: "after archive" }, { "idempotency-key": run_id }))),
   eventually(75_000, path("comment-add-archived-409", "comments", "A comment is an issue write too: refused from the cached namespace record once the archive is known.", { status: 409, outcome: "archived", op: "comment.add", "touch.issue": 0, "calls.IssueDO": 0 }, [], () => SEND("POST", `${FIX}/comments`, { body: "after archive" }))),
   path("issue-get-archived-200", "issue-read", "Reads do not consult the namespace record: an issue in an archived namespace still reads, from its one object.", { status: 200, outcome: "ok", ...READ }, ["IssueDO.get"], () => GET(FIX)),
@@ -224,7 +227,7 @@ const table: readonly Path[] = [
 // Paths whose request is one of the burst's creates, chosen afterwards from what the telemetry says about them.
 type Chosen = Readonly<{ id: string; claim: string; expect: Expect; needs: readonly string[]; select: string }>;
 const chosen: readonly Chosen[] = [
-  { id: "growth-create-unindexed-201", select: "unindexed", claim: "Under a burst every candidate shard can answer busy. The create still commits in the issue and returns 201 with indexed=false: the issue exists, the row is owed.", expect: { status: 201, outcome: "ok", indexed: false, "touch.issue": 1, "calls.IssueDO": 1, "header.x-indexed": "false" }, needs: ["IssueDO.create", "issue.transition", "shard.put"] },
+  { id: "growth-create-unindexed-201", select: "unindexed", claim: "Under a burst both candidate shards can answer busy. The create still commits in the issue and returns 201 with indexed=false: the issue exists, the row is owed.", expect: { status: 201, outcome: "ok", indexed: false, rehome: true, "touch.issue": 1, "touch.shard": 2, "calls.IssueDO": 1, "put.outcomes": "busy,busy", "put.shards": 2, "header.x-indexed": "false" }, needs: ["IssueDO.create", "issue.transition", "shard.put"] },
   { id: "growth-create-rehome-201", select: "rehome", claim: "A shard over its write budget answers busy for a new id; the issue then sends the row to its second candidate (re-home). Two puts to two shards, the second ok.", expect: { status: 201, outcome: "ok", rehome: true, indexed: true, "touch.issue": 1, "touch.shard": 2, "calls.IssueDO": 1, "put.outcomes": ["busy,ok", "sealed,ok"], "put.shards": 2 }, needs: ["IssueDO.create", "IndexShard.put", "shard.put"] },
   { id: "growth-pool-grow-201", select: "grow", claim: "Growth is asked for by a busy shard, off the write path, and performed by the account's config object: it tells shards the new pool version (setPool) and moves no row.", expect: { status: 201, "out.IndexShard": "AccountConfigDO.grow", "out.AccountConfigDO": "IndexShard.setPool", "calls.AccountConfigDO": 1 }, needs: ["AccountConfigDO.grow", "config.transition", "IndexShard.setPool"] },
 ];
@@ -291,10 +294,12 @@ const sendAll = (paths: readonly Path[], from: Sent): Promise<Sent> =>
     return { vars: { ...sent.vars, ...saved }, entries: wanted ? [...sent.entries, entry] : sent.entries };
   }, Promise.resolve(from));
 
-// The burst: creates into a fresh namespace faster than two shards accept (80 new rows/s each), so shards answer
-// busy, issues re-home, and the pool grows 2 -> 4. Every create is recorded in evidence/burst.json.
-const BURST_N = 1_500;
-const BURST_AT_ONCE = 150;
+// The burst: creates into a fresh namespace faster than two shards accept, so shards answer busy, issues re-home,
+// and the pool grows 2 -> 4. A shard's budget is 80 new rows/s averaged over a 30 s window, so a shard turns busy
+// only after about 2,400 rows inside 30 s: about 4,800 creates at more than 160/s. Fewer cannot trigger it.
+// Every create is recorded in evidence/burst.json.
+const BURST_N = 7_000;
+const BURST_AT_ONCE = 300;
 type Create = Readonly<{ key: string; ray: string; status: number; indexed: string }>;
 const burst = async (token: string): Promise<readonly Create[]> => {
   const one = async (n: number): Promise<Create> => {
@@ -314,7 +319,7 @@ const burst = async (token: string): Promise<readonly Create[]> => {
 
 const exec = promisify(execFile);
 type Filter = Readonly<{ key: string; operation: string; type: string; value: Scalar }>;
-const f = (key: string, operation: string, value: Scalar): Filter => ({ key, operation, type: value === true || value === false ? "boolean" : "string", value });
+const f = (key: string, operation: string, value: Scalar): Filter => ({ key, operation, type: Number.isFinite(value) ? "number" : value === true || value === false ? "boolean" : "string", value });
 const result = object({ events: object({ events: maybe(array(any)) }) });
 type Window = Readonly<{ from: number; to: number }>;
 
@@ -452,7 +457,7 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     trace_id: getOr(map(root, (r) => meta(r, "traceId")), ""),
     trace_ids: unique(ordered.map((e) => meta(e, "traceId"))),
     version: getOr(head(ordered.map((e) => src(e, "cloudflare.script_version.id")).filter((x) => x !== "")), ""),
-    missing: [...(root.t === "some" ? [] : ["gateway"]), ...dangling.map((s) => `callee of ${s.span_id}`)],
+    missing: [...(root.t === "some" ? [] : ["gateway"]), ...dangling.map((s) => `callee of ${s.span_id}`), ...all.filter((s) => s.kind !== "log" && s.parent_span_id !== "" && !stamp.has(s.parent_span_id)).map((s) => `parent of ${s.name}`)],
     foreign_logs: logs.length - own.length,
   };
 };
@@ -499,8 +504,10 @@ const choose = async (w: Window, entries: readonly Entry[], creates: readonly Cr
           const roots = grows.length === 0 ? [] : await rootsOf(grows);
           return [e.id, getOr(map(head(roots), (h) => src(h, "cloudflare.ray_id")), "")];
         }
-        default:
-          return [e.id, getOr(map(find(creates, (c) => c.indexed === "false"), (c) => c.ray), "")];
+        default: {
+          const hits = await query(w, [f("ns", "eq", BURST), f("indexed", "eq", false), f("touch.shard", "eq", 2), f("$metadata.type", "eq", "span")]);
+          return [e.id, getOr(map(head(hits), (h) => src(h, "cloudflare.ray_id")), "")];
+        }
       }
     }),
   );

@@ -181,10 +181,39 @@ export class IndexShard extends DurableObject {
     return [{ cls: "shard", name, via: "direct" }];
   }
 
+  // Size report: database bytes and row count, to Basin table issues.shards. No alarm: a shard reports when
+  // it is written and the last report is older than shard_report_ms, so an idle shard costs nothing and its
+  // last report stays true. Both numbers are free to read: SQLite knows its size, and the shard counts rows.
+  private reported_at = 0;
+  private report(name: string, shard: S.Shard): void {
+    const now = Date.now();
+    const limits = limitsOf(this.env);
+    const due = now - this.reported_at >= limits.shard_report_ms;
+    this.reported_at = due ? now : this.reported_at;
+    const row = {
+      ts: new Date(now).toISOString(),
+      pool: getOr(map(names.parseShard(name), (r) => r.pool), ""),
+      shard: name,
+      n: getOr(map(names.parseShard(name), (r) => r.n), 0),
+      db_bytes: this.ctx.storage.sql.databaseSize,
+      rows: shard.rows,
+      row_bytes: shard.bytes,
+      writes_per_s: S.writesPerSecond(shard.rate, now, limits),
+      version: shard.meta.version,
+      pool_version: shard.meta.pool_version,
+      writable: shard.meta.writable,
+    };
+    (due ? [row] : []).forEach((r) => {
+      annotate("shard.report", { method: "report", outcome: "ok", db_bytes: r.db_bytes, rows: r.rows });
+      this.ctx.waitUntil(bounded(this.env.SHARD_STATS.send([r]).then(() => true, () => false), LIMITS.rpc_stream_ms));
+    });
+  }
+
   put(i: Readonly<{ shard: string; row: Row }>): PutReply {
     const limits = limitsOf(this.env);
     const st = S.put(this.current(i.shard), this.row(i.row.id), i.row, { now: Date.now() }, limits);
     this.apply(i.shard, st.shard, st.effects);
+    this.report(i.shard, st.shard);
     annotate("shard.put", { method: "put", outcome: st.reply.outcome, id: i.row.id, revision: i.row.revision });
     return { ...st.reply, touched: this.touched(i.shard) };
   }
