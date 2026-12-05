@@ -68,6 +68,14 @@ export const utf8 = (bytes: ArrayBuffer): Option<string> => {
     return none;
   }
 };
+// No request needs more than a few levels of nesting, and the walks below recurse once per level: a value
+// nested thousands deep would overflow the stack (it did, 2026-12-05: 24 responses of 500). Depth is checked
+// level by level, so this check itself goes no deeper than MAX_DEPTH.
+export const MAX_DEPTH = 16;
+const childrenOf = (u: unknown): readonly unknown[] => (Array.isArray(u) ? u : typeof u === "object" && u !== null ? Object.values(u) : []);
+const within = (level: readonly unknown[], left: number): boolean => level.length === 0 || (left > 0 && within(level.flatMap(childrenOf), left - 1));
+export const shallow = (u: unknown): boolean => within([u], MAX_DEPTH);
+
 // Every string in a JSON value, keys included, is text another system can read back: well-formed Unicode
 // (no unpaired surrogate) and no NUL.
 const sound = (s: string): boolean => s.isWellFormed() && !s.includes("\u0000");

@@ -5,7 +5,7 @@
 // the one IssueDO by name. Nothing here calls NamespaceDO or AccountConfigDO on an issue path.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, canonical, hexOf, int, intOf, intText, json, object, oneOf, soundText, str, utf8 } from "../core/decode.ts";
+import { array, bool, canonical, hexOf, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
 import { cursorOf } from "../core/query.ts";
@@ -210,7 +210,7 @@ type Sent = Readonly<{ json: Option<unknown>; hash: string; empty: boolean }>;
 const bodyOf = async (request: Request): Promise<Sent> => {
   const bytes = await bounded(request.arrayBuffer(), P.LIMITS.rpc_entity_ms);
   const text = andThen(bytes, utf8);
-  const parsed = andThen(andThen(text, json), (u) => (soundText(u) ? some(u) : none));
+  const parsed = andThen(andThen(text, json), (u) => (shallow(u) && soundText(u) ? some(u) : none));
   return { json: parsed, hash: (await sha256Hex(getOr(map(parsed, canonical), getOr(text, "")))).slice(0, 16), empty: getOr(map(bytes, (b) => b.byteLength === 0), false) };
 };
 const readBody = (c: Call): Promise<Sent> => bodyOf(c.request);

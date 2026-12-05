@@ -35,7 +35,7 @@ This is pre-release software: the API can change without notice. The examples be
 ## Conventions
 
 - **Names.** A namespace name is 1 to 64 characters and an issue key 1 to 128, from `A-Z a-z 0-9 . _ -`. The names `.` and `..` cannot be used. Names are case-insensitive: `Fix-Login` and `fix-login` are the same issue, displayed as first written.
-- **Bodies** are JSON objects in UTF-8. Bytes that are not UTF-8, a NUL character or an unpaired surrogate in any string are a `400`: text is stored as sent or not at all. `Content-Type` is not required. If a JSON object repeats a key, the last one counts, as in any JSON parser.
+- **Bodies** are JSON objects in UTF-8. Bytes that are not UTF-8, a NUL character or an unpaired surrogate in any string, or nesting deeper than 16 levels, are a `400`: text is stored as sent or not at all. `Content-Type` is not required. If a JSON object repeats a key, the last one counts, as in any JSON parser.
 - **Methods.** Only the methods in the endpoint table exist: `HEAD` and `OPTIONS` are `405`. This is a server-to-server API with no CORS headers, so a browser page cannot call it directly, and none are planned.
 - **Timestamps** are ISO 8601, UTC.
 - **Lengths** are counted in Unicode code points: an emoji is one character.

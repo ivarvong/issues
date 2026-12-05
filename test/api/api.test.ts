@@ -273,7 +273,7 @@ test("bodies where none belong, array bodies and namespace-list filters are refu
   const w = await world("api-shape");
   expect((await send(w.token, "PUT", "/v1/namespaces/api-shape-b", { x: 1 }, idem("b"))).status).toBe(400);
   const arr = await send(w.token, "PUT", `${w.namespace}/issues/a`, [1], idem("a"));
-  expect([arr.status, message(arr)]).toEqual([400, "the body must be a JSON object in UTF-8, with no NUL and no unpaired surrogate in any string"]);
+  expect([arr.status, message(arr)]).toEqual([400, "the body must be a JSON object in UTF-8, nested at most 16 levels, with no NUL and no unpaired surrogate in any string"]);
   expect((await get(w.token, "/v1/namespaces?labels=x")).status).toBe(400);
   expect((await get(w.token, "/v1/namespaces?state=active")).status).toBe(200);
   expect(message(await get(w.token, `${w.namespace}/issues/nope`))).toBe("no such issue in this namespace");
@@ -509,4 +509,16 @@ test("round-4 contract gaps: upper-case revoke, a near-future mark, the create k
   const patch = await send(fresh, "PATCH", "/v1/namespaces/r4/issues/one", { title: "c" }, idem("k"));
   const bad = await Promise.all(["labels=%FF", "assignee=a%00b", "creator=%ED%A0%80"].map((q) => get(fresh, `/v1/namespaces/r4/issues?${q}`)));
   expect([conditional.status, patch.status, errorCode(patch), ...bad.map((b) => b.status)]).toEqual([400, 422, "key_reused", 400, 400, 400]);
+});
+
+test("a body nested thousands of levels deep is refused, not a 500", async () => {
+  const w = await world("deep");
+  const nested = (open: string, close: string): string => `{"title":"t","labels":${open.repeat(50_000)}${close.repeat(50_000)}}`;
+  const answers = [
+    await raw(w.token, "PUT", `${w.namespace}/issues/arrays`, nested("[", "]"), idem("a")),
+    await raw(w.token, "PUT", `${w.namespace}/issues/objects`, nested('{"a":', "}").replace(/\{"a":\}/, '{"a":1}'), idem("b")),
+    await raw(w.token, "PATCH", `${w.namespace}/issues/arrays`, nested("[", "]")),
+    await raw(w.token, "POST", `${w.namespace}/issues/arrays/comments`, nested("[", "]")),
+  ];
+  expect(answers.map((a) => a.status)).toEqual([400, 400, 400, 400]);
 });
