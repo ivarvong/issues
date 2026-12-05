@@ -588,7 +588,9 @@ type Phase = Readonly<{ done: readonly Collected[]; creates: readonly Create[]; 
 // trace is still incomplete when collection stalls is sent once more (resent: true) while the namespace is still active:
 // after the archive, every issue write is refused by the namespace record instead.
 const live = async (): Promise<Phase> => {
-  const growing = filter === "" || filter.startsWith("growth");
+  // The burst is a deliberate overload (about 1,500 creates in 8 s). On 2026-12-05 these bursts produced 33 of
+  // the week's 46 503s. It runs only when asked for by name: LOAD=yes.
+  const growing = (filter === "" || filter.startsWith("growth")) && process.env["LOAD"] === "yes";
   const rows = growing ? table : table.filter((p) => p.group !== "growth");
   const cut = rows.findIndex((p) => p.id === "namespace-patch-invalid-400");
   const first = await sendAll(rows.slice(0, cut), { vars: {}, entries: [], resending: false });

@@ -7,7 +7,10 @@ const base = getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787");
 const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
 const given = getOr(option(process.argv[2]), "");
 const namespace = given === "" || given === "-" ? `audit-${Date.now().toString(36)}` : given;
-const fill = Number(getOr(option(process.argv[3]), "0"));
+// Filling is a load run. Above a few hundred issues it needs LOAD=yes: on 2026-12-05 these runs caused 503s.
+const asked = Number(getOr(option(process.argv[3]), "0"));
+const fill = asked <= 300 || process.env["LOAD"] === "yes" ? asked : 0;
+(fill === asked ? [] : [asked]).forEach((n) => console.error(`not filling ${n} issues: set LOAD=yes to run a load this size`));
 const width = Number(getOr(option(process.argv[4]), "50"));
 
 const call = ({ token, method, path, body, headers }: Readonly<{ token: string; method: string; path: string; body: string; headers: Readonly<Record<string, string>> }>): Promise<Response> =>

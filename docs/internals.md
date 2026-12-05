@@ -138,8 +138,14 @@ made up once per request). Each hedge is one `rpc.hedged` line: `site`, `after_m
 `200`, not a `201`.
 
 Why it exists: on 2026-12-05 there were 38 `503`s where the gateway waited the full 5 s for an object that
-never answered. The cause is not known. Deploy times for those versions are no longer listed by
-`cf workers deployments list` (it returns the last 10), so the restart-on-deploy theory can be neither
-confirmed nor ruled out from that data. A hedge is a mitigation, not a fix: if `rpc.hedged` shows
-`outcome: second`, the first send stalled and the second did not, which points at a stuck connection or
-isolate and not at the object; `neither` points at the object.
+did not answer. 37 of them came from my own load tools, not from deploys: `bin/paths.ts` sends a deliberate
+overload (about 1,500 creates in 8 s into one new namespace, peaking at 360 per second), and `bin/audit.ts`
+filled and read a namespace at about 100 requests per second. In those windows 0.2% to 1.2% of requests
+waited more than 5 s. The failures trail the peak by about 5 s, which is the bound expiring on requests sent
+at the peak. Both tools now need `LOAD=yes` for runs of that size. The one remaining `503` was a customer
+create at 19:10:17 UTC under the customer's own load of about 26 requests per second; one event, unexplained.
+
+What this says about the service: at several hundred creates per second into one namespace, about 1% of
+creates do not answer within 5 s. Which hop is slow in that case (object start-up, the shard put, or the
+gateway's own concurrency) was not measured. `rpc.hedged` and `rpc.unanswered` will show it on the next
+deliberate run.
