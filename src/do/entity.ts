@@ -4,6 +4,7 @@
 //   request -> step() -> store effects in ONE synchronous transaction -> shard calls leave -> reply
 //   shard answer or timeout -> step(shard_reply) -> same again
 import { DurableObject } from "cloudflare:workers";
+import { int, object } from "../core/decode.ts";
 import type { Decoder } from "../core/decode.ts";
 import * as E from "../core/entity.ts";
 import type { Option } from "../core/option.ts";
@@ -12,7 +13,7 @@ import { LIMITS } from "../core/pool.ts";
 import type { Loads } from "../core/pool.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
 import { bounded, within } from "../rpc.ts";
-import { transition } from "../telemetry.ts";
+import { annotate, transition } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
 export type EntityReply = Readonly<{
@@ -38,6 +39,8 @@ export type Kind = Readonly<{
   save: (sql: SqlStorage, live: E.Live) => void;
 }>;
 
+const streamRow = object({ revision: int });
+
 const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
   one INTEGER PRIMARY KEY CHECK (one = 1),
   acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
@@ -48,6 +51,36 @@ export type AuditReply = Readonly<{ verdict: AuditVerdict; revision: number; ind
 
 // `since`: the number of shard calls sent before this request began. A request owns only the calls sent
 // after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
+// ---- event stream ------------------------------------------------------------------------------------
+// One row per committed revision goes to the Pipelines stream (then Basin, for analytics and reconciliation).
+// It is the row the index gets, plus the address: no title, no body. Rows are idempotent by (key, revision):
+// a query takes the highest revision per key, so a duplicate or a skipped intermediate revision is harmless.
+//
+//   caught_up --commit--> behind --send ok--> caught_up
+//                         behind --send fails or times out--> behind   (retried on the next touch of the entity)
+//
+// `streamed` is durable, so a crash between commit and send leaves the entity behind, not silently done.
+const STREAM_DDL = "CREATE TABLE IF NOT EXISTS stream (one INTEGER PRIMARY KEY CHECK (one = 1), revision INTEGER NOT NULL)";
+type EventRow = Readonly<Record<string, string | number>>;
+const eventOf = (cls: string, l: E.Live): EventRow => {
+  const r = E.toRow(l);
+  return {
+    ts: new Date(r.updated_at).toISOString(),
+    kind: cls,
+    acc: l.identity.acc,
+    ns: l.identity.ns,
+    key: r.id,
+    display_key: r.display_id,
+    revision: r.revision,
+    state: r.state,
+    labels: JSON.stringify(r.labels),
+    ...(r.assignee.t === "some" ? { assignee: r.assignee.value } : {}),
+    creator: r.creator,
+    comment_count: r.comment_count,
+    created_at: new Date(r.created_at).toISOString(),
+  };
+};
+
 type Watch = { since: number; touched: Touch[]; rehomed: boolean; loads: Loads; pool_version: number };
 
 export abstract class EntityDO extends DurableObject {
@@ -59,6 +92,8 @@ export abstract class EntityDO extends DurableObject {
   private changed = Promise.withResolvers<boolean>();
   private readonly watches = new Set<Watch>();
   private sent = 0;
+  private streamed: Option<number> = none;
+  private streaming = false;
 
   private current(): E.State {
     const sql = this.ctx.storage.sql;
@@ -112,8 +147,52 @@ export abstract class EntityDO extends DurableObject {
     this.ctx.storage.transactionSync(() => step.effects.forEach((e) => this.persist(e)));
     this.state = some(step.state);
     step.effects.forEach((e) => (e.t === "call_shard" ? this.ctx.waitUntil(this.callShard(e)) : none));
+    this.ctx.waitUntil(this.publish());
     transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity);
     return step.reply;
+  }
+
+  private streamedRevision(): number {
+    const sql = this.ctx.storage.sql;
+    const held = match(this.streamed, {
+      some: (n) => n,
+      none: () => (hasTable(sql, "stream") ? getOr(map(one(sql, streamRow, "SELECT revision FROM stream"), (r) => r.revision), 0) : 0),
+    });
+    this.streamed = some(held);
+    return held;
+  }
+
+  // Send the current revision if the stream is behind and no send is in flight. One send at a time per entity.
+  private async publish(): Promise<void> {
+    const entity = this.current().entity;
+    const owed = entity.t === "live" && !this.streaming && entity.sync.revision > this.streamedRevision() ? some(entity) : none;
+    await match(owed, { some: (live) => this.send(live), none: () => Promise.resolve() });
+  }
+
+  private async send(live: E.Live): Promise<void> {
+    this.streaming = true;
+    const revision = live.sync.revision;
+    const sent = await bounded(
+      this.env.EVENTS.send([eventOf(this.kind().cls, live)]).then(
+        () => true,
+        () => false,
+      ),
+      LIMITS.rpc_stream_ms,
+    );
+    this.streaming = false;
+    const ok = getOr(sent, false);
+    const sql = this.ctx.storage.sql;
+    const reached = Math.max(revision, this.streamedRevision());
+    (ok ? [reached] : []).forEach((r) =>
+      this.ctx.storage.transactionSync(() => {
+        sql.exec(STREAM_DDL);
+        sql.exec("INSERT OR REPLACE INTO stream (one, revision) VALUES (1, ?)", r);
+      }),
+    );
+    this.streamed = ok ? some(reached) : this.streamed;
+    annotate("stream.send", { method: "send", outcome: ok ? "ok" : sent.t === "none" ? "timeout" : "error", revision });
+    // A revision committed while this send was in flight is sent next. A failure waits for the next touch.
+    await (ok ? this.publish() : Promise.resolve());
   }
 
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {

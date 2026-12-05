@@ -85,6 +85,7 @@ const fanouts = run([has("shards.read")], [
 ], []);
 const cache = run([f("op", "eq", "issue.list")], [count], ["cache.status"]);
 const canary = run([f("op", "eq", "canary")], [count], ["result", "failed"]);
+const stream = run([{ key: "span", operation: "eq", type: "string", value: "stream.send" }], [count], ["outcome"]);
 const puts = run([f("method", "eq", "put")], [count], ["cloudflare.durable_object.id"]);
 
 console.log(`
@@ -93,6 +94,7 @@ config        requests that missed the config cache: ${misses}
 collapsing    ${one(fanouts, "n")} fan-outs for ${lists} list requests   cache: ${[...cache].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join(" ")}
 pagination    rows fetched / returned = ${one(fanouts, "fetched")} / ${one(fanouts, "returned")}
 shard writes  busiest shard: ${Math.max(0, ...puts.values())} puts in ${minutes} min across ${puts.size} shards
+events        stream sends: ${[...stream].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join(" ")}
 canary        ${[...canary].map(([k, v]) => `${k.replace("n ", "")}: ${v}`).join("  ")}`);
 
 console.log(failures === 0 ? "" : `\nERROR: ${failures} queries failed to decode; nothing above is trustworthy`);

@@ -137,21 +137,20 @@ const newest = (a: Option<P.PoolRecord>, b: Option<P.PoolRecord>): Option<P.Pool
 
 // The version echo, for writers: a shard said the pool is at `version`. If this isolate holds less, read that
 // version (its own cache key, so a stale entry for the unversioned path cannot answer).
-export const followPool = async (ctx: Ctx, pool: string, version: number, now: number): Promise<void> => {
+// Answers whether it learned a newer record.
+export const followPool = async (ctx: Ctx, pool: string, version: number, now: number): Promise<boolean> => {
   const held = getOr(map(pools.get(pool, now), (h) => h.value.version), 0);
-  await (version > held ? readPoolVersion(ctx, pool, version, now) : Promise.resolve(none));
+  const newer = version > held ? await readPoolVersion(ctx, pool, version, now) : none;
+  return newer.t === "some";
 };
-export const readPool = async (ctx: Ctx, pool: string, now: number): Promise<Read<P.PoolRecord>> => {
-  const held = pools.get(pool, now);
-  const recent = fresh(held, 60_000);
-  const fetched = recent.t === "some" ? none : await read(ctx, `/pool/${seg(pool)}`, poolRecordOf);
-  // The cached entry may be older than what the version echo already taught this isolate. Never go back.
-  const value = newest(andThen(fetched, (f) => f.value), map(held, (h) => h.value));
-  map(value, (record) => pools.set(pool, record, now));
-  return {
-    value: getOr(recent.t === "some" ? recent : value, P.defaultRecord(pool)),
-    touched: getOr(map(fetched, (f) => f.touched), []),
-  };
+export const readPool = (_ctx: Ctx, pool: string, now: number): Promise<Read<P.PoolRecord>> => {
+  // No read (#5). A pool that never grew has the default record, and a pool that grew says so: every shard
+  // echoes the pool's version on every answer, and followPool reads that version. So this isolate holds
+  // either what an echo taught it or the default, which is the oldest record and safe for the same reason
+  // any stale record is: writers may use it, and listers are corrected by the echo.
+  const held = map(pools.get(pool, now), (h) => h.value);
+  map(held, (record) => pools.set(pool, record, now)); // keep what is in use from ageing out
+  return Promise.resolve({ value: getOr(held, P.defaultRecord(pool)), touched: [] });
 };
 
 export const readPoolVersion = async (ctx: Ctx, pool: string, version: number, now: number): Promise<Option<Read<P.PoolRecord>>> => {

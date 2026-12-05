@@ -130,6 +130,22 @@ const issueStub = (c: Call, ns: Ns, key: Key) =>
   c.ctx.exports.IssueDO.getByName(names.issueName(c.acc, ns, key), within(P.LIMITS.rpc_entity_ms));
 const nsStub = (c: Call, ns: Ns) => c.ctx.exports.NamespaceDO.getByName(names.nsName(c.acc, ns), within(P.LIMITS.rpc_entity_ms));
 
+// The echo taught this isolate a newer pool record. If the write that carried it was refused by the shards of
+// the old record (an issue left unindexed), offer the entity the new record's shards, off the request path.
+const followAndRepair = async (c: Call, pool: string, r: EntityReply): Promise<void> => {
+  const learned = await followPool(c.ctx, pool, r.pool_version, c.now);
+  const target =
+    learned && !r.indexed
+      ? andThen(r.entity, (live) =>
+          live.data.t === "issue" ? andThen(names.ns(live.identity.ns), (ns) => map(names.key(live.identity.id), (key) => ({ ns, key }))) : none,
+        )
+      : none;
+  const placed = target.t === "some" ? some(await place(c, pool)) : none;
+  await (target.t === "some" && placed.t === "some"
+    ? bounded(issueStub(c, target.value.ns, target.value.key).ensureIndexed({ shards: placed.value.shards }), P.LIMITS.rpc_entity_ms)
+    : Promise.resolve(none));
+};
+
 type Shown = Readonly<{ created_status: number; write: boolean; touched: Touched; attrs: Attrs }>;
 
 const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer =>
@@ -139,7 +155,7 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
       const touched = [...shown.touched, ...r.touched];
       noteLoads(r, c.now);
       // Version echo: a shard that answered knows the pool's version. Learn a newer one, off the request path.
-      map(andThen(head(Object.keys(r.loads)), names.parseShard), (ref) => c.ctx.waitUntil(followPool(c.ctx, ref.pool, r.pool_version, c.now)));
+      map(andThen(head(Object.keys(r.loads)), names.parseShard), (ref) => c.ctx.waitUntil(followAndRepair(c, ref.pool, r)));
       return match(r.entity, {
         none: () => failed(r.outcome, touched),
         some: (live) => {
