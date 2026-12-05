@@ -337,44 +337,6 @@
   },
   {
    "source": {
-    "span": "config.read",
-    "route": "GET ns 3"
-   },
-   "dataset": "cloudflare-workers",
-   "timestamp": 1796495016747,
-   "$workers": {
-    "truncated": false,
-    "scriptName": "issues",
-    "scriptVersion": {
-     "id": "5ed0e460-18ba-4a2d-8201-adcb004d6da0"
-    },
-    "eventType": "fetch",
-    "entrypoint": "ConfigEntry",
-    "executionModel": "stateless",
-    "event": {
-     "request": {
-      "method": "GET",
-      "url": "https://config.internal/ns/smoke/paths-mxaqqxtr-missing",
-      "path": "/ns/smoke/paths-mxaqqxtr-missing"
-     }
-    }
-   },
-   "$metadata": {
-    "id": "01M93Q50SB0000000000000002",
-    "requestId": "401ffbfbc1cc018ec835d831f00ff84c",
-    "rayId": "a655153e7e32f3ba-IAD",
-    "traceId": "a1bfa04ccabeb22537b0d3f9e2d53381",
-    "spanId": "581f4de0023b7955",
-    "trigger": "GET /ns/smoke/paths-mxaqqxtr-missing",
-    "timestampNs": "1796495016747000000",
-    "service": "issues",
-    "type": "cf-worker",
-    "origin": "fetch",
-    "eventSize": 771
-   }
-  },
-  {
-   "source": {
     "cloudflare": {
      "colo": "IAD",
      "script_name": "issues",
@@ -439,6 +401,44 @@
     "type": "span",
     "eventSize": 1035,
     "spanStatus": "unset"
+   }
+  },
+  {
+   "source": {
+    "span": "config.read",
+    "route": "GET ns 3"
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796495016747,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "5ed0e460-18ba-4a2d-8201-adcb004d6da0"
+    },
+    "eventType": "fetch",
+    "entrypoint": "ConfigEntry",
+    "executionModel": "stateless",
+    "event": {
+     "request": {
+      "method": "GET",
+      "url": "https://config.internal/ns/smoke/paths-mxaqqxtr-missing",
+      "path": "/ns/smoke/paths-mxaqqxtr-missing"
+     }
+    }
+   },
+   "$metadata": {
+    "id": "01M93Q50SB0000000000000002",
+    "requestId": "401ffbfbc1cc018ec835d831f00ff84c",
+    "rayId": "a655153e7e32f3ba-IAD",
+    "traceId": "a1bfa04ccabeb22537b0d3f9e2d53381",
+    "spanId": "581f4de0023b7955",
+    "trigger": "GET /ns/smoke/paths-mxaqqxtr-missing",
+    "timestampNs": "1796495016747000000",
+    "service": "issues",
+    "type": "cf-worker",
+    "origin": "fetch",
+    "eventSize": 771
    }
   },
   {

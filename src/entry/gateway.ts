@@ -66,8 +66,10 @@ const jsonOk = (status: number, body: unknown, headers: Headers_, outcome: strin
   attrs,
 });
 
+// A refusal says why on the span too: the code and the fixed message (never request content), so a 400 in
+// telemetry can be told apart from another 400 without the response body.
 const refuse = (status: number, code: string, message: string, touched: Touched = []): Answer =>
-  jsonOk(status, errorJson(code, message), {}, String(status), touched, {});
+  jsonOk(status, errorJson(code, message), {}, String(status), touched, { "error.code": code, "error.message": message });
 
 const statusOf = (o: Outcome): number => {
   switch (o) {

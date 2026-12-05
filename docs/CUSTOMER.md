@@ -171,7 +171,7 @@ If `X-Indexed` was `true` and you send the read token, the list includes that re
 The write is durable and a `GET` of the issue returns it, but it is not in lists yet.
 
 - **A body-only patch** always says `false`: lists do not carry bodies, so nothing is sent to the index. This is normal.
-- **Under a burst**, the index can refuse new rows for a moment. This starts at roughly 160 creates per second into a new namespace; capacity then grows on its own. An issue that was refused stays out of lists until it is written again, so if a create returns `X-Indexed: false`, send a `PATCH` of any listed field a little later and check that `X-Indexed` is `true`. Re-sending its current `title` is enough: it changes nothing and does not bump the revision, but it does put the issue in the index.
+- **The index did not answer in time** (about 200 ms). The index never refuses a row, so this is a slow or failed call, not a rejection. The issue sends its row again the next time anything touches it: a `GET` of the issue is enough. It is most likely on the first writes to a new namespace, while its index objects start. In a 5,000-create production run, 1 create returned `false`, and all 5,000 were listed afterwards.
 
 ## Namespaces
 
@@ -257,6 +257,6 @@ There is no request rate limit today. Typical latency from the US east coast: re
 - Use a fresh UUID as `Idempotency-Key` for each logical write and reuse it on every retry of that write.
 - A `409 conflict` on create means the issue already exists: read it and continue. It is not a failure of your run.
 - To change an issue based on what it currently says, read it, then `PATCH` with `If-Match` set to its `ETag`, and on `412` start again from the read.
-- After creating issues and before listing them, pass the last write's `X-Read-Token`. If a create returned `X-Indexed: false`, re-send its `title` in a `PATCH` and check the header again before trusting a list to be complete.
+- After creating issues and before listing them, pass the last write's `X-Read-Token`. If a create returned `X-Indexed: false`, `GET` that issue once before trusting a list to be complete.
 - For a quick size of a namespace, use `per_page=0`: it returns an estimated total. For an exact count, page through the list.
 - Search is exact-match filters only: `state`, one label, `assignee`, `creator`, `since`. There is no text search.
