@@ -28,8 +28,11 @@ const minted = await call(magic, "POST", "/v1/tokens", some({ acc: "smoke", scop
 const token = getOr(map(andThen(minted.body, object({ token: str })), (b) => b.token), "");
 const ns = `/v1/namespaces/${run}`;
 
-await call(token, "GET", `${ns}/issues/nope`, none, {}, 404);
-await call(token, "POST", `${ns}/issues`, some({ title: "no namespace yet" }), { "idempotency-key": "x" }, 404);
+// A namespace that is never created. Not `ns`: a "missing" answer is remembered for up to 5 s per isolate
+// (the stated bound), so probing `ns` before creating it makes the writes below fail from other isolates.
+const never = `/v1/namespaces/${run}-never`;
+await call(token, "GET", `${never}/issues/nope`, none, {}, 404);
+await call(token, "POST", `${never}/issues`, some({ title: "no namespace" }), { "idempotency-key": "x" }, 404);
 await call(token, "PUT", ns, none, { "idempotency-key": run }, 201);
 await call(token, "PUT", ns, none, { "idempotency-key": run }, 200);
 await call(token, "PUT", ns, none, { "idempotency-key": "another" }, 409);

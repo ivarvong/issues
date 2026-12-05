@@ -152,7 +152,7 @@ Link: <https://issues.ivar.workers.dev/v1/namespaces/docs/issues?state=all&per_p
 | `after` | the cursor from the `Link` header | none |
 
 - **Paging:** follow the `Link: <...>; rel="next"` URL until there is no `Link` header. Treat the `after` value as opaque.
-- **Counts:** `per_page=0` returns no items and `{"counts":{"open":2,"closed":1}}`. On other requests `counts` is currently `{}`.
+- **Counts:** `per_page=0` returns no items and `{"counts":{"total":1234}}`. `total` is an estimate of the issues listed in the namespace (all states; filters do not apply). On other requests `counts` is `{}`. For exact or per-state counts, page through the list.
 - **Items have no `body`.** Read the issue for that.
 - **`ETag` + `If-None-Match`** gives `304` when the list has not changed.
 - An out-of-range or malformed parameter is `400`.
@@ -247,7 +247,6 @@ POST /v1/tokens/revoke   {"before":1796490000}                      every token 
 | Labels | 20 per issue, 64 characters each |
 | `assignee`, `creator`, `author` | 128 characters |
 | `per_page` | 100 |
-| Issues listed per namespace | 256 million (issues beyond that are stored and readable by key, but not listed) |
 
 There is no request rate limit today. Typical latency from the US east coast: reads 30 to 110 ms, writes 50 to 300 ms.
 
@@ -258,5 +257,5 @@ There is no request rate limit today. Typical latency from the US east coast: re
 - A `409 conflict` on create means the issue already exists: read it and continue. It is not a failure of your run.
 - To change an issue based on what it currently says, read it, then `PATCH` with `If-Match` set to its `ETag`, and on `412` start again from the read.
 - After creating issues and before listing them, pass the last write's `X-Read-Token`. If a create returned `X-Indexed: false`, re-send its `title` in a `PATCH` and check the header again before trusting a list to be complete.
-- To count issues, use `per_page=0` rather than paging through them.
+- For a quick size of a namespace, use `per_page=0`: it returns an estimated total. For an exact count, page through the list.
 - Search is exact-match filters only: `state`, one label, `assignee`, `creator`, `since`. There is no text search.
