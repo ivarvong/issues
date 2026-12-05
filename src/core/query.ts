@@ -34,8 +34,8 @@ export const compareCursor = (a: Cursor, b: Cursor, dir: Dir): number => {
   return byValue !== 0 ? byValue : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0;
 };
 
-export const compareRows = (a: Row, b: Row, order: Order, dir: Dir): number =>
-  compareCursor(cursorOf(a, order), cursorOf(b, order), dir);
+export const compareRows = ({ left, right, order, direction }: Readonly<{ left: Row; right: Row; order: Order; direction: Dir }>): number =>
+  compareCursor(cursorOf(left, order), cursorOf(right, order), direction);
 
 const wants = <T>(want: Option<T>, test: (w: T) => boolean): boolean => match(want, { some: test, none: () => true });
 
@@ -51,5 +51,5 @@ export const selectTop = (rows: readonly Row[], q: ShardQ): readonly Row[] =>
   rows
     .filter((r) => matches(r, q.filter))
     .filter((r) => wants(q.after, (c) => compareCursor(cursorOf(r, q.order), c, q.dir) > 0))
-    .toSorted((a, b) => compareRows(a, b, q.order, q.dir))
+    .toSorted((a, b) => compareRows({ left: a, right: b, order: q.order, direction: q.dir }))
     .slice(0, q.limit);

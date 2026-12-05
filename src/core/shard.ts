@@ -78,7 +78,7 @@ const unindex = (r: Row): readonly ShardEffect[] =>
 const index = (r: Row): readonly ShardEffect[] =>
   r.labels.map((label): ShardEffect => ({ t: "label_add", label, created_at: r.created_at, id: r.id }));
 
-export const put = (s: Shard, existing: Option<Row>, row: Row, env: Env, limits: Limits): ShardStep<PutReply> => {
+export const put = ({ shard: s, existing, row, env, limits }: Readonly<{ shard: Shard; existing: Option<Row>; row: Row; env: Env; limits: Limits }>): ShardStep<PutReply> => {
   const stale = match(existing, { some: (old) => old.revision >= row.revision, none: () => false });
   const rate0 = roll(s.rate, env.now, limits);
   const rate = { ...rate0, current: rate0.current + 1 };

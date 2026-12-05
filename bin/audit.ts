@@ -10,12 +10,12 @@ const namespace = given === "" || given === "-" ? `audit-${Date.now().toString(3
 const fill = Number(getOr(option(process.argv[3]), "0"));
 const width = Number(getOr(option(process.argv[4]), "50"));
 
-const call = (token: string, method: string, path: string, body: string, headers: Readonly<Record<string, string>>): Promise<Response> =>
+const call = ({ token, method, path, body, headers }: Readonly<{ token: string; method: string; path: string; body: string; headers: Readonly<Record<string, string>> }>): Promise<Response> =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, ...(body === "" ? {} : { body }) });
 
-const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ account: "smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }), {});
+const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }), headers: {} });
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
-await call(token, "PUT", `/v1/namespaces/${namespace}`, "", { "idempotency-key": namespace });
+await call({ token, method: "PUT", path: `/v1/namespaces/${namespace}`, body: "", headers: { "idempotency-key": namespace } });
 
 // ---- fill: `width` workers, each creating its share one after another ---------------------------
 type Tally = Readonly<{ created: number; indexed: number; failed: number; ms: readonly number[] }>;
@@ -24,7 +24,7 @@ const worker = async (w: number): Promise<Tally> => {
   return mine.reduce<Promise<Tally>>(async (sum, i) => {
     const t = await sum;
     const started = performance.now();
-    const res = await call(token, "PUT", `/v1/namespaces/${namespace}/issues/i-${i}`, JSON.stringify({ title: `issue ${i}`, labels: [`l${i % 5}`] }), { "idempotency-key": `i-${i}` });
+    const res = await call({ token, method: "PUT", path: `/v1/namespaces/${namespace}/issues/i-${i}`, body: JSON.stringify({ title: `issue ${i}`, labels: [`l${i % 5}`] }), headers: { "idempotency-key": `i-${i}` } });
     await res.text();
     const ok = res.status === 201 || res.status === 200;
     return {
@@ -60,7 +60,7 @@ const page = object({
 });
 type Total = Readonly<{ checked: number; ok: number; unreachable: number; mismatches: number; pages: number; shards: number; errors: number }>;
 const walk = async (shard: number, after: string, total: Total): Promise<Total> => {
-  const res = await call(token, "GET", `/v1/namespaces/${namespace}/audit?shard=${shard}${after === "" ? "" : `&after=${encodeURIComponent(after)}`}`, "", {});
+  const res = await call({ token, method: "GET", path: `/v1/namespaces/${namespace}/audit?shard=${shard}${after === "" ? "" : `&after=${encodeURIComponent(after)}`}`, body: "", headers: {} });
   const got = andThen(json(await res.text()), page);
   const lines =
     got.t === "some"

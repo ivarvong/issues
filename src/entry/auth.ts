@@ -54,7 +54,7 @@ export type Authn =
 // checked on every request.
 const verified = memo<T.Claims>(10_000);
 
-const claimsOf = async (env: Cloudflare.Env, token: string, hash: string, now: number): Promise<Option<T.Claims>> => {
+const claimsOf = async ({ env, token, hash, now }: Readonly<{ env: Cloudflare.Env; token: string; hash: string; now: number }>): Promise<Option<T.Claims>> => {
   const held = fresh(verified.get(hash, now), 5 * 60_000);
   const parsed = held.t === "some" ? none : T.parse(token);
   const good = parsed.t === "some" && (await macOk(env, parsed.value)) ? some(parsed.value.claims) : none;
@@ -62,15 +62,15 @@ const claimsOf = async (env: Cloudflare.Env, token: string, hash: string, now: n
   return held.t === "some" ? held : good;
 };
 
-export const authenticate = async (ctx: ExecutionContext, env: Cloudflare.Env, header: Option<string>, now: number): Promise<Authn> => {
+export const authenticate = async ({ ctx, env, header, now }: Readonly<{ ctx: ExecutionContext; env: Cloudflare.Env; header: Option<string>; now: number }>): Promise<Authn> => {
   // RFC 6750: the credential arrives in the Authorization header with the Bearer scheme, and nowhere else
   // (no query parameter, no body field, no cookie, no custom header). The scheme name is case-insensitive.
   const token = andThen(header, (h) => (/^bearer /i.test(h) ? some(h.slice(7).trim()) : none));
   const hash = token.t === "some" ? await sha256Hex(token.value) : "";
   const magic = token.t === "some" && isMagic(env, hash);
-  const claims = token.t === "some" && !magic ? await claimsOf(env, token.value, hash, now) : none;
+  const claims = token.t === "some" && !magic ? await claimsOf({ env, token: token.value, hash, now }) : none;
   const account = andThen(claims, (c) => names.account(c.account));
-  const revocations = account.t === "some" ? await readRevocations(ctx, getOr(map(claims, (c): T.Place => ({ jurisdiction: c.jurisdiction, location_hint: c.location_hint })), T.ANYWHERE), account.value, now) : none;
+  const revocations = account.t === "some" ? await readRevocations({ ctx, place: getOr(map(claims, (c): T.Place => ({ jurisdiction: c.jurisdiction, location_hint: c.location_hint })), T.ANYWHERE), account: account.value, now }) : none;
   const denied = (status: 401 | 503, code: string): Authn => ({ t: "denied", status, code, touched: [] });
   return magic
     ? { t: "ok", principal: { t: "magic" }, touched: [] }

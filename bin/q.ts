@@ -25,7 +25,7 @@ const count: Calc = { operator: "count", alias: "n" };
 let failures = 0;
 const result = object({ calculations: array(object({ alias: str, aggregates: array(object({ groupKey: maybe(str), value: num })) })) });
 
-const run = (filters: readonly Filter[], calculations: readonly Calc[], groupBy: readonly string[], since: number = from): ReadonlyMap<string, number> => {
+const run = ({ filters, calculations, groupBy, since }: Readonly<{ filters: readonly Filter[]; calculations: readonly Calc[]; groupBy: readonly string[]; since: number }>): ReadonlyMap<string, number> => {
   const body = {
     queryId: "adhoc",
     timeframe: { from: since, to },
@@ -62,11 +62,11 @@ const zero: readonly (readonly [string, readonly Filter[]])[] = [
 ];
 
 console.log(`issues.ivar.workers.dev, last ${minutes} min\n`);
-const requests = run([{ key: "op", operation: "exists", type: "string" }], [count], ["op"]);
+const requests = run({ filters: [{ key: "op", operation: "exists", type: "string" }], calculations: [count], groupBy: ["op"], since: from });
 console.log(`requests by op: ${[...requests].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}\n`);
 
 const broken = zero.map(([claim, filters]) => {
-  const n = total(run(filters, [count], []));
+  const n = total(run({ filters, calculations: [count], groupBy: [], since: from }));
   console.log(`${n === 0 ? "ok  " : "FAIL"} ${String(n).padStart(6)}  ${claim}`);
   return n;
 });
@@ -81,8 +81,8 @@ const DAY = 1440;
 const REQUESTS: readonly Filter[] = [{ key: "status", operation: "exists", type: "number" }, { key: "op", operation: "exists", type: "string" }];
 const sli = (mins: number): Readonly<{ all: number; bad: number; burn: number }> => {
   const since = to - mins * 60_000;
-  const all = total(run(REQUESTS, [count], [], since));
-  const bad = total(run([...REQUESTS, f("status", "gte", 500)], [count], [], since));
+  const all = total(run({ filters: REQUESTS, calculations: [count], groupBy: [], since }));
+  const bad = total(run({ filters: [...REQUESTS, f("status", "gte", 500)], calculations: [count], groupBy: [], since }));
   return { all, bad, burn: all === 0 ? 0 : bad / all / (1 - SLO) };
 };
 const week = sli(7 * DAY);
@@ -98,28 +98,38 @@ const fired = alerts.map(([name, long, short, limit]) => {
   return on;
 });
 const availability = week.all === 0 ? 1 : 1 - week.bad / week.all;
-const by = run([...REQUESTS, f("status", "gte", 500)], [count], ["op"], to - 7 * DAY * 60_000);
+const by = run({ filters: [...REQUESTS, f("status", "gte", 500)], calculations: [count], groupBy: ["op"], since: to - 7 * DAY * 60_000 });
 console.log(`
 ${week.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% over 7 days: ${(availability * 100).toFixed(4)}%   ${week.bad} bad of ${week.all}   budget ${budget.toFixed(1)}, ${((week.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent
      bad by op: ${[...by].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}`);
 
-const lag = run([has("index_lag_ms")], [
-  { operator: "median", alias: "p50", key: "index_lag_ms", keyType: "number" },
-  { operator: "p99", alias: "p99", key: "index_lag_ms", keyType: "number" },
-  { operator: "max", alias: "max", key: "index_lag_ms", keyType: "number" },
-], []);
-const unindexed = total(run([f("indexed", "eq", false), f("op", "in", "issue.create,issue.patch,namespace.create,namespace.patch")], [count], []));
-const misses = total(run([f("config.miss", "gt", 0)], [count], []));
-const lists = total(run([f("op", "eq", "issue.list")], [count], []));
-const fanouts = run([has("shards.read")], [
-  count,
-  { operator: "sum", alias: "fetched", key: "rows.fetched", keyType: "number" },
-  { operator: "sum", alias: "returned", key: "rows.returned", keyType: "number" },
-], []);
-const cache = run([f("op", "eq", "issue.list")], [count], ["cache.status"]);
-const canary = run([f("op", "eq", "canary")], [count], ["result", "failed"]);
-const stream = run([f("method", "eq", "send")], [count], ["outcome"]);
-const puts = run([f("method", "eq", "put")], [count], ["cloudflare.durable_object.id"]);
+const lag = run({
+  filters: [has("index_lag_ms")],
+  calculations: [
+    { operator: "median", alias: "p50", key: "index_lag_ms", keyType: "number" },
+    { operator: "p99", alias: "p99", key: "index_lag_ms", keyType: "number" },
+    { operator: "max", alias: "max", key: "index_lag_ms", keyType: "number" },
+  ],
+  groupBy: [],
+  since: from,
+});
+const unindexed = total(run({ filters: [f("indexed", "eq", false), f("op", "in", "issue.create,issue.patch,namespace.create,namespace.patch")], calculations: [count], groupBy: [], since: from }));
+const misses = total(run({ filters: [f("config.miss", "gt", 0)], calculations: [count], groupBy: [], since: from }));
+const lists = total(run({ filters: [f("op", "eq", "issue.list")], calculations: [count], groupBy: [], since: from }));
+const fanouts = run({
+  filters: [has("shards.read")],
+  calculations: [
+    count,
+    { operator: "sum", alias: "fetched", key: "rows.fetched", keyType: "number" },
+    { operator: "sum", alias: "returned", key: "rows.returned", keyType: "number" },
+  ],
+  groupBy: [],
+  since: from,
+});
+const cache = run({ filters: [f("op", "eq", "issue.list")], calculations: [count], groupBy: ["cache.status"], since: from });
+const canary = run({ filters: [f("op", "eq", "canary")], calculations: [count], groupBy: ["result", "failed"], since: from });
+const stream = run({ filters: [f("method", "eq", "send")], calculations: [count], groupBy: ["outcome"], since: from });
+const puts = run({ filters: [f("method", "eq", "put")], calculations: [count], groupBy: ["cloudflare.durable_object.id"], since: from });
 
 console.log(`
 visibility    index_lag_ms p50=${one(lag, "p50")} p99=${one(lag, "p99")} max=${one(lag, "max")}   indexed=false: ${unindexed}

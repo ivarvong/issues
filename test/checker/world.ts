@@ -260,7 +260,7 @@ const deliver = (w0: World, core: Core, sc: Scenario, i: number): World => {
         case "put": {
           const m = shardOf(w, msg.shard);
           const existing = lookup(m.rows, msg.row.id);
-          const st = core.put(sized(m, existing.t === "some" ? 0 : 1), existing, msg.row, { now: w.clock }, sc.limits);
+          const st = core.put({ shard: sized(m, existing.t === "some" ? 0 : 1), existing, row: msg.row, env: { now: w.clock }, limits: sc.limits });
           const after = applyShard(m, st.shard, st.effects);
           const went = match(existing, {
             some: (old) => getOr(lookup(after.rows, old.id), old).revision < old.revision,

@@ -64,7 +64,7 @@ const kind: Kind = {
   selfName: (i) =>
     andThen(names.account(i.account), (a) => andThen(names.namespace(i.namespace), (n) => map(names.key(i.id), (k) => names.issueName(a, n, k)))),
   load: (sql, identity) =>
-    map(one(sql, issueRow, "SELECT issue.*, body.body FROM issue JOIN body ON body.one = issue.one"), (r) => ({
+    map(one({ sql, decoder: issueRow, query: "SELECT issue.*, body.body FROM issue JOIN body ON body.one = issue.one", bindings: [] }), (r) => ({
       t: "live",
       identity,
       data: {
@@ -132,7 +132,7 @@ export class IssueDO extends EntityDO {
   }
 
   private comment(seq: number): Option<E.Comment> {
-    return this.exists() ? one(this.ctx.storage.sql, commentRow, "SELECT * FROM comment WHERE seq = ?", seq) : none;
+    return this.exists() ? one({ sql: this.ctx.storage.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE seq = ?", bindings: [seq] }) : none;
   }
 
   create(i: CreateIssue): Promise<EntityReply> {
@@ -163,7 +163,7 @@ export class IssueDO extends EntityDO {
   }
 
   addComment(i: Readonly<{ op: string; hash: string; author: string; body: string; archived: boolean }>): Promise<CommentReply> {
-    const replay = this.exists() ? one(this.ctx.storage.sql, commentRow, "SELECT * FROM comment WHERE op = ?", i.op) : none;
+    const replay = this.exists() ? one({ sql: this.ctx.storage.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE op = ?", bindings: [i.op] }) : none;
     return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, i.archived);
   }
 

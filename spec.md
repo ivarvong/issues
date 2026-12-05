@@ -582,7 +582,7 @@ Empty values are written as `-`. This path is the cache key. Do not put any para
 
 1. Read the pool record through `ConfigEntry`.
 2. Call `top` on every listable shard in parallel, asking each for `ceil(2 * per_page / k) + 5` rows.
-3. If any shard reports a `pool_version` newer than the record used, fetch that exact version from `/pool/{pool}/{version}` and start again.
+3. If any shard reports a `pool_version` newer than the record used, fetch that exact version from the config entrypoint (`/config?read=pool&pool=…&version=…`) and start again.
 4. Merge by the sort key, then by ID. When an ID appears twice, keep the row with the higher revision.
 5. If a shard returned its full quota and its last row sorts before the page's last row, ask that shard for more and merge again.
 6. If any shard fails, fail the request. Never return a partial list.

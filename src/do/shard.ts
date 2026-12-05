@@ -109,7 +109,7 @@ export class IndexShard extends DurableObject {
       some: (s) => ({ ...s, bytes: sql.databaseSize }),
       none: () => {
         const n = getOr(map(names.parseShard(name), (ref) => ref.n), 0);
-        const stored = this.exists() ? one(sql, metaOf, "SELECT * FROM meta") : none;
+        const stored = this.exists() ? one({ sql, decoder: metaOf, query: "SELECT * FROM meta", bindings: [] }) : none;
         const s: S.Shard = match(stored, {
           some: (m) => ({ ...S.initial(n), meta: { version: m.version, pool_version: m.pool_version, writable: m.writable === 1 }, bytes: sql.databaseSize }),
           none: () => S.initial(n),
@@ -121,13 +121,13 @@ export class IndexShard extends DurableObject {
   }
 
   private row(id: string): Option<Row> {
-    return this.exists() ? one(this.ctx.storage.sql, rowOf, "SELECT * FROM row WHERE id = ?", id) : none;
+    return this.exists() ? one({ sql: this.ctx.storage.sql, decoder: rowOf, query: "SELECT * FROM row WHERE id = ?", bindings: [id] }) : none;
   }
 
   // Estimated rows: the highest seq. One index seek.
   private rows(): number {
     const sql = this.ctx.storage.sql;
-    return this.exists() ? getOr(andThen(one(sql, estimateOf, "SELECT max(seq) AS n FROM row"), (e) => e.n), 0) : 0;
+    return this.exists() ? getOr(andThen(one({ sql, decoder: estimateOf, query: "SELECT max(seq) AS n FROM row", bindings: [] }), (e) => e.n), 0) : 0;
   }
 
   private counts(): Counts {
@@ -179,11 +179,11 @@ export class IndexShard extends DurableObject {
       ? call(
           "config.ask",
           () => e.t === "ask_grow"
-            ? stubOf(this.ctx.exports.AccountConfigDO, placeOf(this.ctx.id), names.accountName(account.value), LIMITS.rpc_config_ms).grow({
+            ? stubOf({ namespace: this.ctx.exports.AccountConfigDO, place: placeOf(this.ctx.id), name: names.accountName(account.value), bound_ms: LIMITS.rpc_config_ms }).grow({
                 pool: ref.value.pool,
                 seen_version: e.seen_version,
               })
-            : stubOf(this.ctx.exports.AccountConfigDO, placeOf(this.ctx.id), names.accountName(account.value), LIMITS.rpc_config_ms).seal({
+            : stubOf({ namespace: this.ctx.exports.AccountConfigDO, place: placeOf(this.ctx.id), name: names.accountName(account.value), bound_ms: LIMITS.rpc_config_ms }).seal({
                 pool: ref.value.pool,
                 shard: name,
               }),
@@ -198,7 +198,7 @@ export class IndexShard extends DurableObject {
 
   put(i: Readonly<{ shard: string; row: Row }>): PutReply {
     const limits = limitsOf(this.env);
-    const st = S.put(this.current(i.shard), this.row(i.row.id), i.row, { now: Date.now() }, limits);
+    const st = S.put({ shard: this.current(i.shard), existing: this.row(i.row.id), row: i.row, env: { now: Date.now() }, limits });
     this.apply(i.shard, st.shard, st.effects);
     const rows = this.rows();
     annotate("shard.put", {
@@ -224,7 +224,7 @@ export class IndexShard extends DurableObject {
   top(i: Readonly<{ shard: string; q: ShardQ }>): TopReply {
     const s = this.current(i.shard);
     const query = topQuery(i.q);
-    const rows = this.exists() ? all(this.ctx.storage.sql, rowOf, query.text, ...query.bindings) : [];
+    const rows = this.exists() ? all({ sql: this.ctx.storage.sql, decoder: rowOf, query: query.text, bindings: query.bindings }) : [];
     return { outcome: "ok", rows, version: s.meta.version, pool_version: s.meta.pool_version, counts: {}, touched: this.touched(i.shard) };
   }
 

@@ -83,8 +83,8 @@ export const within = (ms: number): DurableObjectNamespaceGetDurableObjectOption
 // only the first time an object is reached, which is when it is created.
 type Class = Rpc.DurableObjectBranded;
 export const spaceOf = <T extends Class>(namespace: DurableObjectNamespace<T>, place: Place): DurableObjectNamespace<T> => (place.jurisdiction === "" ? namespace : namespace.jurisdiction(place.jurisdiction));
-export const stubOf = <T extends Class>(namespace: DurableObjectNamespace<T>, place: Place, name: string, ms: number): DurableObjectStub<T> =>
-  spaceOf(namespace, place).getByName(name, { ...within(ms), ...(place.location_hint === "" ? {} : { locationHint: place.location_hint }) });
+export const stubOf = <T extends Class>({ namespace, place, name, bound_ms }: Readonly<{ namespace: DurableObjectNamespace<T>; place: Place; name: string; bound_ms: number }>): DurableObjectStub<T> =>
+  spaceOf(namespace, place).getByName(name, { ...within(bound_ms), ...(place.location_hint === "" ? {} : { locationHint: place.location_hint }) });
 // An object's own place: the jurisdiction of its id. Every object it calls is in the same one. It passes no
 // hint: an object it creates is placed near itself.
 export const placeOf = (id: DurableObjectId): Place => {
@@ -92,8 +92,11 @@ export const placeOf = (id: DurableObjectId): Place => {
   return { jurisdiction: getOr(option(jurisdiction), ""), location_hint: "" };
 };
 
-// A place as it travels in an internal URL (the cached config and list entrypoints): part of the cache key.
-export const placeQuery = (place: Place): string => `?jurisdiction=${place.jurisdiction}&location_hint=${place.location_hint}`;
+// The query of an internal URL (the cached config and list entrypoints). The URL is the cache key, so the
+// parameters are named, in the order given, and unset ones are left out: one spelling per request.
+export const named = (pairs: readonly (readonly [string, Option<string>])[]): string =>
+  new URLSearchParams(pairs.flatMap(([name, value]) => (value.t === "some" ? [[name, value.value]] : []))).toString();
+// A place as it travels in such a URL: part of the cache key.
 export const placeFrom = (url: URL): Place => ({
   jurisdiction: getOr(option(JURISDICTIONS.find((j) => j === url.searchParams.get("jurisdiction"))), ""),
   location_hint: getOr(option(LOCATIONS.find((l) => l === url.searchParams.get("location_hint"))), ""),

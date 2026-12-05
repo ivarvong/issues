@@ -108,7 +108,7 @@ export abstract class EntityDO extends DurableObject {
       some: (s) => s,
       none: () => {
         // A read of a missing name writes nothing: no table is created until a create succeeds.
-        const identity = hasTable(sql, "identity") ? one(sql, this.identityOf(), "SELECT * FROM identity") : none;
+        const identity = hasTable(sql, "identity") ? one({ sql, decoder: this.identityOf(), query: "SELECT * FROM identity", bindings: [] }) : none;
         const live = match(identity, { some: (i) => this.kind().load(sql, i), none: () => none });
         const s = E.recover(getOr<E.Entity>(live, E.absent));
         this.state = some(s);
@@ -167,7 +167,7 @@ export abstract class EntityDO extends DurableObject {
   // runtime retried, which is worth seeing.
   protected seen(op: string, hash: string): Seen {
     const sql = this.ctx.storage.sql;
-    const held = this.exists() ? one(sql, object({ hash: str }), "SELECT hash FROM op WHERE key = ? AND at >= ?", op, Date.now() - LIMITS.op_memory_ms) : none;
+    const held = this.exists() ? one({ sql, decoder: object({ hash: str }), query: "SELECT hash FROM op WHERE key = ? AND at >= ?", bindings: [op, Date.now() - LIMITS.op_memory_ms] }) : none;
     const seen: Seen = held.t === "none" ? "new" : held.value.hash === hash ? "same" : "different";
     (seen === "new" ? [] : [seen]).forEach((s) => annotate("idempotency.replay", { method: "patch", outcome: s === "same" ? "replayed" : "key_reused" }));
     return seen;
@@ -208,7 +208,7 @@ export abstract class EntityDO extends DurableObject {
     const committed = after.t === "live" && after.sync.revision > (before.t === "live" ? before.sync.revision : 0);
     const calling = step.effects.some((e) => e.t === "call_shard");
     (after.t === "live" && committed && !calling ? [after] : []).forEach((live) => this.emit(live, none));
-    transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity, placeOf(this.ctx.id).jurisdiction);
+    transition({ cls: this.kind().cls, message: m.t, outcome: step.reply.t === "fail" ? step.reply.outcome : "ok", effects: step.effects.map((e) => e.t), entity: step.state.entity, jurisdiction: placeOf(this.ctx.id).jurisdiction });
     return step.reply;
   }
 
@@ -228,7 +228,7 @@ export abstract class EntityDO extends DurableObject {
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
     this.sent += 1;
     const seq = this.sent;
-    const stub = stubOf(this.ctx.exports.IndexShard, placeOf(this.ctx.id), e.shard, LIMITS.rpc_shard_write_ms);
+    const stub = stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: e.shard, bound_ms: LIMITS.rpc_shard_write_ms });
     // The row is filed under this object's own name, so the shard's row leads straight back here.
     const row = { ...e.row, id: getOr(option(this.ctx.id.name), e.row.id) };
     const answer = await call("shard.put", () => stub.put({ shard: e.shard, row }), LIMITS.rpc_shard_write_ms);
@@ -384,6 +384,6 @@ export abstract class EntityDO extends DurableObject {
   }
 
   protected comments(d: Decoder<E.Comment>, query: string, ...bindings: readonly SqlStorageValue[]): readonly E.Comment[] {
-    return this.exists() ? all(this.ctx.storage.sql, d, query, ...bindings) : [];
+    return this.exists() ? all({ sql: this.ctx.storage.sql, decoder: d, query, bindings }) : [];
   }
 }

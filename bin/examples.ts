@@ -9,7 +9,7 @@ const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
 const SHOWN = ["etag", "x-indexed", "x-read-token", "link", "allow", "www-authenticate", "cache-control"];
 type Got = Readonly<{ status: number; text: string; headers: Headers }>;
 
-const call = async (token: string, method: string, path: string, body: string, headers: Readonly<Record<string, string>>, show: boolean): Promise<Got> => {
+const call = async ({ token, method, path, body, headers, show }: Readonly<{ token: string; method: string; path: string; body: string; headers: Readonly<Record<string, string>>; show: boolean }>): Promise<Got> => {
   const res = await fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, ...(body === "" ? {} : { "content-type": "application/json" }), ...headers }, ...(body === "" ? {} : { body }) });
   const text = await res.text();
   const scrub = (s: string): string => s.replaceAll(/"token":"[^"]+"/g, '"token":"<token>"').replaceAll(/[0-9a-f]{32}/g, "<32 hex>");
@@ -27,58 +27,58 @@ const run = Date.now().toString(36);
 const namespace = `/v1/namespaces/Docs-${run}`;
 const J = JSON.stringify;
 
-const minted = await call(magic, "POST", "/v1/tokens", J({ account, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 3600 }), {}, true);
+const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: J({ account, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 3600 }), headers: {}, show: true });
 const t = tokenOf(minted);
-await call(magic, "GET", "/v1/namespaces", "", {}, true);
-await call(magic, "POST", "/v1/tokens", J({ scope: "*", actions: ["read"], ttl_seconds: 60 }), {}, true);
+await call({ token: magic, method: "GET", path: "/v1/namespaces", body: "", headers: {}, show: true });
+await call({ token: magic, method: "POST", path: "/v1/tokens", body: J({ scope: "*", actions: ["read"], ttl_seconds: 60 }), headers: {}, show: true });
 
-await call(t, "PUT", namespace, "", { "idempotency-key": "namespace-1" }, true);
-const created = await call(t, "PUT", `${namespace}/issues/Fix-Login`, J({ title: "Fix login", body: "It is broken.", labels: ["bug", "p1"], assignee: "sam" }), { "idempotency-key": "k1" }, true);
-await call(t, "PUT", `${namespace}/issues/fix-login`, J({ title: "Fix login", body: "It is broken.", labels: ["bug", "p1"], assignee: "sam" }), { "idempotency-key": "k1" }, true);
-await call(t, "PUT", `${namespace}/issues/fix-login`, J({ title: "Something else" }), { "idempotency-key": "k1" }, true);
-await call(t, "PUT", `${namespace}/issues/fix-login`, J({ title: "Other" }), { "idempotency-key": "k2" }, true);
-await call(t, "GET", `${namespace}/issues/fix-login`, "", { "if-none-match": h(created, "etag") }, true);
-await call(t, "PATCH", `${namespace}/issues/fix-login`, J({ state: "closed", assignee: JSON.parse("null") as unknown }), { "if-match": '"1"', "idempotency-key": "p1" }, true);
-await call(t, "PATCH", `${namespace}/issues/fix-login`, J({ title: "late" }), { "if-match": '"1"' }, true);
-await call(t, "PATCH", `${namespace}/issues/fix-login`, J({ title: "A" }), { "idempotency-key": "K1" }, true);
-await call(t, "PATCH", `${namespace}/issues/fix-login`, J({ title: "B" }), { "idempotency-key": "K2" }, true);
-await call(t, "PATCH", `${namespace}/issues/fix-login`, J({ title: "A" }), { "idempotency-key": "K1" }, true);
+await call({ token: t, method: "PUT", path: namespace, body: "", headers: { "idempotency-key": "namespace-1" }, show: true });
+const created = await call({ token: t, method: "PUT", path: `${namespace}/issues/Fix-Login`, body: J({ title: "Fix login", body: "It is broken.", labels: ["bug", "p1"], assignee: "sam" }), headers: { "idempotency-key": "k1" }, show: true });
+await call({ token: t, method: "PUT", path: `${namespace}/issues/fix-login`, body: J({ title: "Fix login", body: "It is broken.", labels: ["bug", "p1"], assignee: "sam" }), headers: { "idempotency-key": "k1" }, show: true });
+await call({ token: t, method: "PUT", path: `${namespace}/issues/fix-login`, body: J({ title: "Something else" }), headers: { "idempotency-key": "k1" }, show: true });
+await call({ token: t, method: "PUT", path: `${namespace}/issues/fix-login`, body: J({ title: "Other" }), headers: { "idempotency-key": "k2" }, show: true });
+await call({ token: t, method: "GET", path: `${namespace}/issues/fix-login`, body: "", headers: { "if-none-match": h(created, "etag") }, show: true });
+await call({ token: t, method: "PATCH", path: `${namespace}/issues/fix-login`, body: J({ state: "closed", assignee: JSON.parse("null") as unknown }), headers: { "if-match": '"1"', "idempotency-key": "p1" }, show: true });
+await call({ token: t, method: "PATCH", path: `${namespace}/issues/fix-login`, body: J({ title: "late" }), headers: { "if-match": '"1"' }, show: true });
+await call({ token: t, method: "PATCH", path: `${namespace}/issues/fix-login`, body: J({ title: "A" }), headers: { "idempotency-key": "K1" }, show: true });
+await call({ token: t, method: "PATCH", path: `${namespace}/issues/fix-login`, body: J({ title: "B" }), headers: { "idempotency-key": "K2" }, show: true });
+await call({ token: t, method: "PATCH", path: `${namespace}/issues/fix-login`, body: J({ title: "A" }), headers: { "idempotency-key": "K1" }, show: true });
 
 // refusals that name their cause
-await call(t, "PUT", `${namespace}/issues/bad`, J({ title: "x".repeat(257) }), { "idempotency-key": "b" }, true);
-await call(t, "PUT", `${namespace}/issues/bad`, J({ title: "x", colour: "red" }), { "idempotency-key": "b" }, true);
-await call(t, "GET", `${namespace}/issues?label=bug`, "", {}, true);
-await call(t, "DELETE", `${namespace}/issues/fix-login`, "", {}, true);
+await call({ token: t, method: "PUT", path: `${namespace}/issues/bad`, body: J({ title: "x".repeat(257) }), headers: { "idempotency-key": "b" }, show: true });
+await call({ token: t, method: "PUT", path: `${namespace}/issues/bad`, body: J({ title: "x", colour: "red" }), headers: { "idempotency-key": "b" }, show: true });
+await call({ token: t, method: "GET", path: `${namespace}/issues?label=bug`, body: "", headers: {}, show: true });
+await call({ token: t, method: "DELETE", path: `${namespace}/issues/fix-login`, body: "", headers: {}, show: true });
 
 // comments
-await call(t, "POST", `${namespace}/issues/fix-login/comments`, J({ body: "hello" }), { "idempotency-key": "c1" }, true);
-await call(t, "POST", `${namespace}/issues/fix-login/comments`, J({ body: "hello" }), { "idempotency-key": "c1" }, true);
-await call(t, "POST", `${namespace}/issues/fix-login/comments`, J({ body: "second" }), { "idempotency-key": "c2" }, false);
-await call(t, "GET", `${namespace}/issues/fix-login/comments?per_page=1`, "", {}, true);
-await call(t, "PATCH", `${namespace}/issues/fix-login/comments/1`, J({ body: "hello, edited" }), {}, true);
-await call(t, "DELETE", `${namespace}/issues/fix-login/comments/2`, "", {}, true);
+await call({ token: t, method: "POST", path: `${namespace}/issues/fix-login/comments`, body: J({ body: "hello" }), headers: { "idempotency-key": "c1" }, show: true });
+await call({ token: t, method: "POST", path: `${namespace}/issues/fix-login/comments`, body: J({ body: "hello" }), headers: { "idempotency-key": "c1" }, show: true });
+await call({ token: t, method: "POST", path: `${namespace}/issues/fix-login/comments`, body: J({ body: "second" }), headers: { "idempotency-key": "c2" }, show: false });
+await call({ token: t, method: "GET", path: `${namespace}/issues/fix-login/comments?per_page=1`, body: "", headers: {}, show: true });
+await call({ token: t, method: "PATCH", path: `${namespace}/issues/fix-login/comments/1`, body: J({ body: "hello, edited" }), headers: {}, show: true });
+await call({ token: t, method: "DELETE", path: `${namespace}/issues/fix-login/comments/2`, body: "", headers: {}, show: true });
 
 // lists
-await call(t, "PUT", `${namespace}/issues/second`, J({ title: "Second", labels: ["bug"] }), { "idempotency-key": "s" }, false);
-const third = await call(t, "PUT", `${namespace}/issues/third`, J({ title: "Third" }), { "idempotency-key": "t" }, false);
+await call({ token: t, method: "PUT", path: `${namespace}/issues/second`, body: J({ title: "Second", labels: ["bug"] }), headers: { "idempotency-key": "s" }, show: false });
+const third = await call({ token: t, method: "PUT", path: `${namespace}/issues/third`, body: J({ title: "Third" }), headers: { "idempotency-key": "t" }, show: false });
 const fresh = { "x-read-token": h(third, "x-read-token") };
-const page = await call(t, "GET", `${namespace}/issues?state=all&per_page=2`, "", fresh, true);
+const page = await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&per_page=2`, body: "", headers: fresh, show: true });
 const link = h(page, "link");
 const next = new URL(link.slice(1, link.indexOf(">")));
-await call(t, "GET", `${next.pathname}${next.search}`, "", fresh, true);
-const bug = await call(t, "GET", `${namespace}/issues?state=all&labels=bug`, "", fresh, true);
-await call(t, "GET", `${namespace}/issues?state=all&labels=bug`, "", { ...fresh, "if-none-match": h(bug, "etag") }, true);
-await call(t, "GET", `${namespace}/issues?state=closed`, "", { ...fresh, "if-none-match": h(bug, "etag") }, true);
-await call(t, "GET", `${namespace}/issues?per_page=0`, "", fresh, true);
+await call({ token: t, method: "GET", path: `${next.pathname}${next.search}`, body: "", headers: fresh, show: true });
+const bug = await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&labels=bug`, body: "", headers: fresh, show: true });
+await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&labels=bug`, body: "", headers: { ...fresh, "if-none-match": h(bug, "etag") }, show: true });
+await call({ token: t, method: "GET", path: `${namespace}/issues?state=closed`, body: "", headers: { ...fresh, "if-none-match": h(bug, "etag") }, show: true });
+await call({ token: t, method: "GET", path: `${namespace}/issues?per_page=0`, body: "", headers: fresh, show: true });
 
 // namespaces
-await call(t, "PATCH", namespace, J({ list_max_age_seconds: 30 }), {}, true);
-await call(t, "GET", "/v1/namespaces?per_page=1", "", {}, true);
+await call({ token: t, method: "PATCH", path: namespace, body: J({ list_max_age_seconds: 30 }), headers: {}, show: true });
+await call({ token: t, method: "GET", path: "/v1/namespaces?per_page=1", body: "", headers: {}, show: true });
 
 // tokens
-const scoped = await call(t, "POST", "/v1/tokens", J({ scope: `docs-${run}`, actions: ["read", "mint"], ttl_seconds: 600 }), {}, true);
-await call(tokenOf(scoped), "POST", "/v1/tokens", J({ scope: `docs-${run}/fix-login`, actions: ["read"], ttl_seconds: 60 }), {}, true);
-await call(tokenOf(scoped), "POST", "/v1/tokens", J({ scope: "*", actions: ["read"], ttl_seconds: 60 }), {}, true);
-await call(tokenOf(scoped), "PATCH", `${namespace}/issues/fix-login`, J({ title: "no" }), {}, true);
-await call("not-a-token", "GET", namespace, "", {}, true);
-await call(t, "POST", "/v1/tokens/revoke", J({ token_id: "00000000-0000-4000-8000-000000000000", expires_at: 1900000000 }), {}, true);
+const scoped = await call({ token: t, method: "POST", path: "/v1/tokens", body: J({ scope: `docs-${run}`, actions: ["read", "mint"], ttl_seconds: 600 }), headers: {}, show: true });
+await call({ token: tokenOf(scoped), method: "POST", path: "/v1/tokens", body: J({ scope: `docs-${run}/fix-login`, actions: ["read"], ttl_seconds: 60 }), headers: {}, show: true });
+await call({ token: tokenOf(scoped), method: "POST", path: "/v1/tokens", body: J({ scope: "*", actions: ["read"], ttl_seconds: 60 }), headers: {}, show: true });
+await call({ token: tokenOf(scoped), method: "PATCH", path: `${namespace}/issues/fix-login`, body: J({ title: "no" }), headers: {}, show: true });
+await call({ token: "not-a-token", method: "GET", path: namespace, body: "", headers: {}, show: true });
+await call({ token: t, method: "POST", path: "/v1/tokens/revoke", body: J({ token_id: "00000000-0000-4000-8000-000000000000", expires_at: 1900000000 }), headers: {}, show: true });

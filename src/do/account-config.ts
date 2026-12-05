@@ -50,7 +50,7 @@ export class AccountConfigDO extends DurableObject {
 
   private stored(pool: string): P.PoolRecord {
     const sql = this.ctx.storage.sql;
-    const found = hasTable(sql, "pool") ? one(sql, object({ record: jsonOf(poolRecordOf) }), "SELECT record FROM pool WHERE name = ?", pool) : none;
+    const found = hasTable(sql, "pool") ? one({ sql, decoder: object({ record: jsonOf(poolRecordOf) }), query: "SELECT record FROM pool WHERE name = ?", bindings: [pool] }) : none;
     return getOr(map(found, (f) => f.record), P.defaultRecord(pool));
   }
 
@@ -72,7 +72,7 @@ export class AccountConfigDO extends DurableObject {
     const calls = st.effects.flatMap((e) => (e.t === "set_pool" ? [e] : []));
     const answers = await Promise.all(
       calls.map(async (c) => {
-        const stub = stubOf(this.ctx.exports.IndexShard, placeOf(this.ctx.id), c.shard, P.LIMITS.rpc_shard_write_ms);
+        const stub = stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: c.shard, bound_ms: P.LIMITS.rpc_shard_write_ms });
         const answer = await call("shard.pool", () => stub.setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable }), P.LIMITS.rpc_shard_write_ms);
         return { call: c, acked: answer.t === "some" };
       }),
@@ -117,9 +117,9 @@ export class AccountConfigDO extends DurableObject {
     const sql = this.ctx.storage.sql;
     const exists = hasTable(sql, "revoked");
     return {
-      revoked_before: exists ? getOr(map(one(sql, object({ revoked_before: int }), "SELECT revoked_before FROM revocation"), (r) => r.revoked_before), 0) : 0,
+      revoked_before: exists ? getOr(map(one({ sql, decoder: object({ revoked_before: int }), query: "SELECT revoked_before FROM revocation", bindings: [] }), (r) => r.revoked_before), 0) : 0,
       // The table never holds more than LIMITS.max_revoked unexpired rows (see `revoke`), so this is the whole set.
-      revoked: exists ? all(sql, object({ token_id: str }), "SELECT token_id FROM revoked WHERE expires_at > ?", Math.floor(Date.now() / 1000)).map((r) => r.token_id) : [],
+      revoked: exists ? all({ sql, decoder: object({ token_id: str }), query: "SELECT token_id FROM revoked WHERE expires_at > ?", bindings: [Math.floor(Date.now() / 1000)] }).map((r) => r.token_id) : [],
     };
   }
 
@@ -134,7 +134,7 @@ export class AccountConfigDO extends DurableObject {
     const full = this.ctx.storage.transactionSync(() => {
       DDL.forEach((ddl) => sql.exec(ddl));
       sql.exec("DELETE FROM revoked WHERE expires_at <= ?", now_s); // expired entries are dropped on later writes
-      const held = getOr(map(one(sql, object({ n: int }), "SELECT count(*) AS n FROM revoked WHERE token_id != ?", i.t === "token" ? i.token_id : ""), (r) => r.n), 0);
+      const held = getOr(map(one({ sql, decoder: object({ n: int }), query: "SELECT count(*) AS n FROM revoked WHERE token_id != ?", bindings: [i.t === "token" ? i.token_id : ""] }), (r) => r.n), 0);
       switch (i.t) {
         case "token":
           (held < max ? [i] : []).forEach((r) => sql.exec("INSERT OR REPLACE INTO revoked (token_id, expires_at) VALUES (?, ?)", r.token_id, r.expires_at));

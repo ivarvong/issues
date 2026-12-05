@@ -81,7 +81,7 @@ export const merge = (lists: readonly (readonly Row[])[], order: Order, dir: Dir
       .toSorted((a, b) => a.revision - b.revision)
       .map((r) => [r.id, r] as const),
   );
-  return [...best.values()].toSorted((a, b) => compareRows(a, b, order, dir));
+  return [...best.values()].toSorted((a, b) => compareRows({ left: a, right: b, order, direction: dir }));
 };
 
 const fnv1a = (s: string): string =>
@@ -205,7 +205,7 @@ const conclude = (s: ListState): ListStep => {
 
 type Reading = Extract<Phase, { t: "reading" }>;
 
-const onRead = (s: ListState, p: Reading, shard: string, r: Read): ListStep => {
+const onRead = ({ state: s, phase: p, shard, read: r }: Readonly<{ state: ListState; phase: Reading; shard: string; read: Read }>): ListStep => {
   const before = match(lookup(s.got, shard), { some: (g) => g.rows, none: () => [] });
   const got: Got = {
     rows: [...before, ...r.rows],
@@ -238,7 +238,7 @@ export const listStep = (s: ListState, m: ListMsg): ListStep => {
   switch (m.t) {
     case "read":
       return p.t === "reading" && p.waiting.includes(m.shard)
-        ? match(m.result, { some: (r) => onRead(s, p, m.shard, r), none: () => failed(s) })
+        ? match(m.result, { some: (r) => onRead({ state: s, phase: p, shard: m.shard, read: r }), none: () => failed(s) })
         : ignored(s);
     case "pool":
       return p.t === "refetching"

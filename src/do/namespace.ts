@@ -53,7 +53,7 @@ const kind: Kind = {
   ddl: DDL,
   selfName: (i) => andThen(names.account(i.account), (a) => map(names.namespace(i.namespace), (n) => names.namespaceName(a, n))),
   load: (sql, identity) =>
-    map(one(sql, namespaceRow, "SELECT * FROM namespace"), (r) => ({
+    map(one({ sql, decoder: namespaceRow, query: "SELECT * FROM namespace", bindings: [] }), (r) => ({
       t: "live",
       identity,
       data: { t: "namespace", archived: r.archived === 1, list_max_age: r.list_max_age, place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint } },

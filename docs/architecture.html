@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issues architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&family=Instrument+Serif&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one wide drawing on a ruled sheet, read left to right; three short columns of notes under it. */
+:root {
+  --paper: #f3f2ee;
+  --sheet: #fbfaf8;
+  --ink: #17160f;
+  --muted: #6d6a60;
+  --rule: #d9d6cc;
+  --accent: #8a2433;
+  --display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+  --body: "Hanken Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #121210;
+    --sheet: #191917;
+    --ink: #ecebe4;
+    --muted: #98958a;
+    --rule: #33322d;
+    --accent: #e58a97;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --paper: #121210;
+  --sheet: #191917;
+  --ink: #ecebe4;
+  --muted: #98958a;
+  --rule: #33322d;
+  --accent: #e58a97;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--body);
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+main { max-width: 1320px; margin: 0 auto; padding: 48px 24px 72px; display: flex; flex-direction: column; gap: 36px; }
+header { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
+.eyebrow { font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+h1 { font-family: var(--display); font-weight: 400; font-size: clamp(34px, 5vw, 52px); line-height: 1.05; margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+header p { margin: 0; color: var(--muted); font-size: 16.5px; max-width: 62ch; }
+header p strong { color: var(--ink); font-weight: 500; }
+
+figure { margin: 0; display: flex; flex-direction: column; gap: 14px; }
+.sheet { background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px; overflow-x: auto; }
+.sheet svg { display: block; width: 100%; min-width: 980px; height: auto; }
+figcaption { color: var(--muted); font-size: 13.5px; max-width: 78ch; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 8px 28px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 10px; }
+.legend i { display: inline-block; width: 30px; height: 0; border-top: 1.5px solid var(--ink); }
+.legend i.w { border-top: 2px solid var(--accent); }
+.legend i.e { border-top: 1.5px dashed var(--muted); }
+.legend i.p { width: 22px; height: 12px; border: 1px dashed var(--muted); border-radius: 2px; }
+
+.notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--ink); }
+.notes section { padding: 18px 24px 4px 0; display: flex; flex-direction: column; gap: 10px; }
+.notes section + section { padding-left: 24px; border-left: 1px solid var(--rule); }
+h2 { font-family: var(--mono); font-weight: 500; font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; margin: 0; }
+h2 b { color: var(--accent); font-weight: 500; }
+ol { margin: 0; padding: 0; list-style: none; counter-reset: step; display: flex; flex-direction: column; gap: 8px; }
+ol li { counter-increment: step; position: relative; padding-left: 22px; font-size: 14.5px; }
+ol li::before { position: absolute; left: 0; top: 0; content: counter(step); font-family: var(--mono); font-size: 11.5px; color: var(--muted); padding-top: 3px; font-variant-numeric: tabular-nums; }
+dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 7px 16px; font-size: 14.5px; }
+dt { color: var(--ink); }
+dd { margin: 0; font-family: var(--mono); font-size: 12.5px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; padding-top: 2px; }
+code { font-family: var(--mono); font-size: 0.88em; }
+
+@media (max-width: 860px) {
+  .notes { grid-template-columns: 1fr; }
+  .notes section, .notes section + section { padding: 18px 0 12px; border-left: 0; }
+  .notes section + section { border-top: 1px solid var(--rule); }
+  main { padding: 32px 16px 56px; }
+}
+
+/* the drawing */
+.box { fill: var(--sheet); stroke: var(--ink); stroke-width: 1.25; }
+.box.key { stroke: var(--accent); stroke-width: 1.75; }
+.group { fill: none; stroke: var(--rule); stroke-width: 1; }
+.place { fill: none; stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 4; }
+.cache { fill: none; stroke: var(--ink); stroke-width: 1; stroke-dasharray: 5 4; }
+.t { font-family: var(--body); font-size: 14.5px; font-weight: 600; fill: var(--ink); }
+.s { font-family: var(--mono); font-size: 10.5px; fill: var(--muted); }
+.g { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--muted); }
+.l { font-family: var(--mono); font-size: 10.5px; fill: var(--ink); }
+.l.a { fill: var(--accent); }
+.l.m { fill: var(--muted); }
+.flow { fill: none; stroke: var(--ink); stroke-width: 1.4; }
+.flow.w { stroke: var(--accent); stroke-width: 2; }
+.flow.e { stroke: var(--muted); stroke-dasharray: 4 4; }
+.head { fill: var(--ink); }
+.head.w { fill: var(--accent); }
+.head.e { fill: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">Issues API · architecture</div>
+    <h1>Every issue is its own small database</h1>
+    <p>A write commits inside <strong>one Durable Object per issue</strong>, then tells a shard of the list index. Reads of one issue are always current. Lists are derived, cached at the edge, and merged from every shard.</p>
+  </header>
+
+  <figure>
+    <div class="sheet">
+      <svg viewBox="0 0 1300 690" role="img" aria-label="A request enters the gateway Worker. Writes and single reads go to one Durable Object per issue, which then puts a row into an index shard and emits an event to a stream. Lists and config reads go through Workers Cache to a list route that reads every shard and a config route that reads the namespace and account objects.">
+        <defs>
+          <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0 L10 5 L0 10 z"/></marker>
+          <marker id="ahw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="head w" d="M0 0 L10 5 L0 10 z"/></marker>
+          <marker id="ahe" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head e" d="M0 0 L10 5 L0 10 z"/></marker>
+        </defs>
+
+        <!-- groups -->
+        <rect class="group" x="250" y="56" width="250" height="590" rx="4"/>
+        <text class="g" x="266" y="80">Worker · one script</text>
+        <rect class="group" x="640" y="56" width="370" height="590" rx="4"/>
+        <text class="g" x="656" y="80">Durable Objects · SQLite in each</text>
+        <text class="g" x="1060" y="80">Cloudflare data</text>
+
+        <!-- placement boundary -->
+        <rect class="place" x="660" y="100" width="290" height="270" rx="3"/>
+        <text class="s" x="672" y="361">placed where the namespace says</text>
+
+        <!-- client -->
+        <rect class="box" x="30" y="115" width="150" height="70" rx="3"/>
+        <text class="t" x="46" y="145">Client</text>
+        <text class="s" x="46" y="165">bearer token</text>
+
+        <!-- worker -->
+        <rect class="box" x="270" y="105" width="210" height="90" rx="3"/>
+        <text class="t" x="286" y="133">Gateway</text>
+        <text class="s" x="286" y="153">verifies the token itself</text>
+        <text class="s" x="286" y="169">refuses any unknown field</text>
+
+        <rect class="cache" x="270" y="232" width="210" height="32" rx="3"/>
+        <text class="l" x="375" y="252" text-anchor="middle">Workers Cache</text>
+
+        <rect class="box" x="330" y="300" width="150" height="70" rx="3"/>
+        <text class="t" x="346" y="329">List route</text>
+        <text class="s" x="346" y="349">merges shard pages</text>
+
+        <rect class="box" x="270" y="430" width="210" height="76" rx="3"/>
+        <text class="t" x="286" y="459">Config route</text>
+        <text class="s" x="286" y="479">namespace state, pool,</text>
+        <text class="s" x="286" y="494">revoked tokens</text>
+
+        <!-- durable objects -->
+        <rect class="box key" x="680" y="118" width="250" height="84" rx="3"/>
+        <text class="t" x="696" y="146">Issue object</text>
+        <text class="s" x="696" y="166">one per issue · the source of truth</text>
+        <text class="s" x="696" y="182">issue, body, comments, replay keys</text>
+
+        <rect class="box" x="692" y="266" width="250" height="70" rx="3"/>
+        <rect class="box" x="686" y="260" width="250" height="70" rx="3"/>
+        <rect class="box" x="680" y="254" width="250" height="70" rx="3"/>
+        <text class="t" x="696" y="282">Index shards</text>
+        <text class="s" x="696" y="302">one row per issue · pool doubles</text>
+
+        <rect class="box" x="680" y="420" width="250" height="70" rx="3"/>
+        <text class="t" x="696" y="449">Namespace object</text>
+        <text class="s" x="696" y="469">archived? · where its issues live</text>
+
+        <rect class="box" x="680" y="540" width="250" height="76" rx="3"/>
+        <text class="t" x="696" y="569">Account config object</text>
+        <text class="s" x="696" y="589">shard pools · revoked tokens</text>
+
+        <!-- data -->
+        <rect class="box" x="1060" y="118" width="200" height="70" rx="3"/>
+        <text class="t" x="1076" y="147">Pipelines stream</text>
+        <text class="s" x="1076" y="167">one event per revision</text>
+
+        <rect class="box" x="1060" y="254" width="200" height="70" rx="3"/>
+        <text class="t" x="1076" y="283">Iceberg table in R2</text>
+        <text class="s" x="1076" y="303">issues.events · SQL</text>
+
+        <rect class="box" x="1060" y="540" width="200" height="76" rx="3"/>
+        <text class="t" x="1076" y="569">Workers Observability</text>
+        <text class="s" x="1076" y="589">one line per hop</text>
+        <text class="s" x="1076" y="604">stalled calls say where</text>
+
+        <!-- flows: client -->
+        <line class="flow" x1="180" y1="150" x2="268" y2="150" marker-end="url(#ah)"/>
+        <text class="l" x="215" y="141" text-anchor="middle">HTTPS</text>
+
+        <!-- write and single read -->
+        <line class="flow w" x1="480" y1="150" x2="677" y2="150" marker-end="url(#ahw)"/>
+        <text class="l a" x="570" y="141" text-anchor="middle">write · read one</text>
+        <text class="l m" x="570" y="168" text-anchor="middle">5 s bound</text>
+        <text class="l m" x="570" y="183" text-anchor="middle">re-sent at 1.5 s</text>
+
+        <line class="flow w" x1="760" y1="202" x2="760" y2="251" marker-end="url(#ahw)"/>
+        <text class="l a" x="772" y="224">puts its row</text>
+        <text class="l m" x="772" y="239">waits 200–500 ms</text>
+
+        <!-- list -->
+        <line class="flow" x1="420" y1="195" x2="420" y2="230" marker-end="url(#ah)"/>
+        <text class="l m" x="300" y="218">list · config</text>
+        <line class="flow" x1="420" y1="264" x2="420" y2="298" marker-end="url(#ah)"/>
+        <line class="flow" x1="480" y1="300" x2="677" y2="300" marker-end="url(#ah)" transform="translate(0 5)"/>
+        <text class="l" x="570" y="296" text-anchor="middle">reads every shard</text>
+        <text class="l m" x="570" y="323" text-anchor="middle">3 s bound</text>
+
+        <!-- config -->
+        <line class="flow" x1="300" y1="264" x2="300" y2="428" marker-end="url(#ah)"/>
+        <line class="flow" x1="480" y1="455" x2="677" y2="455" marker-end="url(#ah)"/>
+        <text class="l" x="570" y="446" text-anchor="middle">on a cache miss</text>
+        <polyline class="flow" points="480,485 570,485 570,578 677,578" marker-end="url(#ah)"/>
+
+        <!-- growth -->
+        <polyline class="flow" points="942,300 980,300 980,578 933,578" marker-end="url(#ah)"/>
+        <text class="l m" x="992" y="440" transform="rotate(-90 992 440)" text-anchor="middle">asks for more shards</text>
+
+        <!-- events -->
+        <line class="flow e" x1="930" y1="150" x2="1057" y2="150" marker-end="url(#ahe)"/>
+        <text class="l m" x="1035" y="141" text-anchor="middle">event</text>
+        <line class="flow e" x1="1160" y1="188" x2="1160" y2="251" marker-end="url(#ahe)"/>
+        <text class="l m" x="1172" y="224">30 s batches</text>
+      </svg>
+    </div>
+    <div class="legend">
+      <span><i class="w"></i>a write, or a read of one issue</span>
+      <span><i></i>a list or config read</span>
+      <span><i class="e"></i>event stream, off the request path</span>
+      <span><i class="p"></i>jurisdiction and location hint, set per namespace</span>
+    </div>
+    <figcaption>Namespace creates and archives take the same path as issue writes, to the namespace object. The gateway never calls a shard: only an issue writes to the index, and only the list route reads it.</figcaption>
+  </figure>
+
+  <div class="notes">
+    <section>
+      <h2><b>Write</b></h2>
+      <ol>
+        <li>The gateway verifies the token's signature and checks every field of the body. Nothing unknown is accepted.</li>
+        <li>The issue object commits the change and its <code>Idempotency-Key</code> in one transaction.</li>
+        <li>It puts its row into one shard and waits briefly. The response says whether the index confirmed: <code>X-Indexed</code>.</li>
+        <li>If the index did not confirm, the issue sets an alarm and sends the row again by itself.</li>
+      </ol>
+    </section>
+    <section>
+      <h2>List</h2>
+      <ol>
+        <li>The gateway turns the query into one canonical URL. That URL is the cache key.</li>
+        <li>On a miss, the list route reads a page from every shard of the namespace and merges them.</li>
+        <li>If any shard does not answer, the list is refused whole. It is never partial.</li>
+        <li>A list sent with <code>X-Read-Token</code> has its own cache entry, so it includes the write that returned the token.</li>
+      </ol>
+    </section>
+    <section>
+      <h2>Bounds</h2>
+      <dl>
+        <dt>Call to an issue or namespace object</dt><dd>5 s</dd>
+        <dt>Same call, sent once more</dt><dd>after 1.5 s</dd>
+        <dt>Shard read / write</dt><dd>3 s / 2 s</dd>
+        <dt>Index wait on a create / other write</dt><dd>500 / 200 ms</dd>
+        <dt>Namespace state and revocations, staleness</dt><dd>≈ 10 s</dd>
+        <dt>Patch replay memory</dt><dd>24 h, 1,024 keys</dd>
+        <dt>Shards per namespace</dt><dd>no maximum</dd>
+      </dl>
+    </section>
+  </div>
+</main>
+</body>
+</html>

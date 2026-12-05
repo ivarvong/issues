@@ -23,8 +23,10 @@ import { issueRowJson, namespaceRowJson } from "./http.ts";
 type Ctx = ExecutionContext;
 type Answered = Readonly<{ msg: M.ListMsg; touched: Touched }>;
 
-const perform = async (ctx: Ctx, place: Place, pool: string, e: M.ListEffect): Promise<Answered> => {
-  const shard = (name: string) => stubOf(ctx.exports.IndexShard, place, name, LIMITS.rpc_shard_read_ms);
+type Target = Readonly<{ ctx: Ctx; place: Place; pool: string }>;
+
+const perform = async ({ ctx, place, pool, effect: e }: Target & Readonly<{ effect: M.ListEffect }>): Promise<Answered> => {
+  const shard = (name: string) => stubOf({ namespace: ctx.exports.IndexShard, place, name, bound_ms: LIMITS.rpc_shard_read_ms });
   const touch = (name: string): Touched => [{ cls: "shard", name, via: "direct" }];
   switch (e.t) {
     case "top": {
@@ -36,7 +38,7 @@ const perform = async (ctx: Ctx, place: Place, pool: string, e: M.ListEffect): P
       return { msg: { t: "read", shard: e.shard, result: map(a, (s) => ({ ...s, rows: [] })) }, touched: touch(e.shard) };
     }
     case "fetch_pool": {
-      const r = await readPoolVersion(ctx, place, pool, e.version, Date.now());
+      const r = await readPoolVersion({ ctx, place, pool, version: e.version, now: Date.now() });
       return { msg: { t: "pool", record: map(r, (x) => x.value) }, touched: getOr(map(r, (x) => x.touched), []) };
     }
   }
@@ -44,8 +46,8 @@ const perform = async (ctx: Ctx, place: Place, pool: string, e: M.ListEffect): P
 
 type Ran = Readonly<{ reply: M.ListReply; stats: M.Stats; touched: Touched }>;
 
-const run = async (ctx: Ctx, place: Place, pool: string, st: M.ListStep, touched: Touched): Promise<Ran> => {
-  const answers = st.reply.t === "pending" ? await Promise.all(st.effects.map((e) => perform(ctx, place, pool, e))) : [];
+const run = async ({ ctx, place, pool, step: st, touched }: Target & Readonly<{ step: M.ListStep; touched: Touched }>): Promise<Ran> => {
+  const answers = st.reply.t === "pending" ? await Promise.all(st.effects.map((effect) => perform({ ctx, place, pool, effect }))) : [];
   // Feed every answer through the machine; the first decisive reply stands.
   const next = answers.reduce<M.ListStep>(
     (sum, a) => {
@@ -55,7 +57,7 @@ const run = async (ctx: Ctx, place: Place, pool: string, st: M.ListStep, touched
     { state: st.state, effects: [], reply: st.reply },
   );
   const all: Touched = [...touched, ...answers.flatMap((a) => a.touched)];
-  return next.reply.t === "pending" && answers.length > 0 ? run(ctx, place, pool, next, all) : { reply: next.reply, stats: next.state.stats, touched: all };
+  return next.reply.t === "pending" && answers.length > 0 ? run({ ctx, place, pool, step: next, touched: all }) : { reply: next.reply, stats: next.state.stats, touched: all };
 };
 
 // The gateway's list URL (see `listing` there): named parameters, unset ones absent. Strict: a name this
@@ -121,8 +123,8 @@ export class ListEntry extends WorkerEntrypoint {
     const ran: Option<Readonly<{ pool: string; ran: Option<Ran>; config: Touched }>> =
       parsed.t === "some"
         ? await (async () => {
-            const record = await readPool(this.ctx, place, parsed.value.pool, now);
-            const work = run(this.ctx, place, parsed.value.pool, M.listStart(parsed.value.q, record.value), []);
+            const record = await readPool({ place, pool: parsed.value.pool, now });
+            const work = run({ ctx: this.ctx, place, pool: parsed.value.pool, step: M.listStart(parsed.value.q, record.value), touched: [] });
             return some({ pool: parsed.value.pool, ran: await bounded(work, LIMITS.list_ms), config: record.touched });
           })()
         : none;

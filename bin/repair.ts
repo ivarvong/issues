@@ -27,10 +27,10 @@ const behind = async (): Promise<readonly string[]> => {
   return getOr(map(rows, (r) => r.result.rows.map((x) => x.key)), []);
 };
 
-const call = (token: string, method: string, path: string, body: string): Promise<Response> =>
+const call = ({ token, method, path, body }: Readonly<{ token: string; method: string; path: string; body: string }>): Promise<Response> =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(body === "" ? {} : { body }) });
 
-const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ account: "smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }));
+const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }) });
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
 
 const keys = await behind();
@@ -40,7 +40,7 @@ const worker = (w: number): Promise<number> =>
     .filter((_, i) => i % width === w)
     .reduce<Promise<number>>(async (sum, key) => {
       const n = await sum;
-      const res = await call(token, "GET", `/v1/namespaces/${namespace}/issues/${key}`, "");
+      const res = await call({ token, method: "GET", path: `/v1/namespaces/${namespace}/issues/${key}`, body: "" });
       await res.text();
       return n + (res.status === 200 ? 1 : 0);
     }, Promise.resolve(0));

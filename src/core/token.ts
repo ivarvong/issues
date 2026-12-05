@@ -127,7 +127,7 @@ export type MintRequest = Readonly<{
 export type MintError = "invalid_account" | "invalid_scope" | "too_deep" | "forbidden";
 export type MintEnv = Readonly<{ now_s: number; token_id: string }>;
 
-const drafted = (account: string, place: Place, ancestors: readonly string[], r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
+const drafted = ({ account, place, ancestors, request: r, env }: Readonly<{ account: string; place: Place; ancestors: readonly string[]; request: MintRequest; env: MintEnv }>): Result<Claims, MintError> => {
   const claims: Claims = { token_id: env.token_id, ancestors, account, jurisdiction: place.jurisdiction, location_hint: place.location_hint, scope: r.scope, actions: r.actions, issued_at: env.now_s, expires_at: env.now_s + r.ttl_seconds };
   const account_ok = isSome(names.account(account)) && account === account.toLowerCase();
   return !account_ok
@@ -142,10 +142,10 @@ const drafted = (account: string, place: Place, ancestors: readonly string[], r:
 export const mint = (minter: Minter, r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
   switch (minter.t) {
     case "magic":
-      return r.account.t === "some" ? drafted(r.account.value, { jurisdiction: getOr(r.jurisdiction, ""), location_hint: getOr(r.location_hint, "") }, [], r, env) : err("invalid_account");
+      return r.account.t === "some" ? drafted({ account: r.account.value, place: { jurisdiction: getOr(r.jurisdiction, ""), location_hint: getOr(r.location_hint, "") }, ancestors: [], request: r, env }) : err("invalid_account");
     case "token": {
       const m = minter.claims;
-      const draft = drafted(m.account, { jurisdiction: m.jurisdiction, location_hint: m.location_hint }, [...m.ancestors, m.token_id], r, env);
+      const draft = drafted({ account: m.account, place: { jurisdiction: m.jurisdiction, location_hint: m.location_hint }, ancestors: [...m.ancestors, m.token_id], request: r, env });
       const allowed =
         m.actions.includes("mint") &&
         (r.account.t === "none" || r.account.value === m.account) &&
