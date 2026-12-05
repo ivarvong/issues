@@ -122,7 +122,12 @@ export class ListEntry extends WorkerEntrypoint {
           })()
         : none;
     return match(ran, {
-      none: () => noStore(400, "bad_list_path", []),
+      // Only the gateway builds these paths, so a path this code cannot read means the gateway is on another
+      // version (the two overlap for a few seconds after a deploy) or the two have a bug. Either must be visible.
+      none: () => {
+        annotate("list.bad_path", { outcome: "bad_path", segments: parts.length });
+        return noStore(400, "bad_list_path", []);
+      },
       some: ({ pool, ran: r, config }) =>
         match(r, {
           none: () => noStore(503, "list_timeout", config),
