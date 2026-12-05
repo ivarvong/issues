@@ -9,7 +9,7 @@ export const issueJson = (l: Live): unknown =>
   l.data.t === "issue"
     ? {
         key: l.identity.display,
-        namespace: l.identity.ns,
+        namespace: l.identity.namespace,
         title: l.data.title,
         body: l.data.body,
         state: l.data.state,
@@ -25,11 +25,11 @@ export const issueJson = (l: Live): unknown =>
 
 export const namespaceJson = (l: Live): unknown => ({
   name: l.identity.display,
-  state: l.data.t === "ns" && l.data.archived ? "archived" : "active",
-  list_max_age_seconds: l.data.t === "ns" ? l.data.list_max_age : 0,
+  state: l.data.t === "namespace" && l.data.archived ? "archived" : "active",
+  list_max_age_seconds: l.data.t === "namespace" ? l.data.list_max_age : 0,
   // Where this namespace's issues live. null: not set.
-  jurisdiction: nullable(l.data.t === "ns" && l.data.place.jur !== "" ? some<string>(l.data.place.jur) : none),
-  location_hint: nullable(l.data.t === "ns" && l.data.place.loc !== "" ? some<string>(l.data.place.loc) : none),
+  jurisdiction: nullable(l.data.t === "namespace" && l.data.place.jur !== "" ? some<string>(l.data.place.jur) : none),
+  location_hint: nullable(l.data.t === "namespace" && l.data.place.loc !== "" ? some<string>(l.data.place.loc) : none),
   creator: l.identity.creator,
   created_at: iso(l.identity.created_at),
   updated_at: iso(l.updated_at),

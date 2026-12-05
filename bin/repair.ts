@@ -11,13 +11,13 @@ import { andThen, getOr, map, option } from "../src/core/option.ts";
 const ACCOUNT = "5ad2236b39de4c8bd8f6270ea63f3ea9";
 const base = getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787");
 const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
-const ns = getOr(option(process.argv[2]), "");
+const namespace = getOr(option(process.argv[2]), "");
 const width = Number(getOr(option(process.argv[3]), "100"));
 const basinToken = readFileSync(getOr(option(process.env["BASIN_TOKEN_FILE"]), `${homedir()}/.config/ephem/r2-admin-token`), "utf8").trim();
 
 const behind = async (): Promise<readonly string[]> => {
   const query = `SELECT key FROM (SELECT key, indexed, row_number() OVER (PARTITION BY key ORDER BY revision DESC, ts DESC) AS n
-    FROM issues.events WHERE kind = 'issue' AND ns = '${ns.replaceAll("'", "")}') WHERE n = 1 AND NOT indexed`;
+    FROM issues.events WHERE kind = 'issue' AND namespace = '${namespace.replaceAll("'", "")}') WHERE n = 1 AND NOT indexed`;
   const res = await fetch(`https://api.sql.cloudflarestorage.com/api/v1/accounts/${ACCOUNT}/basin-sql/query/issues-events`, {
     method: "POST",
     headers: { authorization: `Bearer ${basinToken}`, "content-type": "application/json" },
@@ -40,9 +40,9 @@ const worker = (w: number): Promise<number> =>
     .filter((_, i) => i % width === w)
     .reduce<Promise<number>>(async (acc, key) => {
       const n = await acc;
-      const res = await call(token, "GET", `/v1/namespaces/${ns}/issues/${key}`, "");
+      const res = await call(token, "GET", `/v1/namespaces/${namespace}/issues/${key}`, "");
       await res.text();
       return n + (res.status === 200 ? 1 : 0);
     }, Promise.resolve(0));
 const touched = (await Promise.all(Array.from({ length: width }, (_, w) => worker(w)))).reduce((a, n) => a + n, 0);
-console.log(`repair ${ns}: ${keys.length} behind in the event table, ${touched} touched, ${Math.round((performance.now() - started) / 100) / 10} s`);
+console.log(`repair ${namespace}: ${keys.length} behind in the event table, ${touched} touched, ${Math.round((performance.now() - started) / 100) / 10} s`);

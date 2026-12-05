@@ -30,9 +30,9 @@ const DDL = [
 ];
 
 const identityRow: Decoder<E.Identity> = (u) =>
-  map(object({ acc: str, ns: str, key: str, display_key: str, create_token: str, create_hash: str, creator: str, created_at: int })(u), (r) => ({
+  map(object({ acc: str, namespace: str, key: str, display_key: str, create_token: str, create_hash: str, creator: str, created_at: int })(u), (r) => ({
     acc: r.acc,
-    ns: r.ns,
+    namespace: r.namespace,
     id: r.key,
     display: r.display_key,
     create_token: r.create_token,
@@ -62,7 +62,7 @@ const kind: Kind = {
   cls: "issue",
   ddl: DDL,
   selfName: (i) =>
-    andThen(names.acc(i.acc), (a) => andThen(names.ns(i.ns), (n) => map(names.key(i.id), (k) => names.issueName(a, n, k)))),
+    andThen(names.acc(i.acc), (a) => andThen(names.namespace(i.namespace), (n) => map(names.key(i.id), (k) => names.issueName(a, n, k)))),
   load: (sql, identity) =>
     map(one(sql, issueRow, "SELECT issue.*, body.body FROM issue JOIN body ON body.one = issue.one"), (r) => ({
       t: "live",
@@ -97,7 +97,7 @@ const kind: Kind = {
         );
         break;
       }
-      case "ns":
+      case "namespace":
         break;
     }
   },
@@ -105,7 +105,7 @@ const kind: Kind = {
 
 export type CreateIssue = Readonly<{
   acc: string;
-  ns: string;
+  namespace: string;
   key: string;
   display_key: string;
   create_token: string;
@@ -136,7 +136,7 @@ export class IssueDO extends EntityDO {
   }
 
   create(i: CreateIssue): Promise<EntityReply> {
-    const identity = { acc: i.acc, ns: i.ns, id: i.key, display: i.display_key, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
+    const identity = { acc: i.acc, namespace: i.namespace, id: i.key, display: i.display_key, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
     const refusal = this.gate(this.createdWith(i.create_token, i.hash), i.archived);
     return refusal.t === "some"
       ? Promise.resolve(this.refused(refusal.value))

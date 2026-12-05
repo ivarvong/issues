@@ -12,8 +12,8 @@ import { annotate } from "../telemetry.ts";
 import { sign } from "./auth.ts";
 
 const ACC = "canary";
-const NS = "canary";
-const BASE = `https://canary.internal/v1/namespaces/${NS}`;
+const NAMESPACE = "canary";
+const BASE = `https://canary.internal/v1/namespaces/${NAMESPACE}`;
 
 type Got = Readonly<{ status: number; body: Option<unknown>; read_token: string; indexed: boolean }>;
 type Send = (method: string, url: string, body: Option<unknown>, headers: Readonly<Record<string, string>>) => Promise<Got>;
@@ -26,7 +26,7 @@ type Flow = Readonly<{ checks: readonly Check[]; indexed: number }>;
 
 const flow = async (send: Send, run: string): Promise<Flow> => {
   const idem = { "idempotency-key": run };
-  const ns = await send("PUT", BASE, none, { "idempotency-key": "canary" });
+  const namespace = await send("PUT", BASE, none, { "idempotency-key": "canary" });
   const created = await send("POST", `${BASE}/issues`, some({ title: `canary ${run}` }), idem);
   const key = getOr(map(andThen(created.body, item), (i) => i.key), "");
   const listed = async (token: string, revision: number): Promise<boolean> => {
@@ -44,7 +44,7 @@ const flow = async (send: Send, run: string): Promise<Flow> => {
   // `indexed=false` is an honest answer, not a broken guarantee (the awaited put has a 200 ms bound and the
   // cron may run far from the objects). It is reported, and the list checks apply only when it was true.
   const checks = [
-    { name: "ns", pass: ns.status === 200 || ns.status === 201 },
+    { name: "namespace", pass: namespace.status === 200 || namespace.status === 201 },
     { name: "create", pass: created.status === 201 && key !== "" },
     { name: "list_after_create", pass: list1 },
     { name: "patch", pass: patched.status === 200 },

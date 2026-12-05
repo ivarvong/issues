@@ -118,7 +118,7 @@ Every trouble path has a line, so a wrong answer can be traced to its cause:
 | Line (`span`) | Says |
 |---|---|
 | `gateway` | one per request: operation, status, outcome, touches |
-| `gate` | what a write believed about its namespace (`gate.ns`), where that came from (`gate.source`: `memory`, `config`, `stale`, `default`) and how old it was (`gate.age_ms`) |
+| `gate` | what a write believed about its namespace (`gate.namespace`), where that came from (`gate.source`: `memory`, `config`, `stale`, `default`) and how old it was (`gate.age_ms`) |
 | `revocations` | what a request checked its token against: source, age and count |
 | `rpc.unanswered` | a call that failed or outlived its bound: `site`, `outcome` (`timeout` or `error`), `took_ms`, `bound_ms`, and for errors the runtime's `retryable` and `overloaded` flags |
 | `index.behind`, `index.retry` | an index write was not confirmed; the retry timer fired |

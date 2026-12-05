@@ -170,13 +170,13 @@ There are three levels, and every object's name is a pure function of the accoun
 
 | Class | `idFromName` argument |
 | --- | --- |
-| `IssueDO` | `issue:{acc}/{ns}/{key}` |
-| `NamespaceDO` | `ns:{acc}/{ns}` |
-| `IndexShard`, issues of a namespace | `idx:{acc}/{ns}#{n}` |
+| `IssueDO` | `issue:{acc}/{namespace}/{key}` |
+| `NamespaceDO` | `namespace:{acc}/{namespace}` |
+| `IndexShard`, issues of a namespace | `idx:{acc}/{namespace}#{n}` |
 | `IndexShard`, namespaces of an account | `idx:{acc}#{n}` |
 | `AccountConfigDO` | `account:{acc}` |
 
-`{ns}` and `{key}` are always the normalized forms. `{n}` is a decimal shard number starting at 0.
+`{namespace}` and `{key}` are always the normalized forms. `{n}` is a decimal shard number starting at 0.
 
 ### Names
 
@@ -195,7 +195,7 @@ Each entity stores who it is in a row that is written once and never changed. Th
 - **Separate table.** Identity lives in its own `identity` table, apart from mutable state. No code path contains an `UPDATE` or `DELETE` against it.
 - **Existence is the identity row.** An entity exists if and only if that row is present. "Is this name taken" is answered by nothing else.
 - **Atomic claim.** Create checks for the row and inserts it in one synchronous transaction, with no `await` between the check and the insert.
-- **Address check.** Create receives `acc`, `ns` and `key`. Before writing, the object recomputes its own name from them and confirms that `idFromName` of that name equals its own ID. On a mismatch it returns `conflict` and writes nothing. This stops a caller bug from storing one identity at another address.
+- **Address check.** Create receives `acc`, `namespace` and `key`. Before writing, the object recomputes its own name from them and confirms that `idFromName` of that name equals its own ID. On a mismatch it returns `conflict` and writes nothing. This stops a caller bug from storing one identity at another address.
 - **Original casing is display only.** `display_key` is returned in responses and carried in index rows as `display_id`. It is never used to address, compare, authorize or build a cache key.
 - **A second create never alters identity.** The same key in any casing with the same token returns the stored issue with its original `display_key`. A different token returns `conflict`.
 - **Reads of a missing name write nothing.** Schema creation happens on the first successful create, never in the constructor and never on a read. A probe for a name that does not exist must leave the object with empty storage.
@@ -233,14 +233,14 @@ Tokens are stateless signed bearer tokens. Verifying one on a warm isolate perfo
 | --- | --- | --- |
 | `tid` | string | Token ID, a v4 UUID |
 | `acc` | string | Account ID |
-| `scope` | string | `*`, `{ns}` or `{ns}/{key}`, normalized |
+| `scope` | string | `*`, `{namespace}` or `{namespace}/{key}`, normalized |
 | `act` | string array | Any of `read`, `write`, `admin`, `mint` |
 | `iat` | number | Issued at, seconds |
 | `exp` | number | Expiry, seconds. At most 90 days after `iat` |
 
 ### Authorization
 
-Each request has a resource path: empty for account-level calls, `{ns}` for a namespace, `{ns}/{key}` for an issue. A token allows the request when its `act` contains the endpoint's action and one of these holds:
+Each request has a resource path: empty for account-level calls, `{namespace}` for a namespace, `{namespace}/{key}` for an issue. A token allows the request when its `act` contains the endpoint's action and one of these holds:
 
 - `scope` is `*`.
 - `scope` equals the resource path.
@@ -310,7 +310,7 @@ interface Row {
 ### IssueDO
 
 ```ts
-create(i: { acc; ns; key; display_key; create_token; creator;
+create(i: { acc; namespace; key; display_key; create_token; creator;
             title; body; labels; assignee; shards: [string, string] })
   : { outcome; issue?; indexed: boolean; touched }
 get(): { outcome; issue?; touched }
@@ -329,7 +329,7 @@ ensureIndexed(i: { shards: [string, string] }): { outcome; indexed: boolean; tou
 CREATE TABLE identity (
   one INTEGER PRIMARY KEY CHECK (one = 1),
   acc TEXT NOT NULL,
-  ns TEXT NOT NULL,                    -- normalized
+  namespace TEXT NOT NULL,                    -- normalized
   key TEXT NOT NULL,                   -- normalized
   display_key TEXT NOT NULL,           -- casing as given at create
   create_token TEXT NOT NULL,
@@ -398,7 +398,7 @@ A shard created by its first call starts with `version = 0`, `pool_version = 0`.
 ### NamespaceDO
 
 ```ts
-create(i: { acc; ns; display_name; create_token; creator; shards: [string, string] })
+create(i: { acc; namespace; display_name; create_token; creator; shards: [string, string] })
   : { outcome; namespace?; indexed: boolean; touched }
 get(): { outcome; namespace?; touched }
 patch(i: { if_revision?: number; archived?: boolean; shards: [string, string] })
@@ -437,18 +437,18 @@ All paths are under `/v1`, take `Authorization: Bearer {token}`, and return JSON
 | `POST /tokens` | `mint` | Mint a token |
 | `POST /tokens/revoke` | `admin`, scope `*` | Revoke by `tid` or by issue time |
 | `GET /namespaces` | `read`, scope `*` | List namespaces |
-| `PUT /namespaces/{ns}` | `admin` | Create a namespace if absent |
-| `GET /namespaces/{ns}` | `read` | Read a namespace |
-| `PATCH /namespaces/{ns}` | `admin` | Archive or unarchive |
-| `GET /namespaces/{ns}/issues` | `read` | List, filter, count |
-| `POST /namespaces/{ns}/issues` | `write` | Create with a generated UUID |
-| `PUT /namespaces/{ns}/issues/{key}` | `write` | Create with a customer key if absent |
-| `GET /namespaces/{ns}/issues/{key}` | `read` | Read an issue |
-| `PATCH /namespaces/{ns}/issues/{key}` | `write` | Edit, close, reopen |
-| `GET /namespaces/{ns}/issues/{key}/comments` | `read` | List comments |
-| `POST /namespaces/{ns}/issues/{key}/comments` | `write` | Add a comment |
-| `PATCH /namespaces/{ns}/issues/{key}/comments/{seq}` | `write` | Edit a comment |
-| `DELETE /namespaces/{ns}/issues/{key}/comments/{seq}` | `write` | Remove a comment |
+| `PUT /namespaces/{namespace}` | `admin` | Create a namespace if absent |
+| `GET /namespaces/{namespace}` | `read` | Read a namespace |
+| `PATCH /namespaces/{namespace}` | `admin` | Archive or unarchive |
+| `GET /namespaces/{namespace}/issues` | `read` | List, filter, count |
+| `POST /namespaces/{namespace}/issues` | `write` | Create with a generated UUID |
+| `PUT /namespaces/{namespace}/issues/{key}` | `write` | Create with a customer key if absent |
+| `GET /namespaces/{namespace}/issues/{key}` | `read` | Read an issue |
+| `PATCH /namespaces/{namespace}/issues/{key}` | `write` | Edit, close, reopen |
+| `GET /namespaces/{namespace}/issues/{key}/comments` | `read` | List comments |
+| `POST /namespaces/{namespace}/issues/{key}/comments` | `write` | Add a comment |
+| `PATCH /namespaces/{namespace}/issues/{key}/comments/{seq}` | `write` | Edit a comment |
+| `DELETE /namespaces/{namespace}/issues/{key}/comments/{seq}` | `write` | Remove a comment |
 
 There is no `DELETE` for issues or namespaces.
 
@@ -721,10 +721,10 @@ Use Workers Observability only. Tracing is automatic for RPC calls into Durable 
 
 | Attribute | Values |
 | --- | --- |
-| `op` | `issue.create`, `issue.get`, `issue.patch`, `comment.add`, `comment.edit`, `comment.remove`, `issue.list`, `ns.create`, `ns.get`, `ns.patch`, `ns.list`, `token.mint`, `token.revoke` |
-| `acc`, `ns` | Account ID and normalized namespace |
+| `op` | `issue.create`, `issue.get`, `issue.patch`, `comment.add`, `comment.edit`, `comment.remove`, `issue.list`, `namespace.create`, `namespace.get`, `namespace.patch`, `namespace.list`, `token.mint`, `token.revoke` |
+| `acc`, `namespace` | Account ID and normalized namespace |
 | `outcome` | The `Outcome` value, or the HTTP status for errors with none |
-| `touch.issue`, `touch.ns`, `touch.shard`, `touch.config` | Counts from the merged `touched` list |
+| `touch.issue`, `touch.namespace`, `touch.shard`, `touch.config` | Counts from the merged `touched` list |
 | `indexed` | `true` or `false` on writes |
 | `rehome` | `true` when a re-home happened |
 | `index_lag_ms` | Time from commit to shard ack, on awaited writes |
@@ -748,9 +748,9 @@ Save these in the Query Builder. The first five must return zero rows.
 
 | Claim | Query |
 | --- | --- |
-| Reads touch no shard | `op` in (`issue.get`, `ns.get`) and `touch.shard > 0` |
-| No issue path touches config or namespace objects | `op` starts with `issue.` or `comment.` and (`touch.config > 0` or `touch.ns > 0`) |
-| A write touches one entity | `op` is a write and `touch.issue + touch.ns != 1` |
+| Reads touch no shard | `op` in (`issue.get`, `namespace.get`) and `touch.shard > 0` |
+| No issue path touches config or namespace objects | `op` starts with `issue.` or `comment.` and (`touch.config > 0` or `touch.namespace > 0`) |
+| A write touches one entity | `op` is a write and `touch.issue + touch.namespace != 1` |
 | Writes without re-home touch one shard | `op` in (`issue.create`, `issue.patch`) and `rehome = false` and `touch.shard > 1` |
 | Token paths touch nothing | `op = token.mint` and any `touch.*` above 0 |
 | Shard write bound | `put` spans per second grouped by `cloudflare.durable_object.id`. Maximum under the write budget |

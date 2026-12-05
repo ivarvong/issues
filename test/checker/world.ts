@@ -159,7 +159,7 @@ const msgOf = (w: World, op: Op, shards: readonly string[]): E.Msg => {
       return {
         t: "create",
         address_ok: true,
-        identity: { acc: "acme", ns: "main", id: op.id, display: op.id.toUpperCase(), create_token: op.token, create_hash: "", creator: "u" },
+        identity: { acc: "acme", namespace: "main", id: op.id, display: op.id.toUpperCase(), create_token: op.token, create_hash: "", creator: "u" },
         data: { t: "issue", title: "t", body: "", state: "open", labels: [], assignee: none, comment_count: 0, next_comment_seq: 1 },
         shards,
       };

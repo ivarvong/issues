@@ -35,7 +35,7 @@ export type Claims = Readonly<{
   acc: string;
   jur: Jurisdiction;
   loc: Location;
-  scope: string; // "*", "{ns}" or "{ns}/{key}", normalized
+  scope: string; // "*", "{namespace}" or "{namespace}/{key}", normalized
   act: readonly Action[];
   iat: number; // seconds
   exp: number; // seconds, at most 90 days after iat
@@ -50,8 +50,8 @@ const validScope = (scope: string): boolean => {
   const [n, k] = [parts.slice(0, 1).join(""), parts.slice(1).join("/")];
   return (
     scope === "*" ||
-    (parts.length === 1 && isSome(names.ns(n)) && n === n.toLowerCase()) ||
-    (parts.length === 2 && isSome(names.ns(n)) && isSome(names.key(k)) && scope === scope.toLowerCase())
+    (parts.length === 1 && isSome(names.namespace(n)) && n === n.toLowerCase()) ||
+    (parts.length === 2 && isSome(names.namespace(n)) && isSome(names.key(k)) && scope === scope.toLowerCase())
   );
 };
 

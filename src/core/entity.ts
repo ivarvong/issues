@@ -37,7 +37,7 @@ import type { Fail, Outcome, Row } from "./types.ts";
 
 export type Identity = Readonly<{
   acc: string;
-  ns: string; // normalized
+  namespace: string; // normalized
   id: string; // normalized issue key, or the normalized namespace name for a namespace
   display: string; // casing as given at create, display only
   create_token: string;
@@ -60,8 +60,8 @@ export type IssueData = Readonly<{
 // list_max_age: seconds a list of this namespace's issues may be served from cache. 0 by default.
 // `place`: where the namespace's issues and their index shards live. Set at create, never changed: an
 // object cannot move, so changing it would leave every existing issue behind.
-export type NsData = Readonly<{ t: "ns"; archived: boolean; list_max_age: number; place: Place }>;
-export type Data = IssueData | NsData;
+export type NamespaceData = Readonly<{ t: "namespace"; archived: boolean; list_max_age: number; place: Place }>;
+export type Data = IssueData | NamespaceData;
 
 // The outbox. `home` is the one shard that lists this entity.
 export type Sync = Readonly<{ revision: number; indexed_revision: number; home: Option<string> }>;
@@ -103,15 +103,15 @@ export type IssueChange = Readonly<{
   labels: Option<readonly string[]>;
   assignee: Option<Option<string>>;
 }>;
-export type NsChange = Readonly<{ t: "ns"; archived: Option<boolean>; list_max_age: Option<number> }>;
-export type Change = IssueChange | NsChange;
+export type NamespaceChange = Readonly<{ t: "namespace"; archived: Option<boolean>; list_max_age: Option<number> }>;
+export type Change = IssueChange | NamespaceChange;
 
 export type ShardResult = Outcome | "error"; // "error": exception or timeout, the result is unknown
 
 export type Msg =
   | Readonly<{
       t: "create";
-      address_ok: boolean; // the shell recomputed its own name from acc/ns/id and compared ids
+      address_ok: boolean; // the shell recomputed its own name from acc/namespace/id and compared ids
       identity: Omit<Identity, "created_at">;
       data: Data;
       shards: readonly string[];
@@ -169,7 +169,7 @@ export const toRow = (l: Live): Row => {
         comment_count: l.data.comment_count,
         labels: l.data.labels,
       };
-    case "ns":
+    case "namespace":
       return {
         ...base,
         state: l.data.archived ? "archived" : "active",
@@ -290,7 +290,7 @@ const applyIssue = (d: IssueData, c: IssueChange): Applied => {
   return changed ? { t: "changed", data } : { t: "same" };
 };
 
-const applyNs = (d: NsData, c: NsChange): Applied => {
+const applyNamespace = (d: NamespaceData, c: NamespaceChange): Applied => {
   const archived = getOr(c.archived, d.archived);
   const list_max_age = getOr(c.list_max_age, d.list_max_age);
   return archived === d.archived && list_max_age === d.list_max_age
@@ -302,8 +302,8 @@ const apply = (d: Data, c: Change): Applied => {
   switch (d.t) {
     case "issue":
       return c.t === "issue" ? applyIssue(d, c) : { t: "mismatch" };
-    case "ns":
-      return c.t === "ns" ? applyNs(d, c) : { t: "mismatch" };
+    case "namespace":
+      return c.t === "namespace" ? applyNamespace(d, c) : { t: "mismatch" };
   }
 };
 

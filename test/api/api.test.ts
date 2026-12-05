@@ -10,66 +10,66 @@ import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 const issue = object({ key: str, title: str, body: str, state: str, revision: int, comment_count: int });
 
 test("namespace create is idempotent per key; issues need an existing namespace", async () => {
-  const w = await world("api-ns");
-  expect((await call(w.token, "PUT", w.ns, none, idem("api-ns"))).status).toBe(200);
-  expect((await call(w.token, "PUT", w.ns, none, idem("another"))).status).toBe(409);
-  expect((await get(w.token, w.ns)).status).toBe(200);
-  expect((await get(w.token, `${w.ns}/issues/nope`)).status).toBe(404);
-  expect((await send(w.token, "POST", "/v1/namespaces/api-ns-missing/issues", { title: "x" }, idem("x"))).status).toBe(404);
+  const w = await world("api-namespace");
+  expect((await call(w.token, "PUT", w.namespace, none, idem("api-namespace"))).status).toBe(200);
+  expect((await call(w.token, "PUT", w.namespace, none, idem("another"))).status).toBe(409);
+  expect((await get(w.token, w.namespace)).status).toBe(200);
+  expect((await get(w.token, `${w.namespace}/issues/nope`)).status).toBe(404);
+  expect((await send(w.token, "POST", "/v1/namespaces/api-namespace-missing/issues", { title: "x" }, idem("x"))).status).toBe(404);
 });
 
 test("create, get, conditional get", async () => {
   const w = await world("api-create");
-  const created = await send(w.token, "PUT", `${w.ns}/issues/Fix-Login`, { title: "Fix login", labels: ["bug"], body: "It is broken." }, idem("a"));
+  const created = await send(w.token, "PUT", `${w.namespace}/issues/Fix-Login`, { title: "Fix login", labels: ["bug"], body: "It is broken." }, idem("a"));
   expect(created.status).toBe(201);
   expect(read(created, issue)).toEqual(some({ key: "Fix-Login", title: "Fix login", body: "It is broken.", state: "open", revision: 1, comment_count: 0 }));
-  const got = await get(w.token, `${w.ns}/issues/Fix-Login`);
+  const got = await get(w.token, `${w.namespace}/issues/Fix-Login`);
   expect(got.status).toBe(200);
   expect(read(got, issue)).toEqual(read(created, issue));
   expect(header(got, "etag")).toBe('"1"');
-  expect((await get(w.token, `${w.ns}/issues/Fix-Login`, { "if-none-match": header(got, "etag") })).status).toBe(304);
-  expect((await send(w.token, "PUT", `${w.ns}/issues/bad:name`, { title: "x" }, idem("a"))).status).toBe(400);
-  expect((await send(w.token, "PUT", `${w.ns}/issues/no-key`, { title: "x" })).status).toBe(400);
+  expect((await get(w.token, `${w.namespace}/issues/Fix-Login`, { "if-none-match": header(got, "etag") })).status).toBe(304);
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/bad:name`, { title: "x" }, idem("a"))).status).toBe(400);
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/no-key`, { title: "x" })).status).toBe(400);
 });
 
 test("PUT replay with the same Idempotency-Key is 200, another key is 409, and keys fold case", async () => {
   const w = await world("api-idem");
-  expect((await send(w.token, "PUT", `${w.ns}/issues/Fix-Login`, { title: "Fix login" }, idem("a"))).status).toBe(201);
-  const replay = await send(w.token, "PUT", `${w.ns}/issues/fix-login`, { title: "Fix login" }, idem("a"));
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/Fix-Login`, { title: "Fix login" }, idem("a"))).status).toBe(201);
+  const replay = await send(w.token, "PUT", `${w.namespace}/issues/fix-login`, { title: "Fix login" }, idem("a"));
   expect(replay.status).toBe(200);
   expect(map(read(replay, issue), (i) => [i.key, i.revision])).toEqual(some(["Fix-Login", 1]));
-  const conflict = await send(w.token, "PUT", `${w.ns}/issues/FIX-LOGIN`, { title: "Other" }, idem("b"));
+  const conflict = await send(w.token, "PUT", `${w.namespace}/issues/FIX-LOGIN`, { title: "Other" }, idem("b"));
   expect([conflict.status, errorCode(conflict)]).toEqual([409, "conflict"]);
-  expect(map(read(await get(w.token, `${w.ns}/issues/FIX-login`), issue), (i) => i.title)).toEqual(some("Fix login"));
+  expect(map(read(await get(w.token, `${w.namespace}/issues/FIX-login`), issue), (i) => i.title)).toEqual(some("Fix login"));
 });
 
 test("POST generates a key, and the same Idempotency-Key names the same issue", async () => {
   const w = await world("api-post");
-  const first = await send(w.token, "POST", `${w.ns}/issues`, { title: "Generated" }, idem("p1"));
-  const again = await send(w.token, "POST", `${w.ns}/issues`, { title: "Generated" }, idem("p1"));
+  const first = await send(w.token, "POST", `${w.namespace}/issues`, { title: "Generated" }, idem("p1"));
+  const again = await send(w.token, "POST", `${w.namespace}/issues`, { title: "Generated" }, idem("p1"));
   expect([first.status, again.status]).toEqual([201, 200]);
   const key = getOr(map(read(first, issue), (i) => i.key), "");
   expect(key).not.toBe("");
   expect(map(read(again, issue), (i) => i.key)).toEqual(some(key));
-  expect((await get(w.token, `${w.ns}/issues/${key}`)).status).toBe(200);
+  expect((await get(w.token, `${w.namespace}/issues/${key}`)).status).toBe(200);
 });
 
 test("PATCH honours If-Match: a current revision applies, a stale one is 412", async () => {
   const w = await world("api-patch");
-  await send(w.token, "PUT", `${w.ns}/issues/one`, { title: "One" }, idem("a"));
-  const patched = await send(w.token, "PATCH", `${w.ns}/issues/one`, { title: "One, renamed" }, { "if-match": '"1"' });
+  await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "One" }, idem("a"));
+  const patched = await send(w.token, "PATCH", `${w.namespace}/issues/one`, { title: "One, renamed" }, { "if-match": '"1"' });
   expect(patched.status).toBe(200);
   expect(map(read(patched, issue), (i) => [i.title, i.revision])).toEqual(some(["One, renamed", 2]));
-  const stale = await send(w.token, "PATCH", `${w.ns}/issues/one`, { title: "stale" }, { "if-match": '"1"' });
+  const stale = await send(w.token, "PATCH", `${w.namespace}/issues/one`, { title: "stale" }, { "if-match": '"1"' });
   expect([stale.status, errorCode(stale)]).toEqual([412, "precondition_failed"]);
-  const closed = await send(w.token, "PATCH", `${w.ns}/issues/one`, { state: "closed", body: "Done." });
+  const closed = await send(w.token, "PATCH", `${w.namespace}/issues/one`, { state: "closed", body: "Done." });
   expect(map(read(closed, issue), (i) => [i.title, i.state, i.body, i.revision])).toEqual(some(["One, renamed", "closed", "Done.", 3]));
 });
 
 test("comments: add, edit, list, remove", async () => {
   const w = await world("api-comments");
   const comment = object({ seq: int, body: str });
-  const at = `${w.ns}/issues/one`;
+  const at = `${w.namespace}/issues/one`;
   await send(w.token, "PUT", at, { title: "One" }, idem("a"));
   const added = await send(w.token, "POST", `${at}/comments`, { body: "first" });
   expect([added.status, read(added, comment)]).toEqual([201, some({ seq: 1, body: "first" })]);
@@ -86,48 +86,48 @@ test("comments: add, edit, list, remove", async () => {
 test("a list carrying the write's X-Read-Token includes that write", async () => {
   const w = await world("api-list");
   const keys = ["a", "b", "c"];
-  const writes = await Promise.all(keys.map((k) => send(w.token, "PUT", `${w.ns}/issues/${k}`, { title: k }, idem(k))));
+  const writes = await Promise.all(keys.map((k) => send(w.token, "PUT", `${w.namespace}/issues/${k}`, { title: k }, idem(k))));
   expect(writes.map((x) => x.status)).toEqual([201, 201, 201]);
-  const closed = await send(w.token, "PATCH", `${w.ns}/issues/c`, { state: "closed" });
+  const closed = await send(w.token, "PATCH", `${w.namespace}/issues/c`, { state: "closed" });
   const read_token = header(closed, "x-read-token");
   expect(read_token).toMatch(/^[0-9a-f]+$/);
   const rows = object({ items: array(object({ key: str, state: str, revision: int })) });
-  const all = await get(w.token, `${w.ns}/issues?state=all&sort=created&direction=asc`, { "x-read-token": read_token });
+  const all = await get(w.token, `${w.namespace}/issues?state=all&sort=created&direction=asc`, { "x-read-token": read_token });
   expect(all.status).toBe(200);
   expect(map(read(all, rows), (b) => b.items.map((i) => `${i.key}:${i.state}@${i.revision}`).toSorted())).toEqual(some(["a:open@1", "b:open@1", "c:closed@2"]));
-  const open = await get(w.token, `${w.ns}/issues`, { "x-read-token": read_token });
+  const open = await get(w.token, `${w.namespace}/issues`, { "x-read-token": read_token });
   expect(map(read(open, rows), (b) => b.items.map((i) => i.key).toSorted())).toEqual(some(["a", "b"]));
-  expect((await get(w.token, `${w.ns}/issues?per_page=101`)).status).toBe(400);
+  expect((await get(w.token, `${w.namespace}/issues?per_page=101`)).status).toBe(400);
 });
 
 test("tokens: garbage is 401, scope and actions are enforced with 403, a token cannot mint more than it holds", async () => {
   const w = await world("api-tokens");
-  await send(w.token, "PUT", `${w.ns}/issues/one`, { title: "One" }, idem("a"));
-  const garbage = await get("garbage", `${w.ns}/issues/one`);
+  await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "One" }, idem("a"));
+  const garbage = await get("garbage", `${w.namespace}/issues/one`);
   expect([garbage.status, errorCode(garbage)]).toEqual([401, "invalid_token"]);
   const reader = await narrow(w.token, `${w.name}/one`, ["read"]);
-  expect((await get(reader, `${w.ns}/issues/one`)).status).toBe(200);
-  expect((await get(reader, `${w.ns}/issues`)).status).toBe(403);
-  expect((await send(reader, "PATCH", `${w.ns}/issues/one`, { title: "no" })).status).toBe(403);
-  expect((await get(await mint("other"), `${w.ns}/issues/one`)).status).toBe(404); // another account, another address
+  expect((await get(reader, `${w.namespace}/issues/one`)).status).toBe(200);
+  expect((await get(reader, `${w.namespace}/issues`)).status).toBe(403);
+  expect((await send(reader, "PATCH", `${w.namespace}/issues/one`, { title: "no" })).status).toBe(403);
+  expect((await get(await mint("other"), `${w.namespace}/issues/one`)).status).toBe(404); // another account, another address
   expect((await send(w.token, "POST", "/v1/tokens", { scope: "*", act: ["read"], ttl_seconds: 6000 })).status).toBe(403);
   expect((await send(reader, "POST", "/v1/tokens", { scope: "*", act: ["read"], ttl_seconds: 10 })).status).toBe(403);
 });
 
 test("an archived namespace refuses creates and still serves reads", async () => {
   const w = await world("api-archived");
-  await send(w.token, "PUT", `${w.ns}/issues/one`, { title: "One" }, idem("a"));
-  const archived = await send(w.token, "PATCH", w.ns, { archived: true });
+  await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "One" }, idem("a"));
+  const archived = await send(w.token, "PATCH", w.namespace, { archived: true });
   expect([archived.status, map(read(archived, object({ state: str })), (n) => n.state)]).toEqual([200, some("archived")]);
-  const refused = await send(w.token, "POST", `${w.ns}/issues`, { title: "late" }, idem("b"));
+  const refused = await send(w.token, "POST", `${w.namespace}/issues`, { title: "late" }, idem("b"));
   expect([refused.status, errorCode(refused)]).toEqual([409, "archived"]);
-  expect((await get(w.token, `${w.ns}/issues/one`)).status).toBe(200);
+  expect((await get(w.token, `${w.namespace}/issues/one`)).status).toBe(200);
 });
 
 // Property (customer finding H1): replaying ANY earlier Idempotency-Key changes nothing, in any order.
 test("a patch replayed with an earlier key changes nothing", async () => {
   const w = await world("api-patch-replay");
-  const path = `${w.ns}/issues/replay`;
+  const path = `${w.namespace}/issues/replay`;
   await send(w.token, "PUT", path, { title: "start" }, idem("create"));
   const titles = ["A", "B", "C"];
   const first = await titles.reduce<Promise<readonly number[]>>(async (acc, title) => {
@@ -153,44 +153,44 @@ const keysOf = (got: Awaited<ReturnType<typeof get>>): readonly string[] => getO
 
 test("an unknown parameter or field is refused by name; a bad field names itself", async () => {
   const w = await world("api-strict");
-  const typo = await get(w.token, `${w.ns}/issues?label=bug`);
+  const typo = await get(w.token, `${w.namespace}/issues?label=bug`);
   expect([typo.status, message(typo).includes("`label`")]).toEqual([400, true]);
-  expect((await get(w.token, `${w.ns}/issues?state=bogus`)).status).toBe(400);
-  expect((await get(w.token, `${w.ns}?fields=name`)).status).toBe(400);
-  expect((await get(w.token, `${w.ns}/issues?labels=a&labels=b`)).status).toBe(400);
-  const field = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "x", state: "closed" }, idem("a"));
+  expect((await get(w.token, `${w.namespace}/issues?state=bogus`)).status).toBe(400);
+  expect((await get(w.token, `${w.namespace}?fields=name`)).status).toBe(400);
+  expect((await get(w.token, `${w.namespace}/issues?labels=a&labels=b`)).status).toBe(400);
+  const field = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "x", state: "closed" }, idem("a"));
   expect([field.status, message(field).includes("`state`")]).toEqual([400, true]);
-  const long = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "x".repeat(257) }, idem("a"));
+  const long = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "x".repeat(257) }, idem("a"));
   expect([long.status, message(long).startsWith("`title`")]).toEqual([400, true]);
-  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "   " }, idem("a"))).status).toBe(400);
-  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "x", labels: ["a", "a"] }, idem("a"))).status).toBe(400);
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "   " }, idem("a"))).status).toBe(400);
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "x", labels: ["a", "a"] }, idem("a"))).status).toBe(400);
   // Characters are code points: 256 emoji fit, 257 do not.
-  expect((await send(w.token, "PUT", `${w.ns}/issues/emoji`, { title: "🙂".repeat(256) }, idem("e"))).status).toBe(201);
-  expect((await send(w.token, "PUT", `${w.ns}/issues/emoji2`, { title: "🙂".repeat(257) }, idem("e"))).status).toBe(400);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, {})).status).toBe(400);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, getOr(json('{"body":null}'), {}))).status).toBe(400);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { title: "t" }, { "idempotency-key": "k".repeat(129) })).status).toBe(400);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { title: "t" }, { "if-match": "*" })).status).toBe(200);
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/emoji`, { title: "🙂".repeat(256) }, idem("e"))).status).toBe(201);
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/emoji2`, { title: "🙂".repeat(257) }, idem("e"))).status).toBe(400);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/emoji`, {})).status).toBe(400);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/emoji`, getOr(json('{"body":null}'), {}))).status).toBe(400);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/emoji`, { title: "t" }, { "idempotency-key": "k".repeat(129) })).status).toBe(400);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/emoji`, { title: "t" }, { "if-match": "*" })).status).toBe(200);
   // null clears the assignee; a body-only patch sends its row like any other change.
-  await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { assignee: "sam" });
-  const cleared = await send(w.token, "PATCH", `${w.ns}/issues/emoji`, getOr(json('{"assignee":null}'), {}));
+  await send(w.token, "PATCH", `${w.namespace}/issues/emoji`, { assignee: "sam" });
+  const cleared = await send(w.token, "PATCH", `${w.namespace}/issues/emoji`, getOr(json('{"assignee":null}'), {}));
   expect(JSON.stringify(cleared.body).includes('"assignee":null')).toBe(true);
-  expect(header(await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { body: "b" }), "x-indexed")).toBe("true");
+  expect(header(await send(w.token, "PATCH", `${w.namespace}/issues/emoji`, { body: "b" }), "x-indexed")).toBe("true");
 });
 
 test("equal list ETags mean equal bodies; a cursor belongs to its query", async () => {
   const w = await world("api-etag");
-  await send(w.token, "PUT", `${w.ns}/issues/one`, { title: "one" }, idem("1"));
-  await send(w.token, "PUT", `${w.ns}/issues/two`, { title: "two" }, idem("2"));
-  const closed = await send(w.token, "PATCH", `${w.ns}/issues/two`, { state: "closed" });
+  await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "one" }, idem("1"));
+  await send(w.token, "PUT", `${w.namespace}/issues/two`, { title: "two" }, idem("2"));
+  const closed = await send(w.token, "PATCH", `${w.namespace}/issues/two`, { state: "closed" });
   const fresh = { "x-read-token": header(closed, "x-read-token") };
-  const all = await get(w.token, `${w.ns}/issues?state=all`, fresh);
-  const open = await get(w.token, `${w.ns}/issues?state=open`, fresh);
+  const all = await get(w.token, `${w.namespace}/issues?state=all`, fresh);
+  const open = await get(w.token, `${w.namespace}/issues?state=open`, fresh);
   expect([keysOf(all).length, keysOf(open).length]).toEqual([2, 1]);
   expect(header(all, "etag")).not.toBe(header(open, "etag"));
-  expect((await get(w.token, `${w.ns}/issues?state=open`, { ...fresh, "if-none-match": header(all, "etag") })).status).toBe(200);
-  expect((await get(w.token, `${w.ns}/issues?state=all`, { ...fresh, "if-none-match": header(all, "etag") })).status).toBe(304);
-  const page = await get(w.token, `${w.ns}/issues?state=all&per_page=1`, fresh);
+  expect((await get(w.token, `${w.namespace}/issues?state=open`, { ...fresh, "if-none-match": header(all, "etag") })).status).toBe(200);
+  expect((await get(w.token, `${w.namespace}/issues?state=all`, { ...fresh, "if-none-match": header(all, "etag") })).status).toBe(304);
+  const page = await get(w.token, `${w.namespace}/issues?state=all&per_page=1`, fresh);
   const next = new URL(getOr(map(some(header(page, "link")), (l) => l.slice(1, l.indexOf(">"))), ""));
   expect((await get(w.token, `${next.pathname}${next.search}`, fresh)).status).toBe(200);
   next.searchParams.set("state", "closed");
@@ -200,8 +200,8 @@ test("equal list ETags mean equal bodies; a cursor belongs to its query", async 
 
 test("comments: a replayed add is 200 with the same comment; pages follow Link; archived namespaces refuse edits", async () => {
   const w = await world("api-comments2");
-  const path = `${w.ns}/issues/c/comments`;
-  await send(w.token, "PUT", `${w.ns}/issues/c`, { title: "c" }, idem("c"));
+  const path = `${w.namespace}/issues/c/comments`;
+  await send(w.token, "PUT", `${w.namespace}/issues/c`, { title: "c" }, idem("c"));
   const seq = object({ seq: int });
   const first = await send(w.token, "POST", path, { body: "one" }, idem("k1"));
   await send(w.token, "POST", path, { body: "two" }, idem("k2"));
@@ -220,7 +220,7 @@ test("comments: a replayed add is 200 with the same comment; pages follow Link; 
 
 test("a scoped token with mint can mint inside its scope and nowhere else; wrong methods are 405", async () => {
   const w = await world("api-mint2");
-  const scope = w.ns.split("/").slice(-1).join("");
+  const scope = w.namespace.split("/").slice(-1).join("");
   const parent = await narrow(w.token, scope, ["read", "mint"]);
   const child = await send(parent, "POST", "/v1/tokens", { scope: `${scope}/one`, act: ["read"], ttl_seconds: 60 });
   expect(child.status).toBe(201);
@@ -230,7 +230,7 @@ test("a scoped token with mint can mint inside its scope and nowhere else; wrong
   expect((await send(noMint, "POST", "/v1/tokens", { scope, act: ["read"], ttl_seconds: 60 })).status).toBe(403);
   const bad = await send(w.token, "POST", "/v1/tokens", { scope, act: ["read"], ttl_seconds: 0 });
   expect([bad.status, message(bad).startsWith("`ttl_seconds`")]).toEqual([400, true]);
-  const wrong = await call(w.token, "DELETE", `${w.ns}/issues/x`, none, {});
+  const wrong = await call(w.token, "DELETE", `${w.namespace}/issues/x`, none, {});
   expect([wrong.status, header(wrong, "allow")]).toEqual([405, "PUT, GET, PATCH"]);
   expect((await send(w.token, "POST", "/v1/tokens/revoke", { tid: "t", exp: 1, before: 1 })).status).toBe(400);
 });
@@ -239,8 +239,8 @@ test("a scoped token with mint can mint inside its scope and nowhere else; wrong
 
 test("a comment add retried after the comment was removed adds nothing", async () => {
   const w = await world("api-gone");
-  const path = `${w.ns}/issues/g/comments`;
-  await send(w.token, "PUT", `${w.ns}/issues/g`, { title: "g" }, idem("g"));
+  const path = `${w.namespace}/issues/g/comments`;
+  await send(w.token, "PUT", `${w.namespace}/issues/g`, { title: "g" }, idem("g"));
   const added = await send(w.token, "POST", path, { body: "one" }, idem("k"));
   expect([added.status, header(added, "x-indexed")]).toEqual([201, "true"]);
   const removed = await call(w.token, "DELETE", `${path}/1`, none, {});
@@ -252,55 +252,55 @@ test("a comment add retried after the comment was removed adds nothing", async (
 
 test("a replay is answered in an archived namespace; a new write is refused there", async () => {
   const w = await world("api-arch2");
-  await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
-  await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "c" }, idem("c"));
-  await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"));
-  expect((await send(w.token, "PATCH", w.ns, { archived: true })).status).toBe(200);
-  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"))).status).toBe(200);
-  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "c" }, idem("c"))).status).toBe(200);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
-  const fresh = await send(w.token, "PUT", `${w.ns}/issues/new`, { title: "n" }, idem("n"));
+  await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "c" }, idem("c"));
+  await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "b" }, idem("p"));
+  expect((await send(w.token, "PATCH", w.namespace, { archived: true })).status).toBe(200);
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"))).status).toBe(200);
+  expect((await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "c" }, idem("c"))).status).toBe(200);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
+  const fresh = await send(w.token, "PUT", `${w.namespace}/issues/new`, { title: "n" }, idem("n"));
   expect([fresh.status, message(fresh).includes("archived")]).toEqual([409, true]);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "z" }, idem("q"))).status).toBe(409);
-  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "d" }, idem("d"))).status).toBe(409);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/a/comments/1`, { body: "e" })).status).toBe(409);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "z" }, idem("q"))).status).toBe(409);
+  expect((await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "d" }, idem("d"))).status).toBe(409);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/a/comments/1`, { body: "e" })).status).toBe(409);
 });
 
 test("bodies where none belong, array bodies and namespace-list filters are refused; refusals say what", async () => {
   const w = await world("api-shape");
   expect((await send(w.token, "PUT", "/v1/namespaces/api-shape-b", { x: 1 }, idem("b"))).status).toBe(400);
-  const arr = await send(w.token, "PUT", `${w.ns}/issues/a`, [1], idem("a"));
+  const arr = await send(w.token, "PUT", `${w.namespace}/issues/a`, [1], idem("a"));
   expect([arr.status, message(arr)]).toEqual([400, "the body must be a JSON object"]);
   expect((await get(w.token, "/v1/namespaces?labels=x")).status).toBe(400);
   expect((await get(w.token, "/v1/namespaces?state=active")).status).toBe(200);
-  expect(message(await get(w.token, `${w.ns}/issues/nope`))).toBe("no such issue in this namespace");
+  expect(message(await get(w.token, `${w.namespace}/issues/nope`))).toBe("no such issue in this namespace");
   expect(message(await get(w.token, "/v1/namespaces/api-shape-none/issues"))).toBe("no such namespace");
-  expect(message(await get(w.token, `${w.ns}?x=1`)).includes("takes no parameters")).toBe(true);
+  expect(message(await get(w.token, `${w.namespace}?x=1`)).includes("takes no parameters")).toBe(true);
 });
 
 // ---- correctness changes of 2026-12-05 (evening) ----
 
 test("an Idempotency-Key used again with a different request is refused, not replayed", async () => {
   const w = await world("api-reuse");
-  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("k"))).status).toBe(201);
-  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("k"))).status).toBe(200);
-  const create = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "other" }, idem("k"));
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("k"))).status).toBe(201);
+  expect((await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("k"))).status).toBe(200);
+  const create = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "other" }, idem("k"));
   expect([create.status, errorCode(create)]).toEqual([422, "key_reused"]);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
-  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "c" }, idem("p"))).status).toBe(422);
-  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "x" }, idem("c"))).status).toBe(201);
-  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "y" }, idem("c"))).status).toBe(422);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
+  expect((await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "c" }, idem("p"))).status).toBe(422);
+  expect((await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "x" }, idem("c"))).status).toBe(201);
+  expect((await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "y" }, idem("c"))).status).toBe(422);
   // nothing was applied by the refused requests
-  expect(JSON.stringify((await get(w.token, `${w.ns}/issues/a`)).body).includes('"title":"b"')).toBe(true);
+  expect(JSON.stringify((await get(w.token, `${w.namespace}/issues/a`)).body).includes('"title":"b"')).toBe(true);
 });
 
 test("a body-only edit shows in lists: revision, updated_at and since", async () => {
   const w = await world("api-bodylist");
-  await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
-  const edited = await send(w.token, "PATCH", `${w.ns}/issues/a`, { body: "new" }, idem("p"));
+  await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  const edited = await send(w.token, "PATCH", `${w.namespace}/issues/a`, { body: "new" }, idem("p"));
   const item = object({ items: array(object({ revision: int, updated_at: str })) });
-  const row = getOr(map(read(await get(w.token, `${w.ns}/issues`, { "x-read-token": header(edited, "x-read-token") }), item), (b) => b.items), []);
+  const row = getOr(map(read(await get(w.token, `${w.namespace}/issues`, { "x-read-token": header(edited, "x-read-token") }), item), (b) => b.items), []);
   expect(row.map((r) => r.revision)).toEqual([2]);
   expect(JSON.stringify(edited.body).includes(getOr(map(some(row), (r) => r.map((x) => x.updated_at).join("")), "-"))).toBe(true);
 });
@@ -311,17 +311,17 @@ test("revoking a token revokes every token minted from it", async () => {
   const made = getOr(read(await send(w.token, "POST", "/v1/tokens", { scope: "*", act: ["read", "mint"], ttl_seconds: 300 }), parent), { token: "", tid: "", exp: 0 });
   const child = await narrow(made.token, "api-cascade", ["read", "mint"]);
   const grandchild = await narrow(child, "api-cascade", ["read"]);
-  expect((await get(grandchild, w.ns)).status).toBe(200);
+  expect((await get(grandchild, w.namespace)).status).toBe(200);
   expect((await send(w.token, "POST", "/v1/tokens/revoke", { tid: made.tid, exp: made.exp })).status).toBe(200);
-  expect([(await get(made.token, w.ns)).status, (await get(child, w.ns)).status, (await get(grandchild, w.ns)).status]).toEqual([401, 401, 401]);
-  expect((await get(w.token, w.ns)).status).toBe(200);
+  expect([(await get(made.token, w.namespace)).status, (await get(child, w.namespace)).status, (await get(grandchild, w.namespace)).status]).toEqual([401, 401, 401]);
+  expect((await get(w.token, w.namespace)).status).toBe(200);
 });
 
 // ---- storage audit of 2026-12-05 ----
 
 test("a label filter pages in both directions and returns exactly the labelled issues", async () => {
   const w = await world("api-labelpage");
-  const made = await Promise.all(["a", "b", "c", "d", "e"].map((k, i) => send(w.token, "PUT", `${w.ns}/issues/${k}`, { title: k, labels: i % 2 === 0 ? ["bug"] : ["other"] }, idem(k))));
+  const made = await Promise.all(["a", "b", "c", "d", "e"].map((k, i) => send(w.token, "PUT", `${w.namespace}/issues/${k}`, { title: k, labels: i % 2 === 0 ? ["bug"] : ["other"] }, idem(k))));
   expect(made.map((m) => header(m, "x-indexed"))).toEqual(Array(5).fill("true"));
   const item = object({ items: array(object({ key: str })) });
   const walk = async (path: string, seen: readonly string[]): Promise<readonly string[]> => {
@@ -331,10 +331,10 @@ test("a label filter pages in both directions and returns exactly the labelled i
     const next = link.includes('rel="next"') ? some(new URL(link.slice(1, link.indexOf(">")))) : none;
     return next.t === "some" && keys.length < 10 ? walk(`${next.value.pathname}${next.value.search}`, keys) : keys;
   };
-  expect([...(await walk(`${w.ns}/issues?labels=bug&per_page=1&direction=asc`, []))].toSorted()).toEqual(["a", "c", "e"]);
-  expect([...(await walk(`${w.ns}/issues?labels=bug&per_page=2`, []))].toSorted()).toEqual(["a", "c", "e"]);
-  expect([...(await walk(`${w.ns}/issues?labels=bug&per_page=1&sort=updated`, []))].toSorted()).toEqual(["a", "c", "e"]);
-  expect(await walk(`${w.ns}/issues?labels=none-such`, [])).toEqual([]);
+  expect([...(await walk(`${w.namespace}/issues?labels=bug&per_page=1&direction=asc`, []))].toSorted()).toEqual(["a", "c", "e"]);
+  expect([...(await walk(`${w.namespace}/issues?labels=bug&per_page=2`, []))].toSorted()).toEqual(["a", "c", "e"]);
+  expect([...(await walk(`${w.namespace}/issues?labels=bug&per_page=1&sort=updated`, []))].toSorted()).toEqual(["a", "c", "e"]);
+  expect(await walk(`${w.namespace}/issues?labels=none-such`, [])).toEqual([]);
 });
 
 test("single-token revocations are bounded: past the bound a revocation is refused, never dropped", async () => {
@@ -352,7 +352,7 @@ test("single-token revocations are bounded: past the bound a revocation is refus
 
 test("the body survives writes that do not touch it, and an eviction", async () => {
   const w = await world("api-body");
-  const at = `${w.ns}/issues/a`;
+  const at = `${w.namespace}/issues/a`;
   await send(w.token, "PUT", at, { title: "a", body: "first" }, idem("a"));
   await send(w.token, "PATCH", at, { labels: ["bug"] }, idem("p1"));
   await send(w.token, "POST", `${at}/comments`, { body: "c" }, idem("c"));
@@ -374,17 +374,17 @@ test("a place is set at mint, shown on the token, inherited, and cannot be chang
   const ask = { acc: "placed", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 };
   const hinted = getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, location_hint: "weur" }), minted), unset);
   expect(hinted.location_hint).toBe("weur");
-  const ns = "/v1/namespaces/home";
-  expect((await call(hinted.token, "PUT", ns, none, idem("n"))).status).toBe(201);
-  const made = await send(hinted.token, "PUT", `${ns}/issues/a`, { title: "a", labels: ["bug"] }, idem("a"));
+  const namespace = "/v1/namespaces/home";
+  expect((await call(hinted.token, "PUT", namespace, none, idem("n"))).status).toBe(201);
+  const made = await send(hinted.token, "PUT", `${namespace}/issues/a`, { title: "a", labels: ["bug"] }, idem("a"));
   expect([made.status, header(made, "x-indexed")]).toEqual([201, "true"]);
   const keys = object({ items: array(object({ key: str })) });
-  expect(getOr(map(read(await get(hinted.token, `${ns}/issues?labels=bug`), keys), (b) => b.items.map((i) => i.key)), [])).toEqual(["a"]);
+  expect(getOr(map(read(await get(hinted.token, `${namespace}/issues?labels=bug`), keys), (b) => b.items.map((i) => i.key)), [])).toEqual(["a"]);
   // a hint is not part of an object's address: the same account without it sees the same data
-  expect((await get(await mint("placed"), `${ns}/issues/a`)).status).toBe(200);
+  expect((await get(await mint("placed"), `${namespace}/issues/a`)).status).toBe(200);
   // inherited; may be repeated; may not be changed
   const child = getOr(read(await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, location_hint: "weur" }), minted), unset);
-  expect([child.location_hint, (await get(child.token, `${ns}/issues/a`)).status]).toEqual(["weur", 200]);
+  expect([child.location_hint, (await get(child.token, `${namespace}/issues/a`)).status]).toEqual(["weur", 200]);
   expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, location_hint: "apac" })).status).toBe(403);
   expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, jurisdiction: "eu" })).status).toBe(403);
   // a jurisdiction is accepted at mint and shown; an unknown one is refused by name
@@ -395,23 +395,23 @@ test("a place is set at mint, shown on the token, inherited, and cannot be chang
 });
 
 test("a namespace says where its issues live: set at create, shown, fixed, and its issues are reached there", async () => {
-  const token = await mint("placed-ns");
-  const ns = "/v1/namespaces/west";
+  const token = await mint("placed-namespace");
+  const namespace = "/v1/namespaces/west";
   const shown = object({ jurisdiction: (u) => some(u), location_hint: (u) => some(u) });
-  const made = await send(token, "PUT", ns, { location_hint: "weur" }, idem("n"));
+  const made = await send(token, "PUT", namespace, { location_hint: "weur" }, idem("n"));
   expect([made.status, getOr(read(made, shown), { jurisdiction: "", location_hint: "" })]).toEqual([201, { jurisdiction: getOr(json("null"), ""), location_hint: "weur" }]);
   // the same key with the same body replays; with another place it is a different request
-  expect((await send(token, "PUT", ns, { location_hint: "weur" }, idem("n"))).status).toBe(200);
-  expect((await send(token, "PUT", ns, { location_hint: "apac" }, idem("n"))).status).toBe(422);
+  expect((await send(token, "PUT", namespace, { location_hint: "weur" }, idem("n"))).status).toBe(200);
+  expect((await send(token, "PUT", namespace, { location_hint: "apac" }, idem("n"))).status).toBe(422);
   // a place cannot be changed afterwards, and an unknown one is refused by name
-  expect((await send(token, "PATCH", ns, { location_hint: "apac" })).status).toBe(400);
+  expect((await send(token, "PATCH", namespace, { location_hint: "apac" })).status).toBe(400);
   expect((await send(token, "PUT", "/v1/namespaces/nowhere", { jurisdiction: "mars" }, idem("m"))).status).toBe(400);
   // issues in it are created, indexed, listed and read back
-  const first = await send(token, "PUT", `${ns}/issues/a`, { title: "a" }, idem("a"));
+  const first = await send(token, "PUT", `${namespace}/issues/a`, { title: "a" }, idem("a"));
   expect([first.status, header(first, "x-indexed")]).toEqual([201, "true"]);
   const keys = object({ items: array(object({ key: str })) });
-  expect(getOr(map(read(await get(token, `${ns}/issues`), keys), (b) => b.items.map((i) => i.key)), [])).toEqual(["a"]);
-  expect((await get(token, `${ns}/issues/a`)).status).toBe(200);
+  expect(getOr(map(read(await get(token, `${namespace}/issues`), keys), (b) => b.items.map((i) => i.key)), [])).toEqual(["a"]);
+  expect((await get(token, `${namespace}/issues/a`)).status).toBe(200);
   // a namespace made with no body lives where its account does; an issue in a namespace that does not exist says so
   expect((await call(token, "PUT", "/v1/namespaces/plain", none, idem("p"))).status).toBe(201);
   const missing = await get(token, "/v1/namespaces/never-made/issues/a");

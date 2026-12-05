@@ -25,10 +25,10 @@ const DDL = [
 
 // The identity table is shared with issues: for a namespace, `key` holds the normalized namespace name.
 const identityRow: Decoder<E.Identity> = (u) =>
-  map(object({ acc: str, ns: str, display_key: str, create_token: str, create_hash: str, creator: str, created_at: int })(u), (r) => ({
+  map(object({ acc: str, namespace: str, display_key: str, create_token: str, create_hash: str, creator: str, created_at: int })(u), (r) => ({
     acc: r.acc,
-    ns: r.ns,
-    id: r.ns,
+    namespace: r.namespace,
+    id: r.namespace,
     display: r.display_key,
     create_token: r.create_token,
     create_hash: r.create_hash,
@@ -36,7 +36,7 @@ const identityRow: Decoder<E.Identity> = (u) =>
     created_at: r.created_at,
   }));
 
-const nsRow = object({
+const namespaceRow = object({
   updated_at: int,
   archived: int,
   list_max_age: int,
@@ -49,21 +49,21 @@ const nsRow = object({
 });
 
 const kind: Kind = {
-  cls: "ns",
+  cls: "namespace",
   ddl: DDL,
-  selfName: (i) => andThen(names.acc(i.acc), (a) => map(names.ns(i.ns), (n) => names.nsName(a, n))),
+  selfName: (i) => andThen(names.acc(i.acc), (a) => map(names.namespace(i.namespace), (n) => names.namespaceName(a, n))),
   load: (sql, identity) =>
-    map(one(sql, nsRow, "SELECT * FROM namespace"), (r) => ({
+    map(one(sql, namespaceRow, "SELECT * FROM namespace"), (r) => ({
       t: "live",
       identity,
-      data: { t: "ns", archived: r.archived === 1, list_max_age: r.list_max_age, place: { jur: r.jurisdiction, loc: r.location_hint } },
+      data: { t: "namespace", archived: r.archived === 1, list_max_age: r.list_max_age, place: { jur: r.jurisdiction, loc: r.location_hint } },
       updated_at: r.updated_at,
       last_op: r.last_op,
       sync: { revision: r.revision, indexed_revision: r.indexed_revision, home: r.shard },
     })),
   save: (sql, l) => {
     switch (l.data.t) {
-      case "ns":
+      case "namespace":
         sql.exec(
           `INSERT OR REPLACE INTO namespace (one, updated_at, archived, list_max_age, jurisdiction, location_hint, revision, shard, indexed_revision, last_op)
            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -78,7 +78,7 @@ const kind: Kind = {
 
 export type CreateNamespace = Readonly<{
   acc: string;
-  ns: string;
+  namespace: string;
   display_name: string;
   create_token: string;
   hash: string;
@@ -107,13 +107,13 @@ export class NamespaceDO extends EntityDO {
   }
 
   create(i: CreateNamespace): Promise<EntityReply> {
-    const identity = { acc: i.acc, ns: i.ns, id: i.ns, display: i.display_name, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
+    const identity = { acc: i.acc, namespace: i.namespace, id: i.namespace, display: i.display_name, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
     const refusal = this.gate(this.createdWith(i.create_token, i.hash), false);
     return refusal.t === "some" ? Promise.resolve(this.refused(refusal.value)) : this.request({
       t: "create",
       address_ok: match(kind.selfName(identity), { some: (name) => this.isSelf(name), none: () => false }),
       identity,
-      data: { t: "ns", archived: false, list_max_age: 0, place: i.place },
+      data: { t: "namespace", archived: false, list_max_age: 0, place: i.place },
       shards: i.shards,
     });
   }
@@ -126,7 +126,7 @@ export class NamespaceDO extends EntityDO {
     const seen = this.seen(i.op, i.hash);
     return seen === "different"
       ? Promise.resolve(this.refused("key_reused"))
-      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: { t: "ns", archived: i.archived, list_max_age: i.list_max_age }, shards: i.shards });
+      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: { t: "namespace", archived: i.archived, list_max_age: i.list_max_age }, shards: i.shards });
   }
 
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.

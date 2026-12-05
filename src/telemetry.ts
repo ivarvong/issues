@@ -18,11 +18,11 @@ export const touchCounts = (touched: Touched): Attrs => {
   const count = (cls: string): number => touched.filter((t) => t.cls === cls && t.via === "direct").length;
   return {
     "touch.issue": count("issue"),
-    "touch.ns": count("ns"),
+    "touch.namespace": count("namespace"),
     "touch.shard": count("shard"),
     "touch.config": count("config"),
     // Precomputed: the query builder cannot add two keys.
-    "touch.entities": count("issue") + count("ns"),
+    "touch.entities": count("issue") + count("namespace"),
     "touch.total": touched.filter((t) => t.via === "direct").length,
     // Calls made because a cached config read missed. Not touches of the request path (see the ledger).
     "config.miss": touched.filter((t) => t.via === "cache_miss").length,

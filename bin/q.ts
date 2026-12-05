@@ -47,13 +47,13 @@ const run = (filters: readonly Filter[], calculations: readonly Calc[], groupBy:
 const total = (m: ReadonlyMap<string, number>): number => [...m.values()].reduce((a, b) => a + b, 0);
 const one = (m: ReadonlyMap<string, number>, alias: string): number => getOr(head([...m].filter(([k]) => k.startsWith(alias)).map(([, v]) => v)), 0);
 
-const WRITES = ["issue.create", "issue.patch", "comment.add", "comment.edit", "comment.remove", "ns.create", "ns.patch"];
+const WRITES = ["issue.create", "issue.patch", "comment.add", "comment.edit", "comment.remove", "namespace.create", "namespace.patch"];
 const ISSUE_PATHS = ["issue.create", "issue.get", "issue.patch", "issue.list", "comment.add", "comment.edit", "comment.remove", "comment.list"];
 
 const zero: readonly (readonly [string, readonly Filter[]])[] = [
-  ["reads touch no shard", [f("op", "in", "issue.get,ns.get"), f("touch.shard", "gt", 0)]],
+  ["reads touch no shard", [f("op", "in", "issue.get,namespace.get"), f("touch.shard", "gt", 0)]],
   ["no issue path calls config directly", [f("op", "in", ISSUE_PATHS.join(",")), f("touch.config", "gt", 0)]],
-  ["no issue path calls a namespace object directly", [f("op", "in", ISSUE_PATHS.join(",")), f("touch.ns", "gt", 0)]],
+  ["no issue path calls a namespace object directly", [f("op", "in", ISSUE_PATHS.join(",")), f("touch.namespace", "gt", 0)]],
   ["a successful write touches one entity", [f("op", "in", WRITES.join(",")), f("outcome", "eq", "ok"), f("touch.entities", "neq", 1)]],
   ["a write touches at most one shard", [f("op", "in", "issue.create,issue.patch"), f("touch.shard", "gt", 1)]],
   // A 500 is a bug, always. The only 5xx the service may answer is a bounded 503.
@@ -108,7 +108,7 @@ const lag = run([has("index_lag_ms")], [
   { operator: "p99", alias: "p99", key: "index_lag_ms", keyType: "number" },
   { operator: "max", alias: "max", key: "index_lag_ms", keyType: "number" },
 ], []);
-const unindexed = total(run([f("indexed", "eq", false), f("op", "in", "issue.create,issue.patch,ns.create,ns.patch")], [count], []));
+const unindexed = total(run([f("indexed", "eq", false), f("op", "in", "issue.create,issue.patch,namespace.create,namespace.patch")], [count], []));
 const misses = total(run([f("config.miss", "gt", 0)], [count], []));
 const lists = total(run([f("op", "eq", "issue.list")], [count], []));
 const fanouts = run([has("shards.read")], [

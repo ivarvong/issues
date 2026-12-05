@@ -15,7 +15,7 @@ test("names: validate first, then fold; reserved and non-ASCII characters are re
   expect(names.key("Fix-Login")).toEqual(some("fix-login"));
   expect(names.key("FIX-LOGIN")).toEqual(names.key("fix-login"));
   expect(["a/b", "a#1", "a:b", "ａ", "é", "", "x".repeat(129)].map(names.key)).toEqual(Array(7).fill(none));
-  expect(names.ns("x".repeat(65))).toEqual(none);
+  expect(names.namespace("x".repeat(65))).toEqual(none);
   expect(names.parseShard("idx:acme/main#12")).toEqual(some({ pool: "idx:acme/main", n: 12 }));
 });
 
@@ -127,8 +127,8 @@ test("cursor round-trips; garbage decodes to none", () => {
 test("index retries are bounded without a counter: waits grow with the change's age and stop at the horizon", () => {
   const live = (updated_at: number): E.Live => ({
     t: "live",
-    identity: { acc: "a", ns: "n", id: "k", display: "k", create_token: "t", create_hash: "", creator: "u", created_at: 0 },
-    data: { t: "ns", archived: false, list_max_age: 0, place: T.ANYWHERE },
+    identity: { acc: "a", namespace: "n", id: "k", display: "k", create_token: "t", create_hash: "", creator: "u", created_at: 0 },
+    data: { t: "namespace", archived: false, list_max_age: 0, place: T.ANYWHERE },
     updated_at,
     last_op: "t",
     sync: { revision: 1, indexed_revision: 0, home: none },

@@ -66,9 +66,9 @@ export const within = (ms: number): DurableObjectNamespaceGetDurableObjectOption
 // part of every address: the same name in another jurisdiction is another object. The location hint counts
 // only the first time an object is reached, which is when it is created.
 type Class = Rpc.DurableObjectBranded;
-export const spaceOf = <T extends Class>(ns: DurableObjectNamespace<T>, place: Place): DurableObjectNamespace<T> => (place.jur === "" ? ns : ns.jurisdiction(place.jur));
-export const stubOf = <T extends Class>(ns: DurableObjectNamespace<T>, place: Place, name: string, ms: number): DurableObjectStub<T> =>
-  spaceOf(ns, place).getByName(name, { ...within(ms), ...(place.loc === "" ? {} : { locationHint: place.loc }) });
+export const spaceOf = <T extends Class>(namespace: DurableObjectNamespace<T>, place: Place): DurableObjectNamespace<T> => (place.jur === "" ? namespace : namespace.jurisdiction(place.jur));
+export const stubOf = <T extends Class>(namespace: DurableObjectNamespace<T>, place: Place, name: string, ms: number): DurableObjectStub<T> =>
+  spaceOf(namespace, place).getByName(name, { ...within(ms), ...(place.loc === "" ? {} : { locationHint: place.loc }) });
 // An object's own place: the jurisdiction of its id. Every object it calls is in the same one. It passes no
 // hint: an object it creates is placed near itself.
 export const placeOf = (id: DurableObjectId): Place => {

@@ -11,7 +11,7 @@ import { TEST_MAGIC_TOKEN } from "./fixtures.ts";
 export type Got = Readonly<{ status: number; body: Option<unknown>; headers: Headers; touched: Option<Touched> }>;
 type Headers_ = Readonly<Record<string, string>>;
 
-const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "ns", "shard", "config"]), name: str, via: oneOf(["direct", "cache_miss"]) }));
+const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "namespace", "shard", "config"]), name: str, via: oneOf(["direct", "cache_miss"]) }));
 
 export const call = async (token: string, method: string, path: string, body: Option<unknown>, headers: Headers_): Promise<Got> => {
   const init = { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers } };
@@ -37,13 +37,13 @@ export const mint = async (acc: string): Promise<string> =>
 export const narrow = async (token: string, scope: string, act: readonly string[]): Promise<string> =>
   tokenOf(await send(token, "POST", "/v1/tokens", { scope, act, ttl_seconds: 60 }));
 
-export type World = Readonly<{ token: string; name: string; ns: string }>;
+export type World = Readonly<{ token: string; name: string; namespace: string }>;
 // A token and a fresh namespace. Each test names its own, so tests do not depend on each other.
 export const world = async (name: string): Promise<World> => {
   const token = await mint("acme");
-  const ns = `/v1/namespaces/${name}`;
-  await call(token, "PUT", ns, none, { "idempotency-key": name });
-  return { token, name, ns };
+  const namespace = `/v1/namespaces/${name}`;
+  await call(token, "PUT", namespace, none, { "idempotency-key": name });
+  return { token, name, namespace };
 };
 
 export const idem = (key: string): Headers_ => ({ "idempotency-key": key });

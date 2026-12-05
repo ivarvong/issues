@@ -2,23 +2,23 @@
 // Names are validated and folded here, by core/names.ts, before anything is addressed.
 import { intOf } from "../core/decode.ts";
 import * as names from "../core/names.ts";
-import type { Key, Ns, Resource } from "../core/names.ts";
+import type { Key, Namespace, Resource } from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, head, lookup, map, none, some, somes } from "../core/option.ts";
 import type { Action } from "../core/token.ts";
 
-type IssueRef = Readonly<{ ns: Ns; key: Key; display_key: string }>;
+type IssueRef = Readonly<{ namespace: Namespace; key: Key; display_key: string }>;
 
 export type Route =
   | Readonly<{ t: "token_mint" }>
   | Readonly<{ t: "token_revoke" }>
-  | Readonly<{ t: "ns_list" }>
-  | Readonly<{ t: "ns_create"; ns: Ns; display_name: string }>
-  | Readonly<{ t: "ns_get"; ns: Ns }>
-  | Readonly<{ t: "ns_patch"; ns: Ns }>
-  | Readonly<{ t: "ns_audit"; ns: Ns }>
-  | Readonly<{ t: "issue_list"; ns: Ns }>
-  | Readonly<{ t: "issue_post"; ns: Ns }>
+  | Readonly<{ t: "namespace_list" }>
+  | Readonly<{ t: "namespace_create"; namespace: Namespace; display_name: string }>
+  | Readonly<{ t: "namespace_get"; namespace: Namespace }>
+  | Readonly<{ t: "namespace_patch"; namespace: Namespace }>
+  | Readonly<{ t: "namespace_audit"; namespace: Namespace }>
+  | Readonly<{ t: "issue_list"; namespace: Namespace }>
+  | Readonly<{ t: "issue_post"; namespace: Namespace }>
   | (Readonly<{ t: "issue_put" }> & IssueRef)
   | (Readonly<{ t: "issue_get" }> & IssueRef)
   | (Readonly<{ t: "issue_patch" }> & IssueRef)
@@ -32,23 +32,23 @@ export type Route =
 
 type Vars = Readonly<Record<string, string>>;
 const v = (vars: Vars, k: string): string => getOr(lookup(vars, k), "");
-const inNs = (vars: Vars, make: (ns: Ns) => Route): Option<Route> => map(names.ns(v(vars, "ns")), make);
+const inNamespace = (vars: Vars, make: (namespace: Namespace) => Route): Option<Route> => map(names.namespace(v(vars, "namespace")), make);
 const onIssue = (vars: Vars, make: (ref: IssueRef) => Route): Option<Route> =>
-  andThen(names.ns(v(vars, "ns")), (ns) => map(names.key(v(vars, "key")), (key) => make({ ns, key, display_key: v(vars, "key") })));
+  andThen(names.namespace(v(vars, "namespace")), (namespace) => map(names.key(v(vars, "key")), (key) => make({ namespace, key, display_key: v(vars, "key") })));
 const onComment = (vars: Vars, make: (ref: IssueRef, seq: number) => Route): Option<Route> =>
   andThen(intOf(v(vars, "seq")), (seq) => onIssue(vars, (ref) => make(ref, seq)));
 
-const ISSUE = "/v1/namespaces/:ns/issues/:key";
+const ISSUE = "/v1/namespaces/:namespace/issues/:key";
 const table: readonly Readonly<{ method: string; pattern: string; make: (vars: Vars) => Option<Route> }>[] = [
   { method: "POST", pattern: "/v1/tokens", make: () => some({ t: "token_mint" }) },
   { method: "POST", pattern: "/v1/tokens/revoke", make: () => some({ t: "token_revoke" }) },
-  { method: "GET", pattern: "/v1/namespaces", make: () => some({ t: "ns_list" }) },
-  { method: "PUT", pattern: "/v1/namespaces/:ns", make: (x) => inNs(x, (ns) => ({ t: "ns_create", ns, display_name: v(x, "ns") })) },
-  { method: "GET", pattern: "/v1/namespaces/:ns", make: (x) => inNs(x, (ns) => ({ t: "ns_get", ns })) },
-  { method: "PATCH", pattern: "/v1/namespaces/:ns", make: (x) => inNs(x, (ns) => ({ t: "ns_patch", ns })) },
-  { method: "GET", pattern: "/v1/namespaces/:ns/audit", make: (x) => inNs(x, (ns) => ({ t: "ns_audit", ns })) },
-  { method: "GET", pattern: "/v1/namespaces/:ns/issues", make: (x) => inNs(x, (ns) => ({ t: "issue_list", ns })) },
-  { method: "POST", pattern: "/v1/namespaces/:ns/issues", make: (x) => inNs(x, (ns) => ({ t: "issue_post", ns })) },
+  { method: "GET", pattern: "/v1/namespaces", make: () => some({ t: "namespace_list" }) },
+  { method: "PUT", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_create", namespace, display_name: v(x, "namespace") })) },
+  { method: "GET", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_get", namespace })) },
+  { method: "PATCH", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_patch", namespace })) },
+  { method: "GET", pattern: "/v1/namespaces/:namespace/audit", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_audit", namespace })) },
+  { method: "GET", pattern: "/v1/namespaces/:namespace/issues", make: (x) => inNamespace(x, (namespace) => ({ t: "issue_list", namespace })) },
+  { method: "POST", pattern: "/v1/namespaces/:namespace/issues", make: (x) => inNamespace(x, (namespace) => ({ t: "issue_post", namespace })) },
   { method: "PUT", pattern: ISSUE, make: (x) => onIssue(x, (ref) => ({ t: "issue_put", ...ref })) },
   { method: "GET", pattern: ISSUE, make: (x) => onIssue(x, (ref) => ({ t: "issue_get", ...ref })) },
   { method: "PATCH", pattern: ISSUE, make: (x) => onIssue(x, (ref) => ({ t: "issue_patch", ...ref })) },
@@ -87,11 +87,11 @@ export type Op =
   | "comment.remove"
   | "comment.list"
   | "issue.list"
-  | "ns.create"
-  | "ns.get"
-  | "ns.patch"
-  | "ns.list"
-  | "ns.audit"
+  | "namespace.create"
+  | "namespace.get"
+  | "namespace.patch"
+  | "namespace.list"
+  | "namespace.audit"
   | "token.mint"
   | "token.revoke"
   | "none";
@@ -106,34 +106,34 @@ export const need = (r: Route): Need => {
       return { op: "token.mint", action: "mint", resource: account };
     case "token_revoke":
       return { op: "token.revoke", action: "admin", resource: account };
-    case "ns_list":
-      return { op: "ns.list", action: "read", resource: account };
-    case "ns_create":
-      return { op: "ns.create", action: "admin", resource: { t: "ns", ns: r.ns } };
-    case "ns_get":
-      return { op: "ns.get", action: "read", resource: { t: "ns", ns: r.ns } };
-    case "ns_patch":
-      return { op: "ns.patch", action: "admin", resource: { t: "ns", ns: r.ns } };
-    case "ns_audit":
-      return { op: "ns.audit", action: "admin", resource: { t: "ns", ns: r.ns } };
+    case "namespace_list":
+      return { op: "namespace.list", action: "read", resource: account };
+    case "namespace_create":
+      return { op: "namespace.create", action: "admin", resource: { t: "namespace", namespace: r.namespace } };
+    case "namespace_get":
+      return { op: "namespace.get", action: "read", resource: { t: "namespace", namespace: r.namespace } };
+    case "namespace_patch":
+      return { op: "namespace.patch", action: "admin", resource: { t: "namespace", namespace: r.namespace } };
+    case "namespace_audit":
+      return { op: "namespace.audit", action: "admin", resource: { t: "namespace", namespace: r.namespace } };
     case "issue_list":
-      return { op: "issue.list", action: "read", resource: { t: "ns", ns: r.ns } };
+      return { op: "issue.list", action: "read", resource: { t: "namespace", namespace: r.namespace } };
     case "issue_post":
-      return { op: "issue.create", action: "write", resource: { t: "ns", ns: r.ns } };
+      return { op: "issue.create", action: "write", resource: { t: "namespace", namespace: r.namespace } };
     case "issue_put":
-      return { op: "issue.create", action: "write", resource: { t: "issue", ns: r.ns, key: r.key } };
+      return { op: "issue.create", action: "write", resource: { t: "issue", namespace: r.namespace, key: r.key } };
     case "issue_get":
-      return { op: "issue.get", action: "read", resource: { t: "issue", ns: r.ns, key: r.key } };
+      return { op: "issue.get", action: "read", resource: { t: "issue", namespace: r.namespace, key: r.key } };
     case "issue_patch":
-      return { op: "issue.patch", action: "write", resource: { t: "issue", ns: r.ns, key: r.key } };
+      return { op: "issue.patch", action: "write", resource: { t: "issue", namespace: r.namespace, key: r.key } };
     case "comment_list":
-      return { op: "comment.list", action: "read", resource: { t: "issue", ns: r.ns, key: r.key } };
+      return { op: "comment.list", action: "read", resource: { t: "issue", namespace: r.namespace, key: r.key } };
     case "comment_add":
-      return { op: "comment.add", action: "write", resource: { t: "issue", ns: r.ns, key: r.key } };
+      return { op: "comment.add", action: "write", resource: { t: "issue", namespace: r.namespace, key: r.key } };
     case "comment_edit":
-      return { op: "comment.edit", action: "write", resource: { t: "issue", ns: r.ns, key: r.key } };
+      return { op: "comment.edit", action: "write", resource: { t: "issue", namespace: r.namespace, key: r.key } };
     case "comment_remove":
-      return { op: "comment.remove", action: "write", resource: { t: "issue", ns: r.ns, key: r.key } };
+      return { op: "comment.remove", action: "write", resource: { t: "issue", namespace: r.namespace, key: r.key } };
     case "invalid_name":
     case "wrong_method":
     case "unknown":

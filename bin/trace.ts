@@ -1,7 +1,7 @@
 // One production request, drawn as a waterfall from its Workers Observability trace.
 //
 //   node bin/trace.ts <trace-id>...                      render each trace to evidence/img/<op>-<status>-<trace8>.png
-//   node bin/trace.ts --op issue.create [--ns <ns>]      render the latest request with that op (and namespace)
+//   node bin/trace.ts --op issue.create [--namespace <namespace>]      render the latest request with that op (and namespace)
 //   options: --name <file-stem>  --theme pro-dark|pro-slate  --minutes <look-back, default 360>  --dump
 //
 // Every mark comes from a span or log line of the trace: nothing is drawn that the trace does not contain.
@@ -22,7 +22,7 @@ registerFonts(interRegular, interSemibold);
 // ---- arguments -----------------------------------------------------------------------------------------
 const argv = process.argv.slice(2);
 const flag = (name: string): Option<string> => andThen(find(argv.map((a, i) => [a, i] as const), ([a]) => a === `--${name}`), ([, i]) => option(argv[i + 1]));
-const FLAGS = ["name", "theme", "minutes", "op", "ns"];
+const FLAGS = ["name", "theme", "minutes", "op", "namespace"];
 const ids = argv.filter((a, i) => !a.startsWith("--") && !FLAGS.some((f) => argv[i - 1] === `--${f}`));
 const theme = getOr(flag("theme"), "pro-dark");
 const to = Date.now();
@@ -269,7 +269,7 @@ const render = (primary: string): boolean => {
 
       const top = 1 - 0.3 / (1.75 + 0.36 * n);
       const line = 0.27 / (1.75 + 0.36 * n);
-      const touch = ["issue", "ns", "shard", "config"].flatMap((k) => match(number(g, `source.touch.${k}`), { some: (v) => [`${k} ${v}`], none: () => [] }));
+      const touch = ["issue", "namespace", "shard", "config"].flatMap((k) => match(number(g, `source.touch.${k}`), { some: (v) => [`${k} ${v}`], none: () => [] }));
       const facts = [
         op,
         text(g, "source.outcome"),
@@ -306,13 +306,13 @@ const render = (primary: string): boolean => {
 // ---- main ----------------------------------------------------------------------------------------------
 const latest = (op: string): readonly string[] => {
   const base = [eq("$metadata.service", "issues"), eq("$metadata.type", "span"), eq("op", op)];
-  const hits = query([...base, ...match(flag("ns"), { some: (ns) => [eq("ns", ns)], none: () => [] })]);
+  const hits = query([...base, ...match(flag("namespace"), { some: (namespace) => [eq("namespace", namespace)], none: () => [] })]);
   const newest = last(hits.toSorted((a, b) => getOr(number(a, "$metadata.startTime"), 0) - getOr(number(b, "$metadata.startTime"), 0)));
   return match(newest, { some: (e) => [text(e, "$metadata.traceId")], none: () => [] });
 };
 
 const wanted = [...ids, ...match(flag("op"), { some: latest, none: () => [] })];
 const done = wanted.map(render);
-(wanted.length === 0 ? ["usage: node bin/trace.ts <trace-id>... | --op <op> [--ns <ns>]  [--name <stem>] [--theme pro-dark|pro-slate] [--minutes <n>] [--dump]"] : []).forEach((u) => console.error(u));
+(wanted.length === 0 ? ["usage: node bin/trace.ts <trace-id>... | --op <op> [--namespace <namespace>]  [--name <stem>] [--theme pro-dark|pro-slate] [--minutes <n>] [--dump]"] : []).forEach((u) => console.error(u));
 (failed > 0 ? [`${failed} telemetry queries failed or returned a full page: the picture may be incomplete`] : []).forEach((m) => console.error(m));
 process.exitCode = wanted.length > 0 && done.every(Boolean) && failed === 0 ? 0 : 1;

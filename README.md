@@ -10,7 +10,7 @@ https://issues.ivar.workers.dev
 B=https://issues.ivar.workers.dev
 H="Authorization: Bearer $ISSUES_TOKEN"     # see "Tokens" for how to get one
 
-curl -X PUT   "$B/v1/namespaces/backend" -H "$H" -H "Idempotency-Key: ns-backend"
+curl -X PUT   "$B/v1/namespaces/backend" -H "$H" -H "Idempotency-Key: namespace-backend"
 curl -X PUT   "$B/v1/namespaces/backend/issues/fix-login" -H "$H" -H "Idempotency-Key: $(uuidgen)" \
      -d '{"title":"Fix login","labels":["bug"]}'
 curl          "$B/v1/namespaces/backend/issues/fix-login" -H "$H"
@@ -58,15 +58,15 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 
 | Method and path | Action needed | `Idempotency-Key` | Does |
 |---|---|---|---|
-| `PUT /v1/namespaces/{ns}` | `admin` | required | Create a namespace. No body |
-| `GET /v1/namespaces/{ns}` | `read` | | Read a namespace |
-| `PATCH /v1/namespaces/{ns}` | `admin` | optional | Archive, un-archive, set list freshness |
+| `PUT /v1/namespaces/{namespace}` | `admin` | required | Create a namespace. Optional body: where its data lives |
+| `GET /v1/namespaces/{namespace}` | `read` | | Read a namespace |
+| `PATCH /v1/namespaces/{namespace}` | `admin` | optional | Archive, un-archive, set list freshness |
 | `GET /v1/namespaces` | `read` on scope `*` | | List namespaces |
-| `PUT /v1/namespaces/{ns}/issues/{key}` | `write` | required | Create an issue under your key |
-| `POST /v1/namespaces/{ns}/issues` | `write` | required | Create an issue under a generated UUID |
-| `GET /v1/namespaces/{ns}/issues/{key}` | `read` | | Read an issue |
-| `PATCH /v1/namespaces/{ns}/issues/{key}` | `write` | optional | Change an issue |
-| `GET /v1/namespaces/{ns}/issues` | `read` | | List issues |
+| `PUT /v1/namespaces/{namespace}/issues/{key}` | `write` | required | Create an issue under your key |
+| `POST /v1/namespaces/{namespace}/issues` | `write` | required | Create an issue under a generated UUID |
+| `GET /v1/namespaces/{namespace}/issues/{key}` | `read` | | Read an issue |
+| `PATCH /v1/namespaces/{namespace}/issues/{key}` | `write` | optional | Change an issue |
+| `GET /v1/namespaces/{namespace}/issues` | `read` | | List issues |
 | `POST .../issues/{key}/comments` | `write` | optional | Add a comment |
 | `GET .../issues/{key}/comments` | `read` | | List comments |
 | `PATCH .../issues/{key}/comments/{seq}` | `write` | | Edit a comment |
@@ -268,7 +268,7 @@ An item is the issue without its `body`.
 
 ```
 PUT /v1/namespaces/Docs
-Idempotency-Key: ns-1
+Idempotency-Key: namespace-1
 
 201
 ETag: "1"
@@ -278,7 +278,7 @@ X-Read-Token: <32 hex>
  "created_at":"2026-12-05T19:07:36.473Z","updated_at":"2026-12-05T19:07:36.473Z","revision":1}
 ```
 
-`PATCH /v1/namespaces/{ns}` takes either or both of:
+`PATCH /v1/namespaces/{namespace}` takes either or both of:
 
 | Field | Rule | Effect |
 |---|---|---|
@@ -321,7 +321,7 @@ Cache-Control: no-store
 
 | Field | Rule |
 |---|---|
-| `scope` | required. `*` (the whole account), `{ns}` (one namespace) or `{ns}/{key}` (one issue), in lower case |
+| `scope` | required. `*` (the whole account), `{namespace}` (one namespace) or `{namespace}/{key}` (one issue), in lower case |
 | `act` | required. A non-empty list from `read`, `write`, `admin`, `mint` |
 | `ttl_seconds` | required. 1 to 7,776,000 (90 days). There is no default |
 | `jurisdiction` | optional, operator token only. `eu`, `us` or `fedramp`. See [Data location](#data-location) |
@@ -460,7 +460,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 - **To change an issue based on what it says:** `GET`, then `PATCH` with `If-Match` set to its `ETag`. On `412`, start again from the `GET`.
 - **Before listing what you just wrote,** send the last write's `X-Read-Token`. If any write answered `X-Indexed: false`, `GET` that issue once first.
 - **Read the `message` of a `400`.** It names what to fix, and lists the names the endpoint accepts.
-- **A `404` on an issue does not tell you the namespace exists.** `GET /v1/namespaces/{ns}` does.
+- **A `404` on an issue does not tell you the namespace exists.** `GET /v1/namespaces/{namespace}` does.
 - **Size of a namespace:** `per_page=0`. Exact counts: page through.
 - **Search is exact-match filters** (`state`, `labels`, `assignee`, `creator`, `since`). There is no text search.
 

@@ -6,7 +6,7 @@ import { andThen, getOr, map, option } from "../src/core/option.ts";
 const base = getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787");
 const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
 const given = getOr(option(process.argv[2]), "");
-const ns = given === "" || given === "-" ? `audit-${Date.now().toString(36)}` : given;
+const namespace = given === "" || given === "-" ? `audit-${Date.now().toString(36)}` : given;
 const fill = Number(getOr(option(process.argv[3]), "0"));
 const width = Number(getOr(option(process.argv[4]), "50"));
 
@@ -15,7 +15,7 @@ const call = (token: string, method: string, path: string, body: string, headers
 
 const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ acc: "smoke", scope: "*", act: ["read", "write", "admin"], ttl_seconds: 3600 }), {});
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
-await call(token, "PUT", `/v1/namespaces/${ns}`, "", { "idempotency-key": ns });
+await call(token, "PUT", `/v1/namespaces/${namespace}`, "", { "idempotency-key": namespace });
 
 // ---- fill: `width` workers, each creating its share one after another ---------------------------
 type Tally = Readonly<{ created: number; indexed: number; failed: number; ms: readonly number[] }>;
@@ -24,7 +24,7 @@ const worker = async (w: number): Promise<Tally> => {
   return mine.reduce<Promise<Tally>>(async (acc, i) => {
     const t = await acc;
     const started = performance.now();
-    const res = await call(token, "PUT", `/v1/namespaces/${ns}/issues/i-${i}`, JSON.stringify({ title: `issue ${i}`, labels: [`l${i % 5}`] }), { "idempotency-key": `i-${i}` });
+    const res = await call(token, "PUT", `/v1/namespaces/${namespace}/issues/i-${i}`, JSON.stringify({ title: `issue ${i}`, labels: [`l${i % 5}`] }), { "idempotency-key": `i-${i}` });
     await res.text();
     const ok = res.status === 201 || res.status === 200;
     return {
@@ -43,8 +43,8 @@ const sum = (f: (t: Tally) => number): number => tallies.reduce((a, t) => a + f(
 const secs = (performance.now() - began) / 1000;
 console.log(
   fill > 0
-    ? `filled ${ns}: ${sum((t) => t.created)} created, ${sum((t) => t.indexed)} indexed at return, ${sum((t) => t.failed)} failed, ${Math.round(fill / secs)}/s, p50 ${pct(0.5)} ms, p99 ${pct(0.99)} ms`
-    : `auditing ${ns}`,
+    ? `filled ${namespace}: ${sum((t) => t.created)} created, ${sum((t) => t.indexed)} indexed at return, ${sum((t) => t.failed)} failed, ${Math.round(fill / secs)}/s, p50 ${pct(0.5)} ms, p99 ${pct(0.99)} ms`
+    : `auditing ${namespace}`,
 );
 
 // ---- audit: page through every shard --------------------------------------------------------------
@@ -60,7 +60,7 @@ const page = object({
 });
 type Total = Readonly<{ checked: number; ok: number; unreachable: number; mismatches: number; pages: number; shards: number; errors: number }>;
 const walk = async (shard: number, after: string, total: Total): Promise<Total> => {
-  const res = await call(token, "GET", `/v1/namespaces/${ns}/audit?shard=${shard}${after === "" ? "" : `&after=${encodeURIComponent(after)}`}`, "", {});
+  const res = await call(token, "GET", `/v1/namespaces/${namespace}/audit?shard=${shard}${after === "" ? "" : `&after=${encodeURIComponent(after)}`}`, "", {});
   const got = andThen(json(await res.text()), page);
   const lines =
     got.t === "some"
@@ -84,6 +84,6 @@ const walk = async (shard: number, after: string, total: Total): Promise<Total> 
 const started = performance.now();
 const total = await walk(0, "", { checked: 0, ok: 0, unreachable: 0, mismatches: 0, pages: 0, shards: 0, errors: 0 });
 console.log(
-  `audit ${ns}: ${total.shards} shards, ${total.pages} pages, ${total.checked} rows checked, ${total.ok} ok, ${total.unreachable} unreachable, ${total.mismatches} mismatches, ${total.errors} errors, ${Math.round((performance.now() - started) / 100) / 10} s`,
+  `audit ${namespace}: ${total.shards} shards, ${total.pages} pages, ${total.checked} rows checked, ${total.ok} ok, ${total.unreachable} unreachable, ${total.mismatches} mismatches, ${total.errors} errors, ${Math.round((performance.now() - started) / 100) / 10} s`,
 );
 process.exitCode = total.mismatches === 0 && total.errors === 0 && total.unreachable === 0 && (fill === 0 || total.checked >= fill - sum((t) => t.failed)) ? 0 : 1;
