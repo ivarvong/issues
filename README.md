@@ -92,7 +92,7 @@ Use a fresh key (1 to 128 characters, a UUID is ideal) for each logical write, a
 | Patch an issue or namespace | `200` and the thing as it is now. Nothing changes | for 24 hours (and at most its 1,024 most recent patches) |
 
 - A key belongs to the thing it was sent to. The same key on two issues is two writes.
-- A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request. Bodies are compared as JSON values, so key order and spacing do not matter; `{"labels":["a","b"]}` and `{"labels":["b","a"]}` are different bodies.
+- A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request. That includes a patch sent with the key the issue was created with. Comments have their own keys: a comment add may reuse a create or patch key. Bodies are compared as JSON values, so key order and spacing do not matter; `{"labels":["a","b"]}` and `{"labels":["b","a"]}` are different bodies.
 - A patch that changes nothing still uses up its key.
 - A write that the service had to send twice internally can answer `200` where you expected `201`. The write happened once, and the body is the thing as it is.
 - A retry of a write that succeeded is answered the same way after the namespace is archived.
@@ -108,7 +108,7 @@ Use a fresh key (1 to 128 characters, a UUID is ideal) for each logical write, a
 
 Every issue and namespace has a `revision` that goes up by one on each change, and its `ETag` is that revision. `If-Match: "<revision>"` on a `PATCH` applies the change only if nothing else has changed it since; otherwise `412 precondition_failed`, and you read again and retry. Without `If-Match`, or with `If-Match: *`, the last write wins. `"3"`, `W/"3"` and `3` are all accepted.
 
-A create takes no `If-Match`: there is nothing yet to match, so it is a `400`. Use `Idempotency-Key` to make a create safe to retry.
+A create of an issue or a namespace takes no `If-Match`: there is nothing yet to match, so it is a `400`. `If-None-Match: *` on a create is accepted and adds nothing: a create never overwrites. Use `Idempotency-Key` to make a create safe to retry.
 
 ### Seeing your own write: `X-Indexed` and `X-Read-Token`
 
@@ -332,7 +332,7 @@ Cache-Control: no-store
 | `ttl_seconds` | required. 1 to 7,776,000 (90 days). There is no default |
 | `jurisdiction` | optional, operator token only. `eu`, `us` or `fedramp`. See [Data location](#data-location) |
 | `location_hint` | optional, operator token only. `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me` |
-| `account` | only with an operator token, where it is required: the account to mint for |
+| `account` | required with an operator token: the account to mint for. With any other token it may be left out, or must be that token's own account |
 
 - Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`.
 - The namespace or issue named by the scope need not exist yet.
@@ -390,7 +390,7 @@ POST /v1/tokens/revoke   {"before":1796490000}                      every token 
 {"revoked_before":0,"revoked":1}
 ```
 
-- `token_id` is the UUID returned at mint and `expires_at` that token's own. `before` is in **seconds** and cannot be later than now: a time in milliseconds, or in the future, is a `400`, because it would also revoke tokens not yet minted.
+- `token_id` is the UUID returned at mint and `expires_at` that token's own. `token_id` may be in upper or lower case. `before` is in **seconds**. A time in milliseconds, or more than 60 seconds ahead, is a `400`. A time slightly ahead (a fast clock) is taken as now, so it never revokes tokens minted after the call.
 - The answer is the account's revocation state after the call: the `before` mark in force, and how many single tokens are revoked. It does not say whether the `token_id` named a real token.
 - **A revocation is in force everywhere within about 10 seconds.** Until then the token may be refused on one request and accepted on the next.
 - **Revoking a token revokes every token minted from it,** and from those, at any depth. A token can be at most 8 generations from an operator-minted one; a mint past that is `403`.

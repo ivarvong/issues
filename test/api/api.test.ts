@@ -487,3 +487,23 @@ test("a filter value of a single dash is a value, not 'unset'", async () => {
   const put = await send(w.token, "PATCH", `${w.namespace}/issues/dashed`, { state: "open" });
   expect(keysOf(await get(w.token, `${w.namespace}/issues?labels=-`, { "x-read-token": header(put, "x-read-token") }))).toEqual(["dashed"]);
 });
+
+test("round-4 contract gaps: upper-case revoke, a near-future mark, the create key on a patch, If-Match on a namespace create, non-text parameters", async () => {
+  const w = await world("round4");
+  const minted = await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 60 });
+  const victim = getOr(map(read(minted, object({ token: str, token_id: str, expires_at: int })), (b) => b), { token: "", token_id: "", expires_at: 0 });
+  const revoked = await send(w.token, "POST", "/v1/tokens/revoke", { token_id: victim.token_id.toUpperCase(), expires_at: victim.expires_at });
+  expect([revoked.status, (await get(victim.token, "/v1/namespaces")).status]).toEqual([200, 401]);
+
+  const ahead = await send(w.token, "POST", "/v1/tokens/revoke", { before: Math.floor(Date.now() / 1000) + 30 });
+  const mark = getOr(map(read(ahead, object({ revoked_before: int })), (b) => b.revoked_before), -1);
+  expect([ahead.status, mark <= Math.floor(Date.now() / 1000)]).toEqual([200, true]);
+
+  const fresh = await mint("acme-round4");
+  await call(fresh, "PUT", "/v1/namespaces/r4", none, idem("n"));
+  const conditional = await call(fresh, "PUT", "/v1/namespaces/r4-conditional", none, { ...idem("c"), "if-match": "*" });
+  await send(fresh, "PUT", "/v1/namespaces/r4/issues/one", { title: "a" }, idem("k"));
+  const patch = await send(fresh, "PATCH", "/v1/namespaces/r4/issues/one", { title: "c" }, idem("k"));
+  const bad = await Promise.all(["labels=%FF", "assignee=a%00b", "creator=%ED%A0%80"].map((q) => get(fresh, `/v1/namespaces/r4/issues?${q}`)));
+  expect([conditional.status, patch.status, errorCode(patch), ...bad.map((b) => b.status)]).toEqual([400, 422, "key_reused", 400, 400, 400]);
+});

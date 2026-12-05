@@ -93,7 +93,11 @@ export const params =
   (query: URLSearchParams): Result<Out<S>, Refusal> => {
     const names = [...query.keys()];
     const twice = head(names.filter((k, i) => names.indexOf(k) !== i));
+    // Bytes that are not UTF-8 arrive here already replaced by U+FFFD. Such a value can match nothing stored.
+    const unsound = head([...query.entries()].filter(([, v]) => v.includes("\uFFFD") || v.includes("\u0000")).map(([k]) => k));
     return twice.t === "some"
       ? err({ reason: "parameter given twice", message: `parameter \`${quoted(twice.value)}\` is given more than once` })
-      : strict("parameter")(spec)(Object.fromEntries(query.entries()));
+      : unsound.t === "some"
+        ? err({ reason: "parameter not text", message: `parameter \`${quoted(unsound.value)}\` must be valid UTF-8 with no NUL` })
+        : strict("parameter")(spec)(Object.fromEntries(query.entries()));
   };

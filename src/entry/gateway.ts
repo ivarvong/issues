@@ -610,7 +610,9 @@ const namespaceCreateSpec = fields({
 const createNamespace = async (c: Call, namespace: Namespace, display_name: string): Promise<Answer> => {
   const sent = await readBody(c);
   const spec = sent.empty ? namespaceCreateSpec(some({})) : namespaceCreateSpec(sent.json);
-  const input = both(both(noQuery(c.url.searchParams), spec), idemKey(c, true));
+  const unconditional = noIfMatch(c);
+  const asked = both(both(noQuery(c.url.searchParams), spec), idemKey(c, true));
+  const input: typeof asked = unconditional.t === "err" ? unconditional : asked;
   const idem = input.t === "ok" ? input.value[1] : none;
   const chosen: T.Place = input.t === "ok" ? { jurisdiction: getOr(input.value[0][1].jurisdiction, c.home.jurisdiction), location_hint: getOr(input.value[0][1].location_hint, c.home.location_hint) } : c.home;
   return input.t === "err" || idem.t === "none"
@@ -705,9 +707,9 @@ const revokeToken = async (c: Call): Promise<Answer> => {
       ? none
       : ((b): Option<Revoke> =>
           b.token_id.t === "some" && b.expires_at.t === "some" && b.before.t === "none"
-            ? some({ t: "token", token_id: b.token_id.value, expires_at: b.expires_at.value })
+            ? some({ t: "token", token_id: b.token_id.value.toLowerCase(), expires_at: b.expires_at.value }) // a UUID in any case is the same token
             : b.before.t === "some" && b.token_id.t === "none" && b.expires_at.t === "none"
-              ? some({ t: "before", before: b.before.value })
+              ? some({ t: "before", before: Math.min(b.before.value, Math.floor(c.now / 1000)) }) // a fast client clock revokes up to now, never ahead
               : none)(body.value[1]);
   const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_ms) : none;
   return body.t === "err"

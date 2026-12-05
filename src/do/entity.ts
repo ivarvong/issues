@@ -168,7 +168,10 @@ export abstract class EntityDO extends DurableObject {
   protected seen(op: string, hash: string): Seen {
     const sql = this.ctx.storage.sql;
     const held = this.exists() ? one({ sql, decoder: object({ hash: str }), query: "SELECT hash FROM op WHERE key = ? AND at >= ?", bindings: [op, Date.now() - LIMITS.op_memory_ms] }) : none;
-    const seen: Seen = held.t === "none" ? "new" : held.value.hash === hash ? "same" : "different";
+    // The key this entity was created with names that create. A patch carrying it is a different request.
+    const entity = this.current().entity;
+    const creates = entity.t === "live" && entity.identity.create_token === op;
+    const seen: Seen = creates ? "different" : held.t === "none" ? "new" : held.value.hash === hash ? "same" : "different";
     (seen === "new" ? [] : [seen]).forEach((s) => annotate("idempotency.replay", { method: "patch", outcome: s === "same" ? "replayed" : "key_reused" }));
     return seen;
   }
