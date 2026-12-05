@@ -154,6 +154,7 @@ test("an unknown parameter or field is refused by name; a bad field names itself
   const typo = await get(w.token, `${w.ns}/issues?label=bug`);
   expect([typo.status, message(typo).includes("`label`")]).toEqual([400, true]);
   expect((await get(w.token, `${w.ns}/issues?state=bogus`)).status).toBe(400);
+  expect((await get(w.token, `${w.ns}?fields=name`)).status).toBe(400);
   expect((await get(w.token, `${w.ns}/issues?labels=a&labels=b`)).status).toBe(400);
   const field = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "x", state: "closed" }, idem("a"));
   expect([field.status, message(field).includes("`state`")]).toEqual([400, true]);

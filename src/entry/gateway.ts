@@ -632,6 +632,8 @@ const revokeToken = async (c: Call): Promise<Answer> => {
 
 const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_name" | "unknown" | "wrong_method" }>): Promise<Answer> => {
   const read: Shown = { created_status: 200, write: "read", touched: [], attrs: {} };
+  // Reads of one thing take no parameters.
+  const bare = noQuery(c.url.searchParams);
   switch (r.t) {
     case "token_revoke":
       return revokeToken(c);
@@ -640,7 +642,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "ns_create":
       return createNamespace(c, r.ns, r.display_name);
     case "ns_get":
-      return showEntity(c, await bounded(nsStub(c, r.ns).get(), P.LIMITS.rpc_entity_ms), read);
+      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await bounded(nsStub(c, r.ns).get(), P.LIMITS.rpc_entity_ms), read);
     case "ns_patch":
       return patchNamespace(c, r.ns);
     case "ns_audit":
@@ -652,7 +654,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "issue_put":
       return createIssue(c, r.ns, some({ key: r.key, display_key: r.display_key }));
     case "issue_get":
-      return showEntity(c, await bounded(issueStub(c, r.ns, r.key).get(), P.LIMITS.rpc_entity_ms), read);
+      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await bounded(issueStub(c, r.ns, r.key).get(), P.LIMITS.rpc_entity_ms), read);
     case "issue_patch":
       return patchIssue(c, r.ns, r.key);
     case "comment_list":
