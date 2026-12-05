@@ -8,7 +8,11 @@
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --type-aware --deny-warnings",
     "test": "vitest run",
-    "check": "npm run typecheck && npm run lint && npm run test"
+    "test:fast": "vitest run test/core",
+    "check": "npm run typecheck && npm run lint && npm run test",
+    "dev": "cf dev --port 8787",
+    "smoke": "node --env-file=.env bin/smoke.ts",
+    "ship": "bin/ship.sh"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.10.3",

@@ -96,6 +96,9 @@ const header = (c: Call, name: string): Option<string> => option(c.request.heade
 const param = (c: Call, name: string): Option<string> => option(c.url.searchParams.get(name));
 const randomHex = (bytes: number): string => hexOf(crypto.getRandomValues(new Uint8Array(bytes)));
 const quoted = (revision: number): string => `"${revision}"`;
+// The edge may weaken an ETag (W/"1") when it compresses a response. Validators compare weakly.
+const strong = (etag: string): string => etag.replace(/^W\//, "");
+const sameTag = (c: Call, etag: string): boolean => etag !== "" && strong(getOr(header(c, "if-none-match"), "")) === strong(etag);
 
 // Every write returns a random 128-bit read token: sent on the next list, it gives that list its own
 // cache key and its own fan-out (read-your-writes).
@@ -138,7 +141,7 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
         none: () => failed(r.outcome, touched),
         some: (live) => {
           const etag = quoted(live.sync.revision);
-          const unchanged = !shown.write && getOr(header(c, "if-none-match"), "") === etag;
+          const unchanged = !shown.write && sameTag(c, etag);
           const attrs: Attrs = shown.write
             ? { ...shown.attrs, indexed: r.indexed, rehome: r.rehomed, ...match(r.index_lag_ms, { some: (ms) => ({ index_lag_ms: ms }), none: () => ({}) }) }
             : shown.attrs;
@@ -267,7 +270,7 @@ const createIssue = async (c: Call, ns: Ns, given: Option<Readonly<{ key: Key; d
 const ifMatch = (c: Call): Option<Option<number>> =>
   match(header(c, "if-match"), {
     none: () => some(none),
-    some: (h) => map(intOf(h.replaceAll('"', "")), (n) => some(n)),
+    some: (h) => map(intOf(strong(h).replaceAll('"', "")), (n) => some(n)),
   });
 
 const patchIssue = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
@@ -402,7 +405,7 @@ const list = async (c: Call, pool: string, default_state: Option<string>): Promi
           const etag = h("etag");
           return res.value.status !== 200
             ? { ...refuse(503, "list_unavailable", "the list could not be completed", touched), attrs }
-            : getOr(header(c, "if-none-match"), "") === etag && etag !== ""
+            : sameTag(c, etag)
               ? { status: 304, body: none, headers: { etag }, outcome: "ok", touched, attrs }
               : {
                   status: 200,
