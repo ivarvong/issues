@@ -22,6 +22,6 @@ const res = await fetch(`https://api.sql.cloudflarestorage.com/api/v1/accounts/$
   body: JSON.stringify({ query }),
 });
 const text = (await res.text()).replaceAll(token, "<redacted>");
-console.log(res.ok ? text.slice(0, 4000) : `basin sql ${res.status}: ${text.slice(0, 600)}`);
+console.log(res.ok ? text.slice(0, 400_000) : `basin sql ${res.status}: ${text.slice(0, 600)}`);
 console.error(`${Math.round(performance.now() - started)} ms`);
 process.exitCode = res.ok ? 0 : 1;

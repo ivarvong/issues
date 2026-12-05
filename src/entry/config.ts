@@ -3,8 +3,8 @@
 // per-namespace object from a request path. Every header is derived from a written staleness bound.
 //
 //   GET  /config?read=pool&pool=…&version=…            that version or newer  max-age=31536000, immutable
-//   GET  /config?read=namespace&account=…&namespace=…  namespace record       max-age=60, swr=300, sie=3600; not found: max-age=5
-//   GET  /config?read=revocations&account=…            revocation record      max-age=30, swr=30, sie=3600
+//   GET  /config?read=namespace&account=…&namespace=…  namespace record       settings.ts CACHE_NAMESPACE; not found: max-age=5
+//   GET  /config?read=revocations&account=…            revocation record      settings.ts CACHE_REVOCATIONS
 // Each ends with &jurisdiction=…&location_hint=…: the place is part of the cache key.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Aged } from "../cache.ts";
@@ -21,12 +21,11 @@ import { poolRecordOf } from "../do/account-config.ts";
 import type { Place } from "../core/token.ts";
 import { ANYWHERE, jurisdictionOf, locationOf } from "../core/token.ts";
 import { bounded, cachedFetch, call, named, origin, placeFrom, stubOf } from "../rpc.ts";
+import { cachePolicy, memoMs } from "../settings.ts";
 import { annotate } from "../telemetry.ts";
 
 const POOL_VERSION = "max-age=31536000, immutable";
-const NAMESPACE_FOUND = "max-age=5, stale-if-error=3600";
 const NAMESPACE_MISSING = "max-age=5";
-const REVOCATIONS = "max-age=5, stale-if-error=3600";
 
 const reply = ({ status, body, cache, tag, touched }: Readonly<{ status: number; body: unknown; cache: string; tag: string; touched: Touched }>): Response =>
   new Response(JSON.stringify(body), {
@@ -64,7 +63,7 @@ const serveNamespace = async ({ ctx, place, account, namespace }: Readonly<{ ctx
     none: unavailable,
     some: (a) =>
       a.entity.t === "some" && a.entity.value.data.t === "namespace"
-        ? reply({ status: 200, body: { exists: true, archived: a.entity.value.data.archived, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, cache: NAMESPACE_FOUND, tag, touched: a.touched })
+        ? reply({ status: 200, body: { exists: true, archived: a.entity.value.data.archived, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, cache: cachePolicy("CACHE_NAMESPACE"), tag, touched: a.touched })
         : reply({ status: 404, body: { exists: false, archived: false, jurisdiction: "", location_hint: "" }, cache: NAMESPACE_MISSING, tag, touched: a.touched }),
   });
 };
@@ -73,7 +72,7 @@ const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Ac
   const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getRevocations(), P.LIMITS.rpc_config_ms) : none;
   return match(answer, {
     none: unavailable,
-    some: (a) => reply({ status: 200, body: { revoked_before: a.revoked_before, revoked: a.revoked }, cache: REVOCATIONS, tag: `revocations:${getOr<string>(account, "")}`, touched: a.touched }),
+    some: (a) => reply({ status: 200, body: { revoked_before: a.revoked_before, revoked: a.revoked }, cache: cachePolicy("CACHE_REVOCATIONS"), tag: `revocations:${getOr<string>(account, "")}`, touched: a.touched }),
   });
 };
 
@@ -197,8 +196,7 @@ export type NamespaceView = Readonly<{ status: NamespaceStatus; place: Place }>;
 // (see entry/gateway.ts `list`).
 const UNKNOWN: NamespaceView = { status: "unknown", place: ANYWHERE };
 // How stale a namespace record or a revocation list may be: an archive or a revocation is in force
-// everywhere within twice this (this memo, then the edge cache behind it).
-const STALE_MS = 5_000;
+// everywhere within this memo's lifetime plus the edge cache's behind it (see settings.ts).
 const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>): Readonly<{ source: Source; age_ms: number }> => ({
   source: recent ? "memory" : read_now ? "config" : held.t === "some" ? "stale" : "default",
   age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
@@ -209,7 +207,7 @@ type Sought = Readonly<{ ctx: Ctx; place: Place; account: names.Account; namespa
 export const readNamespace = async ({ ctx, place, account, namespace, now }: Sought): Promise<Read<NamespaceView>> => {
   const key = inPlace(place, names.namespaceName(account, namespace));
   const held = namespaces.get(key, now);
-  const recent = held.t === "some" && held.value.age_ms <= STALE_MS ? some(held.value.value) : none;
+  const recent = held.t === "some" && held.value.age_ms <= memoMs() ? some(held.value.value) : none;
   const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "namespace", account, namespace }, decoder: namespaceRecord });
   const view = andThen(fetched, (f) =>
     map(f.value, (r): NamespaceView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint } })),
@@ -237,7 +235,7 @@ const revocations = memo<Revocations>(10_000);
 const revocationRecord: Decoder<Revocations> = object({ revoked_before: int, revoked: array(str) });
 export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ ctx: Ctx; place: Place; account: names.Account; now: number }>): Promise<Option<Read<Revocations>>> => {
   const held = revocations.get(inPlace(place, account), now);
-  const recent = fresh(held, STALE_MS);
+  const recent = fresh(held, memoMs());
   const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "revocations", account }, decoder: revocationRecord });
   const value = andThen(fetched, (f) => f.value);
   map(value, (r) => revocations.set(inPlace(place, account), r, now));

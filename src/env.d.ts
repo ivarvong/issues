@@ -11,6 +11,11 @@ declare namespace Cloudflare {
     // Pipelines stream `issues_reads` -> Basin table issues.reads (ops/basin/reads.schema.json).
     READS: { send(rows: readonly Readonly<Record<string, string | number | boolean>>[]): Promise<void> };
     EVENTS: { send(rows: readonly Readonly<Record<string, string | number | boolean>>[]): Promise<void> };
+    // Cache settings, see settings.ts. Empty or absent means the default.
+    CACHE_NAMESPACE: string;
+    CACHE_REVOCATIONS: string;
+    CACHE_LIST: string;
+    MEMO_MS: string;
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only
   }
 }

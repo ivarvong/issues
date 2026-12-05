@@ -11,6 +11,7 @@ import { LIMITS } from "./core/pool.ts";
 import type { Limits } from "./core/pool.ts";
 import type { Place } from "./core/token.ts";
 import { env as bindings, waitUntil } from "cloudflare:workers";
+import { memoMs } from "./settings.ts";
 import { annotate } from "./telemetry.ts";
 
 // none: the call failed or outlived its bound. Either way the outcome is unknown.
@@ -80,15 +81,19 @@ export const hedged = async <T>(site: Site, work: () => T | Promise<T>, ms: numb
 //   layer "cache":  what the caller saw. `cache` is the cf-cache-status (HIT, MISS, EXPIRED, STALE, UPDATING...),
 //                   `took_ms` the caller's whole wait. "UNANSWERED": nothing came back within the bound.
 //   layer "origin": the entrypoint behind the cache ran, which is the only time an object is read.
+// `policy` is the Cache-Control on the answer and `memo_ms` the isolate memo in force, so a sweep of settings
+// can be told apart afterwards.
 // One log line each (percentiles to p99.9 in Workers Observability, kept 7 days) and one row each in the Basin
 // table issues.reads (exact percentiles to any depth, kept for good). Times are whole milliseconds: the
 // runtime's clock only advances across I/O, and not more finely than that.
-export type ReadLine = Readonly<{ layer: "cache" | "origin"; read: string; cache: string; status: number; took_ms: number; jurisdiction: string }>;
+export type ReadLine = Readonly<{ layer: "cache" | "origin"; read: string; cache: string; status: number; took_ms: number; jurisdiction: string; policy: string }>;
+// The Cache-Control the answer carries: which setting produced this measurement.
+const policyOf = (res: Response): string => getOr(option(res.headers.get("cache-control")), "");
 export const noteRead = (line: ReadLine): void => {
-  annotate("read", { "read.layer": line.layer, "read.kind": line.read, "read.cache": line.cache, "read.status": line.status, "read.took_ms": line.took_ms, jurisdiction: line.jurisdiction });
+  annotate("read", { "read.layer": line.layer, "read.kind": line.read, "read.cache": line.cache, "read.status": line.status, "read.took_ms": line.took_ms, "read.policy": line.policy, "read.memo_ms": memoMs(), jurisdiction: line.jurisdiction });
   waitUntil(
     bounded(
-      door.pass("stream.send", () => bindings.READS.send([{ ts: new Date().toISOString(), ...line }])).then(
+      door.pass("stream.send", () => bindings.READS.send([{ ts: new Date().toISOString(), ...line, memo_ms: memoMs() }])).then(
         () => true,
         () => false,
       ),
@@ -107,6 +112,7 @@ export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonl
     status: res.t === "some" ? res.value.status : 0,
     took_ms: Date.now() - started,
     jurisdiction: place.jurisdiction,
+    policy: res.t === "some" ? policyOf(res.value) : "",
   });
   return res;
 };
@@ -114,7 +120,7 @@ export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonl
 export const origin = async ({ read, place, work }: Readonly<{ read: string; place: Place; work: () => Promise<Response> }>): Promise<Response> => {
   const started = Date.now();
   const res = await work();
-  noteRead({ layer: "origin", read, cache: "", status: res.status, took_ms: Date.now() - started, jurisdiction: place.jurisdiction });
+  noteRead({ layer: "origin", read, cache: "", status: res.status, took_ms: Date.now() - started, jurisdiction: place.jurisdiction, policy: policyOf(res) });
   return res;
 };
 

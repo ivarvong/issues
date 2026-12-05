@@ -1,0 +1,31 @@
+// Cache settings an operator can change without touching code, so a lifetime can be swept and measured:
+//   CACHE_NAMESPACE=… CACHE_REVOCATIONS=… CACHE_LIST=… MEMO_MS=… npx cf deploy      (see bin/sweep.sh)
+// Each is a Cache-Control value of exactly this shape; anything else, or nothing, is the default below.
+//   max-age=N[, stale-while-revalidate=N][, stale-if-error=N]
+// stale-while-revalidate: past max-age the cache still answers at once and refreshes behind the answer, so
+// no reader waits for the object. stale-if-error: when the object cannot be read, the last answer stands.
+// MEMO_MS: how long an isolate trusts its own copy before it asks the cache again. 0 asks every time.
+// The staleness a customer is promised (README) is MEMO_MS + max-age + stale-while-revalidate: the defaults
+// keep it at 10 seconds.
+import { env as bindings } from "cloudflare:workers";
+import { getOr, none, option, some } from "./core/option.ts";
+import type { Option } from "./core/option.ts";
+
+const SHAPE = /^max-age=\d{1,8}(, stale-while-revalidate=\d{1,8})?(, stale-if-error=\d{1,8})?$/;
+const DEFAULTS = {
+  CACHE_NAMESPACE: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
+  CACHE_REVOCATIONS: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
+  // A list of a narrow pool: always revalidated, and everyone asking at that moment shares the one fan-out.
+  CACHE_LIST: "max-age=0, stale-if-error=60",
+} as const;
+type Name = keyof typeof DEFAULTS;
+const given = (name: Name | "MEMO_MS"): Option<string> => option(bindings[name]);
+const sound = (name: Name): Option<string> => {
+  const value = getOr(given(name), "");
+  return SHAPE.test(value) ? some(value) : none;
+};
+export const cachePolicy = (name: Name): string => getOr(sound(name), DEFAULTS[name]);
+export const memoMs = (): number => {
+  const value = getOr(given("MEMO_MS"), "");
+  return /^\d{1,6}$/.test(value) ? Number(value) : 5_000;
+};

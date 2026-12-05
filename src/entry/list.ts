@@ -16,6 +16,7 @@ import { LIMITS } from "../core/pool.ts";
 import type { Touch, Touched } from "../core/types.ts";
 import type { Place } from "../core/token.ts";
 import { bounded, call, origin, placeFrom, stubOf } from "../rpc.ts";
+import { cachePolicy } from "../settings.ts";
 import { annotate } from "../telemetry.ts";
 import { readPool, readPoolVersion } from "./config.ts";
 import { issueRowJson, namespaceRowJson } from "./http.ts";
@@ -104,7 +105,7 @@ const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; 
 // state). At 0 the entry is always revalidated: one fan-out shared by everyone asking at that moment.
 const cacheControl = (k: number, max_age: number): string => {
   const age = Math.max(max_age, k <= LIMITS.cache_switch_k ? 0 : 5);
-  return age === 0 ? "max-age=0, stale-if-error=60" : `max-age=${age}, stale-while-revalidate=${age}, stale-if-error=${Math.max(60, age)}`;
+  return age === 0 ? cachePolicy("CACHE_LIST") : `max-age=${age}, stale-while-revalidate=${age}, stale-if-error=${Math.max(60, age)}`;
 };
 
 const noStore = (status: number, code: string, touched: Touched): Response =>

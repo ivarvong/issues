@@ -2,6 +2,9 @@ import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 // One Worker: an uncached gateway, two cached entrypoints, four SQLite Durable Object classes.
 // Deploy with `cf deploy` (never wrangler). Secrets: TOKEN_KEY_k1, MAGIC_TOKEN_HASHES (see .env.example).
+// A setting from the environment of `cf deploy`; empty when it is not set.
+const setting = (name: string): string => [process.env[name]].join("");
+
 export default defineConfig({
   worker: {
     name: "issues",
@@ -12,9 +15,14 @@ export default defineConfig({
     env: {
       MODE: bindings.text("production"),
       LIMITS: bindings.text("{}"),
+      // Cache settings (src/settings.ts). Empty means the default in code; set in the environment of `cf deploy`.
+      CACHE_NAMESPACE: bindings.text(setting("CACHE_NAMESPACE")),
+      CACHE_REVOCATIONS: bindings.text(setting("CACHE_REVOCATIONS")),
+      CACHE_LIST: bindings.text(setting("CACHE_LIST")),
+      MEMO_MS: bindings.text(setting("MEMO_MS")),
       // Stream issues_events -> sink issues_events_sink -> Basin table issues.events in R2 bucket issues-events.
       // Stream issues_reads -> sink issues_reads_sink -> Basin table issues.reads: one row per read through a cache.
-      READS: bindings.pipeline({ streamId: "e7f66b97909742ecb3d400570bad6d7b" }),
+      READS: bindings.pipeline({ streamId: "24a34d86fe7f478bb212e1065cff3cb0" }),
       EVENTS: bindings.pipeline({ streamId: "7c6fea3d38c347d892dfe751b718c38c" }),
       TOKEN_KEY_k1: bindings.secret(),
       MAGIC_TOKEN_HASHES: bindings.secret(),
