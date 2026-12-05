@@ -59,6 +59,38 @@ export const json = (s: string): Option<unknown> => {
   }
 };
 
+// Request bytes as text. none: not UTF-8. Decoding leniently would replace the bad bytes and store something
+// the client never sent.
+export const utf8 = (bytes: ArrayBuffer): Option<string> => {
+  try {
+    return some(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes));
+  } catch {
+    return none;
+  }
+};
+// Every string in a JSON value, keys included, is text another system can read back: well-formed Unicode
+// (no unpaired surrogate) and no NUL.
+const sound = (s: string): boolean => s.isWellFormed() && !s.includes("\u0000");
+export const soundText = (u: unknown): boolean =>
+  typeof u === "string"
+    ? sound(u)
+    : Array.isArray(u)
+      ? u.every(soundText)
+      : typeof u === "object" && u !== null
+        ? Object.entries(u).every(([k, v]) => sound(k) && soundText(v))
+        : true;
+// A JSON value written one way whatever the order of its keys or its spacing: two requests that mean the
+// same thing have the same canonical text.
+export const canonical = (u: unknown): string =>
+  Array.isArray(u)
+    ? `[${u.map(canonical).join(",")}]`
+    : typeof u === "object" && u !== null
+      ? `{${Object.entries(u)
+          .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`)
+          .join(",")}}`
+      : JSON.stringify(u);
+
 // base64url <-> ASCII text. Claims and cursors are ASCII by construction.
 export const b64url = (s: string): string => btoa(s).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 export const unb64url = (s: string): Option<string> => {

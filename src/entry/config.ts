@@ -63,8 +63,8 @@ const serveNamespace = async (ctx: Ctx, place: Place, account: Option<names.Acco
     none: unavailable,
     some: (a) =>
       a.entity.t === "some" && a.entity.value.data.t === "namespace"
-        ? reply(200, { exists: true, archived: a.entity.value.data.archived, list_max_age: a.entity.value.data.list_max_age, jur: a.entity.value.data.place.jur, loc: a.entity.value.data.place.loc }, NAMESPACE_FOUND, tag, a.touched)
-        : reply(404, { exists: false, archived: false, list_max_age: 0, jur: "", loc: "" }, NAMESPACE_MISSING, tag, a.touched),
+        ? reply(200, { exists: true, archived: a.entity.value.data.archived, list_max_age: a.entity.value.data.list_max_age, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, NAMESPACE_FOUND, tag, a.touched)
+        : reply(404, { exists: false, archived: false, list_max_age: 0, jurisdiction: "", location_hint: "" }, NAMESPACE_MISSING, tag, a.touched),
   });
 };
 
@@ -123,7 +123,7 @@ const read = async <T>(ctx: Ctx, place: Place, path: string, d: Decoder<T>): Pro
 
 const seg = encodeURIComponent;
 // What this isolate remembers is remembered per jurisdiction: the same name elsewhere is another thing.
-const inPlace = (place: Place, key: string): string => `${place.jur}|${key}`;
+const inPlace = (place: Place, key: string): string => `${place.jurisdiction}|${key}`;
 // `source`: where the value came from. memory: this isolate's copy, within the staleness bound. config: read
 // now (through the edge cache). stale: config was unreadable and an older copy was used. default: nothing held.
 export type Source = "memory" | "config" | "stale" | "default";
@@ -175,14 +175,14 @@ const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>):
   age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
 });
 const namespaces = memo<NamespaceView>(10_000);
-const namespaceRecord = object({ exists: bool, archived: bool, list_max_age: int, jur: jurisdictionOf, loc: locationOf });
+const namespaceRecord = object({ exists: bool, archived: bool, list_max_age: int, jurisdiction: jurisdictionOf, location_hint: locationOf });
 export const readNamespace = async (ctx: Ctx, place: Place, account: names.Account, namespace: names.Namespace, now: number): Promise<Read<NamespaceView>> => {
   const key = inPlace(place, names.namespaceName(account, namespace));
   const held = namespaces.get(key, now);
   const recent = held.t === "some" && held.value.age_ms <= STALE_MS ? some(held.value.value) : none;
   const fetched = recent.t === "some" ? none : await read(ctx, place, `/namespace/${seg(account)}/${seg(namespace)}`, namespaceRecord);
   const view = andThen(fetched, (f) =>
-    map(f.value, (r): NamespaceView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", list_max_age: r.list_max_age, place: { jur: r.jur, loc: r.loc } })),
+    map(f.value, (r): NamespaceView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", list_max_age: r.list_max_age, place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint } })),
   );
   map(view, (v) => namespaces.set(key, v, now));
   return {

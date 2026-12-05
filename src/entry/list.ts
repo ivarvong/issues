@@ -8,6 +8,7 @@
 // list); stale-if-error then serves the last good page.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { intOf, oneOf } from "../core/decode.ts";
+import * as names from "../core/names.ts";
 import * as M from "../core/merge.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, head, map, match, none, some } from "../core/option.ts";
@@ -128,7 +129,7 @@ export class ListEntry extends WorkerEntrypoint {
           some: (done) => {
             const touched: readonly Touch[] = [...config, ...done.touched];
             const reply = done.reply;
-            const namespace = getOr(head(pool.split("/").slice(1)), "");
+            const listed = names.poolNamespace(pool);
             annotate("list", {
               "pool.k": reply.t === "page" ? reply.page.k : 0,
               "shards.read": done.stats.shards_read,
@@ -141,7 +142,7 @@ export class ListEntry extends WorkerEntrypoint {
             return reply.t === "page"
               ? new Response(
                   JSON.stringify({
-                    items: reply.page.rows.map((row) => (namespace === "" ? namespaceRowJson(row) : issueRowJson(namespace, row))),
+                    items: reply.page.rows.map((row) => match(listed, { some: (namespace) => issueRowJson(namespace, row), none: () => namespaceRowJson(row) })),
                     counts: reply.page.counts,
                   }),
                   {

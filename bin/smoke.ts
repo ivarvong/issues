@@ -24,7 +24,7 @@ const call = async (token: string, method: string, path: string, body: Option<un
   return { status: res.status, body: json(text), headers: res.headers, ms };
 };
 
-const minted = await call(magic, "POST", "/v1/tokens", some({ account: "smoke", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), {}, 201);
+const minted = await call(magic, "POST", "/v1/tokens", some({ account: "smoke", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), {}, 201);
 const token = getOr(map(andThen(minted.body, object({ token: str })), (b) => b.token), "");
 const namespace = `/v1/namespaces/${run}`;
 
@@ -66,19 +66,19 @@ await call(token, "PATCH", namespace, some({ archived: true }), {}, 200);
 // Not asserted here: a create right after the archive. Each gateway isolate remembers a namespace's status for
 // up to 60 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.
 await call("garbage", "GET", `${namespace}/issues/fix-login`, none, {}, 401);
-const narrow = await call(token, "POST", "/v1/tokens", some({ scope: `${run}/fix-login`, act: ["read"], ttl_seconds: 60 }), {}, 201);
+const narrow = await call(token, "POST", "/v1/tokens", some({ scope: `${run}/fix-login`, actions: ["read"], ttl_seconds: 60 }), {}, 201);
 const narrowToken = getOr(map(andThen(narrow.body, object({ token: str })), (b) => b.token), "");
 await call(narrowToken, "GET", `${namespace}/issues/fix-login`, none, {}, 200);
 await call(narrowToken, "GET", `${namespace}/issues`, none, {}, 403);
 await call(narrowToken, "PATCH", `${namespace}/issues/fix-login`, some({ title: "no" }), {}, 403);
-await call(token, "POST", "/v1/tokens", some({ scope: "*", act: ["read"], ttl_seconds: 6000 }), {}, 403);
+await call(token, "POST", "/v1/tokens", some({ scope: "*", actions: ["read"], ttl_seconds: 6000 }), {}, 403);
 
 // ---- jurisdiction (only production can check it: the local runtime does not implement jurisdictions) ----
 // One account name, minted twice: once in the EU with a hint, once with no place. They must be two separate
 // accounts, and inside the EU one the issue, its shard, the pool record and the revocations must find each
 // other: created, indexed, listed by label, archived, revoked.
 const placed = (extra: Readonly<Record<string, string>>) =>
-  call(magic, "POST", "/v1/tokens", some({ account: "smoke-resident", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600, ...extra }), {}, 201);
+  call(magic, "POST", "/v1/tokens", some({ account: "smoke-resident", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600, ...extra }), {}, 201);
 const tokenIn = async (extra: Readonly<Record<string, string>>): Promise<string> => getOr(map(andThen((await placed(extra)).body, object({ token: str })), (b) => b.token), "");
 const eu = await tokenIn({ jurisdiction: "eu", location_hint: "weur" });
 const plain = await tokenIn({});
@@ -94,7 +94,7 @@ await call(eu, "PATCH", `${home}/issues/resident`, some({ state: "closed" }), {}
 await call(eu, "GET", `${home}/audit?shard=0`, none, {}, 200);
 await call(plain, "GET", home, none, {}, 404);
 await call(plain, "GET", `${home}/issues/resident`, none, {}, 404);
-await call(eu, "POST", "/v1/tokens", some({ scope: "*", act: ["read"], ttl_seconds: 60, jurisdiction: "us" }), {}, 403);
+await call(eu, "POST", "/v1/tokens", some({ scope: "*", actions: ["read"], ttl_seconds: 60, jurisdiction: "us" }), {}, 403);
 await call(eu, "PATCH", home, some({ archived: true }), {}, 200);
 // A namespace with its own place, in an account that has none: its issue and shard live in the EU, while
 // the namespace record and the account's namespace list stay where the account is.

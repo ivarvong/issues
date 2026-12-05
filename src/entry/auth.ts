@@ -70,7 +70,7 @@ export const authenticate = async (ctx: ExecutionContext, env: Cloudflare.Env, h
   const magic = token.t === "some" && isMagic(env, hash);
   const claims = token.t === "some" && !magic ? await claimsOf(env, token.value, hash, now) : none;
   const account = andThen(claims, (c) => names.account(c.account));
-  const revocations = account.t === "some" ? await readRevocations(ctx, getOr(map(claims, (c): T.Place => ({ jur: c.jur, loc: c.loc })), T.ANYWHERE), account.value, now) : none;
+  const revocations = account.t === "some" ? await readRevocations(ctx, getOr(map(claims, (c): T.Place => ({ jurisdiction: c.jurisdiction, location_hint: c.location_hint })), T.ANYWHERE), account.value, now) : none;
   const denied = (status: 401 | 503, code: string): Authn => ({ t: "denied", status, code, touched: [] });
   return magic
     ? { t: "ok", principal: { t: "magic" }, touched: [] }

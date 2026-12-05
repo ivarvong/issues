@@ -5,7 +5,7 @@
 // the one IssueDO by name. Nothing here calls NamespaceDO or AccountConfigDO on an issue path.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, hexOf, int, intOf, intText, json, object, oneOf, str } from "../core/decode.ts";
+import { array, bool, canonical, hexOf, int, intOf, intText, json, object, oneOf, soundText, str, utf8 } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
 import { cursorOf } from "../core/query.ts";
@@ -21,7 +21,7 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { bounded, call, placeQuery, stubOf } from "../rpc.ts";
+import { bounded, call, hedged, placeQuery, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
@@ -53,7 +53,9 @@ type Call = Readonly<{
   account: Account;
   home: T.Place; // the account's place, from the token: its namespaces, their list and its revocations live here
   where: T.Place; // the place of what this request addresses: `home`, or for issues the namespace's place
-  tid: string;
+  token_id: string;
+  // The id of this request's write: its Idempotency-Key, or one made up once. The same for every attempt.
+  op: string;
   touched: Touched; // what authentication touched
 }>;
 
@@ -202,13 +204,22 @@ const showComment = (answer: Option<CommentReply>, status: number, touched: Touc
 
 // The body as JSON, and a short hash of its bytes: a retry is the same key with the same bytes.
 type Sent = Readonly<{ json: Option<unknown>; hash: string; empty: boolean }>;
-const readBody = async (c: Call): Promise<Sent> => {
-  const text = await bounded(c.request.text(), P.LIMITS.rpc_entity_ms);
-  return { json: andThen(text, json), hash: (await sha256Hex(getOr(text, ""))).slice(0, 16), empty: getOr(text, "") === "" };
+// The body as sent: strict UTF-8, strict JSON, sound text. Anything else reads as no JSON at all, and the
+// request is refused. `hash` identifies the request for Idempotency-Key replays: it is taken over the
+// canonical form of the decoded JSON, so key order and spacing do not make a retry look like a new request.
+const bodyOf = async (request: Request): Promise<Sent> => {
+  const bytes = await bounded(request.arrayBuffer(), P.LIMITS.rpc_entity_ms);
+  const text = andThen(bytes, utf8);
+  const parsed = andThen(andThen(text, json), (u) => (soundText(u) ? some(u) : none));
+  return { json: parsed, hash: (await sha256Hex(getOr(map(parsed, canonical), getOr(text, "")))).slice(0, 16), empty: getOr(map(bytes, (b) => b.byteLength === 0), false) };
 };
+const readBody = (c: Call): Promise<Sent> => bodyOf(c.request);
 // An endpoint that takes no body refuses one: nothing sent is dropped unread.
 const noBody = async (c: Call): Promise<Result<true, Refusal>> =>
-  getOr(await bounded(c.request.text(), P.LIMITS.rpc_entity_ms), "") === "" ? ok(true) : err({ reason: "unexpected body", message: "this endpoint takes no body" });
+  (await readBody(c)).empty ? ok(true) : err({ reason: "unexpected body", message: "this endpoint takes no body" });
+// A create is not conditional: there is nothing yet to match. An If-Match on it is refused, not ignored.
+const noIfMatch = (c: Call): Result<true, Refusal> =>
+  header(c, "if-match").t === "none" ? ok(true) : err({ reason: "If-Match on create", message: "a create takes no If-Match header: use Idempotency-Key to make it safe to retry" });
 
 // ---- the request contract (see entry/check.ts) ---------------------------------------------------------
 // Every body and query string is declared here. Nothing outside these declarations is read, and anything
@@ -262,15 +273,16 @@ const MAX_TTL_S = 90 * 86_400;
 const mintSpec = fields({
   account: optional(str, "must be an account name"),
   scope: required(str, 'must be "*", "{namespace}" or "{namespace}/{key}", in lower case'),
-  act: required(array(oneOf(T.ACTIONS)), `must be a non-empty list drawn from ${T.ACTIONS.join(", ")}`, (a) => a.length > 0),
+  actions: required(array(oneOf(T.ACTIONS)), `must be a non-empty list drawn from ${T.ACTIONS.join(", ")}`, (a) => a.length > 0),
   ttl_seconds: required(int, "must be a whole number of seconds from 1 to 7,776,000 (90 days)", (n) => n >= 1 && n <= MAX_TTL_S),
   jurisdiction: optional(oneOf(T.JURISDICTIONS), `must be one of ${T.JURISDICTIONS.join(", ")}`),
   location_hint: optional(oneOf(T.LOCATIONS), `must be one of ${T.LOCATIONS.join(", ")}`),
 });
 const revokeSpec = fields({
-  tid: optional(str, "must be a token id"),
-  exp: optional(int, "must be that token's exp, a Unix time in seconds"),
-  before: optional(int, "must be a Unix time in seconds"),
+  token_id: optional(str, "must be a token id: a UUID as returned when the token was minted", (t) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)),
+  expires_at: optional(int, "must be that token's expires_at, a Unix time in seconds", (n) => n > 0 && n < 100_000_000_000),
+  // Seconds, not milliseconds, and not the future: a time ahead of now would also revoke tokens not yet minted.
+  before: optional(int, "must be a Unix time in seconds, no later than now", (n) => n >= 0 && n <= Math.floor(Date.now() / 1000) + 60),
 });
 const commentQuery = params({
   after: optional(intText, "must be a whole number, 0 or more", (n) => n >= 0),
@@ -310,7 +322,7 @@ const idemKey = (c: Call, needed: boolean): Result<Option<string>, Refusal> => {
 };
 
 // A request id makes a retried write a replay: the client's Idempotency-Key, or a fresh one.
-const opOf = (c: Call): string => getOr(header(c, "idempotency-key"), crypto.randomUUID());
+const opOf = (c: Call): string => c.op;
 
 // POST creates under a generated v4 UUID. It is derived from the Idempotency-Key, so a retried POST
 // addresses the same issue instead of creating a second one.
@@ -346,7 +358,9 @@ const gate = async (c: Call, namespace: Namespace): Promise<Gate> => {
 
 const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly<{ key: Key; display_key: string }>>): Promise<Answer> => {
   const sent = await readBody(c);
-  const input = both(both(noQuery(c.url.searchParams), idemKey(c, true)), createSpec(sent.json));
+  const unconditional = noIfMatch(c);
+  const asked = both(both(noQuery(c.url.searchParams), idemKey(c, true)), createSpec(sent.json));
+  const input: typeof asked = unconditional.t === "err" ? unconditional : asked;
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   const idem = input.t === "ok" ? input.value[0][1] : none;
   const body = input.t === "ok" ? some(input.value[1]) : none;
@@ -358,8 +372,7 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
       : refuse(400, "invalid_request", "invalid create")
     : (async () => {
         const placed = await place(c, names.issuePool(c.account, namespace));
-        const answer = await call(
-          "entity",
+        const answer = await hedged("entity",
           () => issueStub(c, namespace, target.value.key).create({
             account: c.account,
             namespace,
@@ -367,7 +380,7 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
             display_key: target.value.display_key,
             create_token: idem.value,
             hash: sent.hash,
-            creator: getOr(body.value.creator, c.tid),
+            creator: getOr(body.value.creator, c.token_id),
             title: body.value.title,
             body: getOr(body.value.body, ""),
             labels: getOr(body.value.labels, []),
@@ -408,7 +421,7 @@ const patchIssue = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
         const [body, if_revision] = input.value[1];
         const change: IssueChange = { t: "issue", ...body };
         const placed = await place(c, names.issuePool(c.account, namespace));
-        const answer = await call("entity", () => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived }), P.LIMITS.rpc_entity_ms);
+        const answer = await hedged("entity", () => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived }), P.LIMITS.rpc_entity_ms);
         return showEntity(c, answer, { noun: "issue", created_status: 200, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
 };
@@ -424,9 +437,8 @@ const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
       ? invalid(input.error)
       : (async () => {
         const body = input.value[1];
-        const answer = await call(
-          "entity",
-          () => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.tid), body: body.body, archived: gated.archived })),
+        const answer = await hedged("entity",
+          () => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived })),
           P.LIMITS.rpc_entity_ms,
         );
         // A replay returns the comment that already exists: 200, not 201.
@@ -444,7 +456,7 @@ const editComment = async (c: Call, namespace: Namespace, key: Key, seq: number)
     : input.t === "err"
       ? invalid(input.error)
       : showComment(
-        await call("entity", () => Promise.resolve(issueStub(c, namespace, key).editComment({ op: opOf(c), seq, body: input.value[1].body, archived: gated.archived })), P.LIMITS.rpc_entity_ms),
+        await hedged("entity", () => Promise.resolve(issueStub(c, namespace, key).editComment({ op: opOf(c), seq, body: input.value[1].body, archived: gated.archived })), P.LIMITS.rpc_entity_ms),
         200,
         gated.touched,
         false,
@@ -456,7 +468,7 @@ const removeComment = async (c: Call, namespace: Namespace, key: Key, seq: numbe
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
     ? gated.answer
-    : showComment(await call("entity", () => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived })), P.LIMITS.rpc_entity_ms), 204, gated.touched, true);
+    : showComment(await hedged("entity", () => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived })), P.LIMITS.rpc_entity_ms), 204, gated.touched, true);
 };
 
 // Comments page by sequence number. One more than the page is read, so `Link: rel="next"` appears exactly
@@ -467,8 +479,7 @@ const listComments = async (c: Call, namespace: Namespace, key: Key): Promise<An
     ? invalid(q.error)
     : (async () => {
         const limit = getOr(q.value.per_page, 30);
-        const answer = await call(
-          "entity",
+        const answer = await hedged("entity",
           () => Promise.resolve(issueStub(c, namespace, key).listComments({ after: getOr(q.value.after, 0), limit: limit + 1 })),
           P.LIMITS.rpc_entity_ms,
         );
@@ -593,14 +604,13 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
   const spec = sent.empty ? namespaceCreateSpec(some({})) : namespaceCreateSpec(sent.json);
   const input = both(both(noQuery(c.url.searchParams), spec), idemKey(c, true));
   const idem = input.t === "ok" ? input.value[1] : none;
-  const chosen: T.Place = input.t === "ok" ? { jur: getOr(input.value[0][1].jurisdiction, c.home.jur), loc: getOr(input.value[0][1].location_hint, c.home.loc) } : c.home;
+  const chosen: T.Place = input.t === "ok" ? { jurisdiction: getOr(input.value[0][1].jurisdiction, c.home.jurisdiction), location_hint: getOr(input.value[0][1].location_hint, c.home.location_hint) } : c.home;
   return input.t === "err" || idem.t === "none"
     ? invalid(input.t === "err" ? input.error : { reason: "Idempotency-Key missing", message: "a create needs an Idempotency-Key header (1 to 128 characters)" })
     : (async () => {
         const placed = await place(c, names.namespacePool(c.account));
-        const answer = await call(
-          "entity",
-          () => namespaceStub(c, namespace).create({ account: c.account, namespace, display_name, create_token: idem.value, hash: sent.hash, creator: c.tid, place: chosen, shards: placed.shards }),
+        const answer = await hedged("entity",
+          () => namespaceStub(c, namespace).create({ account: c.account, namespace, display_name, create_token: idem.value, hash: sent.hash, creator: c.token_id, place: chosen, shards: placed.shards }),
           P.LIMITS.rpc_entity_ms,
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
@@ -619,8 +629,7 @@ const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> =>
     : (async () => {
         const [body, if_revision] = input.value[1];
         const placed = await place(c, names.namespacePool(c.account));
-        const answer = await call(
-          "entity",
+        const answer = await hedged("entity",
           () => namespaceStub(c, namespace).patch({ op: opOf(c), hash: sent.hash, if_revision, archived: body.archived, list_max_age: body.list_max_age_seconds, shards: placed.shards }),
           P.LIMITS.rpc_entity_ms,
         );
@@ -639,20 +648,19 @@ const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> =>
 
 // A token says where its account lives, when that was set.
 const placeJson = (c: T.Claims): Readonly<Record<string, string>> => ({
-  ...(c.jur === "" ? {} : { jurisdiction: c.jur }),
-  ...(c.loc === "" ? {} : { location_hint: c.loc }),
+  ...(c.jurisdiction === "" ? {} : { jurisdiction: c.jurisdiction }),
+  ...(c.location_hint === "" ? {} : { location_hint: c.location_hint }),
 });
 
 // Minting writes nothing and touches nothing. Authority is judged here, on the decoded request: a token may
 // mint within its own scope, whatever that scope is.
 const mintToken = async (env: Cloudflare.Env, request: Request, principal: Principal, now: number): Promise<Answer> => {
-  const text = await bounded(request.text(), P.LIMITS.rpc_entity_ms);
-  const body = both(noQuery(new URL(request.url).searchParams), mintSpec(andThen(text, json)));
+  const body = both(noQuery(new URL(request.url).searchParams), mintSpec((await bodyOf(request)).json));
   const minter: T.Minter = principal.t === "magic" ? { t: "magic" } : { t: "token", claims: principal.claims };
   const lacking = body.t === "ok" && principal.t === "magic" && body.value[1].account.t === "none";
   const minted =
     body.t === "ok" && !lacking
-      ? some(T.mint(minter, { ...body.value[1], act: [...new Set(body.value[1].act)] }, { now_s: Math.floor(now / 1000), tid: crypto.randomUUID() }))
+      ? some(T.mint(minter, { ...body.value[1], actions: [...new Set(body.value[1].actions)] }, { now_s: Math.floor(now / 1000), token_id: crypto.randomUUID() }))
       : none;
   const token = minted.t === "some" && minted.value.t === "ok" ? await sign(env, KID, minted.value.value) : none;
   return body.t === "err"
@@ -660,18 +668,22 @@ const mintToken = async (env: Cloudflare.Env, request: Request, principal: Princ
     : minted.t === "none"
       ? invalid({ reason: "account required", message: "`account` is required with an operator token: the name of the account to mint for" })
       : minted.value.t === "err"
-        ? minted.value.error === "invalid"
-          ? invalid({ reason: "scope or account malformed", message: '`scope` must be "*", "{namespace}" or "{namespace}/{key}" in lower case, and `account` a lower-case name' })
-          : insufficient("a token cannot mint more than it holds: it needs the mint action, and the new token must stay in its account, jurisdiction, location hint and scope, use only its actions, and expire no later")
+        ? minted.value.error === "invalid_account"
+          ? invalid({ reason: "account malformed", message: "`account` must be a lower-case name of 1 to 64 characters from a-z 0-9 . _ -" })
+          : minted.value.error === "invalid_scope"
+            ? invalid({ reason: "scope malformed", message: '`scope` must be "*", "{namespace}" or "{namespace}/{key}", in lower case' })
+            : minted.value.error === "too_deep"
+              ? insufficient(`a token can be at most ${T.MAX_DEPTH} generations from an operator-minted one: mint from a token closer to the operator`)
+              : insufficient("a token cannot mint more than it holds: it needs the mint action, and the new token must stay in its account, jurisdiction, location hint and scope, use only its actions, and expire no later")
         : token.t === "none"
           ? refuse(503, "unavailable", "signing key unavailable")
           : jsonOk(
               201,
-              { token: token.value, tid: minted.value.value.tid, account: minted.value.value.account, ...placeJson(minted.value.value), scope: minted.value.value.scope, act: minted.value.value.act, exp: minted.value.value.exp },
+              { token: token.value, token_id: minted.value.value.token_id, account: minted.value.value.account, ...placeJson(minted.value.value), scope: minted.value.value.scope, actions: minted.value.value.actions, expires_at: minted.value.value.expires_at },
               { "cache-control": "no-store" }, // a response that carries a credential is never stored
               "ok",
               [],
-              { "minted.tid": minted.value.value.tid, "minted.account": minted.value.value.account, "minted.scope": minted.value.value.scope },
+              { "minted.id": minted.value.value.token_id, "minted.account": minted.value.value.account, "minted.scope": minted.value.value.scope },
             );
 };
 
@@ -679,21 +691,21 @@ const revokeToken = async (c: Call): Promise<Answer> => {
   const sent = await readBody(c);
   const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
   const config = stubOf(c.ctx.exports.AccountConfigDO, c.where, names.accountName(c.account), P.LIMITS.rpc_config_ms);
-  // Exactly one form: {tid, exp} for one token, or {before} for every token issued earlier.
+  // Exactly one form: {token_id, expires_at} for one token, or {before} for every token issued earlier.
   const revoke: Option<Revoke> =
     body.t === "err"
       ? none
       : ((b): Option<Revoke> =>
-          b.tid.t === "some" && b.exp.t === "some" && b.before.t === "none"
-            ? some({ t: "token", tid: b.tid.value, exp: b.exp.value })
-            : b.before.t === "some" && b.tid.t === "none" && b.exp.t === "none"
+          b.token_id.t === "some" && b.expires_at.t === "some" && b.before.t === "none"
+            ? some({ t: "token", token_id: b.token_id.value, expires_at: b.expires_at.value })
+            : b.before.t === "some" && b.token_id.t === "none" && b.expires_at.t === "none"
               ? some({ t: "before", before: b.before.value })
               : none)(body.value[1]);
   const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_ms) : none;
   return body.t === "err"
     ? invalid(body.error)
     : revoke.t === "none"
-      ? invalid({ reason: "revoke form", message: "give either {tid, exp} to revoke one token or {before} to revoke every token issued before that time, not both" })
+      ? invalid({ reason: "revoke form", message: "give either {token_id, expires_at} to revoke one token or {before} to revoke every token issued before that time, not both" })
       : match(answer, {
           none: () => unavailable([]),
           some: (r) => {
@@ -713,7 +725,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
 const inNamespace = async (c: Call, namespace: Namespace, handle: (at: Call) => Promise<Answer>): Promise<Answer> => {
   const found = await locateNamespace(c.ctx, c.home, c.account, namespace, c.now);
   const status = found.value.status;
-  annotate("locate", { "locate.namespace": status, "locate.source": found.source, "locate.jurisdiction": found.value.place.jur, "locate.location_hint": found.value.place.loc });
+  annotate("locate", { "locate.namespace": status, "locate.source": found.source, "locate.jurisdiction": found.value.place.jurisdiction, "locate.location_hint": found.value.place.location_hint });
   return status === "missing"
     ? failed("not_found", found.touched, "namespace")
     : status === "unknown"
@@ -733,7 +745,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "namespace_create":
       return createNamespace(c, r.namespace, r.display_name);
     case "namespace_get":
-      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await call("entity", () => namespaceStub(c, r.namespace).get(), P.LIMITS.rpc_entity_ms), read("namespace"));
+      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await hedged("entity", () => namespaceStub(c, r.namespace).get(), P.LIMITS.rpc_entity_ms), read("namespace"));
     case "namespace_patch":
       return patchNamespace(c, r.namespace);
     case "namespace_audit":
@@ -745,7 +757,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "issue_put":
       return inNamespace(c, r.namespace, (at) => createIssue(at, r.namespace, some({ key: r.key, display_key: r.display_key })));
     case "issue_get":
-      return bare.t === "err" ? invalid(bare.error) : inNamespace(c, r.namespace, async (at) => showEntity(at, await call("entity", () => issueStub(at, r.namespace, r.key).get(), P.LIMITS.rpc_entity_ms), read("issue")));
+      return bare.t === "err" ? invalid(bare.error) : inNamespace(c, r.namespace, async (at) => showEntity(at, await hedged("entity", () => issueStub(at, r.namespace, r.key).get(), P.LIMITS.rpc_entity_ms), read("issue")));
     case "issue_patch":
       return inNamespace(c, r.namespace, (at) => patchIssue(at, r.namespace, r.key));
     case "comment_list":
@@ -799,8 +811,7 @@ const audit = async (c: Call, namespace: Namespace): Promise<Answer> => {
   const verdicts = await Promise.all(
     rows.map(async (row) => {
       // The row's id is its entity's name: ask that entity directly.
-      const answer = await call(
-        "entity",
+      const answer = await hedged("entity",
         () => stubOf(c.ctx.exports.IssueDO, c.where, row.id, P.LIMITS.rpc_entity_ms).audit({ shard, revision: row.revision }),
         P.LIMITS.rpc_entity_ms,
       );
@@ -854,8 +865,8 @@ const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Kn
         ? { answer: await mintToken(env, request, principal, now), attrs: base }
         : { answer: insufficient("a magic token only mints tokens"), attrs: base };
     case "token": {
-      const attrs: Attrs = { ...base, account: principal.account, jurisdiction: principal.claims.jur, location_hint: principal.claims.loc, "token.tid": principal.claims.tid, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
-      const c: Call = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jur: principal.claims.jur, loc: principal.claims.loc }, where: { jur: principal.claims.jur, loc: principal.claims.loc }, tid: principal.claims.tid, touched: authn.touched };
+      const attrs: Attrs = { ...base, account: principal.account, jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint, "token.id": principal.claims.token_id, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
+      const c: Call = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), touched: authn.touched };
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace.
       return r.t === "token_mint"

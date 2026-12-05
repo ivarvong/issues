@@ -357,7 +357,13 @@ const patchLive = (s: State, l: Live, m: Patch, env: Env): Step => {
     case "mismatch":
       return failing(s, "conflict", env);
     case "same":
-      return stale ? failing(s, "precondition_failed", env) : showing(s, l, some(l.sync.revision), env);
+      // A patch that changes nothing is still a request that was answered: its key is remembered, so the
+      // same key with a different body is refused, not applied.
+      return stale
+        ? failing(s, "precondition_failed", env)
+        : replayed
+          ? showing(s, l, some(l.sync.revision), env)
+          : replying(drive(s, [{ t: "store_op", op: m.op, hash: m.hash }], env), { t: "entity", created: false, live: l, wait: some(l.sync.revision) });
     case "changed": {
       // Every change sends the row: a list item always carries the entity's revision and updated_at.
       const live = bump(l, a.data, m.op, env.now);

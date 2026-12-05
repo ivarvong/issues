@@ -56,6 +56,22 @@ export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number
   return answer;
 };
 
+// A call that is slow to answer is sent once more, and whichever answers first is the answer. Safe only
+// because every method is idempotent and `work` builds the same request each time it runs. It costs a second
+// call only when the first is already late, and it is reported, so a stalling object shows up as a count.
+export const hedged = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Option<T>> => {
+  const first = call(site, work, ms);
+  const early = await bounded(first, Math.min(ms, LIMITS.rpc_hedge_ms));
+  const answered = (p: Promise<Option<T>>): Promise<Option<T>> => p.then((a) => (a.t === "some" ? a : Promise.reject(new Error("unanswered"))));
+  const late = async (): Promise<Option<T>> => {
+    const second = call(site, work, Math.max(1, ms - LIMITS.rpc_hedge_ms));
+    const winner = await Promise.any([answered(first).then((a) => ({ a, by: "first" })), answered(second).then((a) => ({ a, by: "second" }))]).catch(() => ({ a: none, by: "neither" }));
+    annotate("rpc.hedged", { site, after_ms: LIMITS.rpc_hedge_ms, outcome: winner.by });
+    return winner.a;
+  };
+  return early.t === "some" ? early.value : late();
+};
+
 // Stub options: the runtime may retry a retryable method, but starts no retry after our bound has passed.
 export const within = (ms: number): DurableObjectNamespaceGetDurableObjectOptions => ({
   retry: { maxRetries: 2, timeoutMs: Math.min(60_000, Math.max(500, ms)) },
@@ -66,21 +82,21 @@ export const within = (ms: number): DurableObjectNamespaceGetDurableObjectOption
 // part of every address: the same name in another jurisdiction is another object. The location hint counts
 // only the first time an object is reached, which is when it is created.
 type Class = Rpc.DurableObjectBranded;
-export const spaceOf = <T extends Class>(namespace: DurableObjectNamespace<T>, place: Place): DurableObjectNamespace<T> => (place.jur === "" ? namespace : namespace.jurisdiction(place.jur));
+export const spaceOf = <T extends Class>(namespace: DurableObjectNamespace<T>, place: Place): DurableObjectNamespace<T> => (place.jurisdiction === "" ? namespace : namespace.jurisdiction(place.jurisdiction));
 export const stubOf = <T extends Class>(namespace: DurableObjectNamespace<T>, place: Place, name: string, ms: number): DurableObjectStub<T> =>
-  spaceOf(namespace, place).getByName(name, { ...within(ms), ...(place.loc === "" ? {} : { locationHint: place.loc }) });
+  spaceOf(namespace, place).getByName(name, { ...within(ms), ...(place.location_hint === "" ? {} : { locationHint: place.location_hint }) });
 // An object's own place: the jurisdiction of its id. Every object it calls is in the same one. It passes no
 // hint: an object it creates is placed near itself.
 export const placeOf = (id: DurableObjectId): Place => {
-  const jur = JURISDICTIONS.find((j) => j === id.jurisdiction);
-  return { jur: getOr(option(jur), ""), loc: "" };
+  const jurisdiction = JURISDICTIONS.find((j) => j === id.jurisdiction);
+  return { jurisdiction: getOr(option(jurisdiction), ""), location_hint: "" };
 };
 
 // A place as it travels in an internal URL (the cached config and list entrypoints): part of the cache key.
-export const placeQuery = (place: Place): string => `?jur=${place.jur}&loc=${place.loc}`;
+export const placeQuery = (place: Place): string => `?jurisdiction=${place.jurisdiction}&location_hint=${place.location_hint}`;
 export const placeFrom = (url: URL): Place => ({
-  jur: getOr(option(JURISDICTIONS.find((j) => j === url.searchParams.get("jur"))), ""),
-  loc: getOr(option(LOCATIONS.find((l) => l === url.searchParams.get("loc"))), ""),
+  jurisdiction: getOr(option(JURISDICTIONS.find((j) => j === url.searchParams.get("jurisdiction"))), ""),
+  location_hint: getOr(option(LOCATIONS.find((l) => l === url.searchParams.get("location_hint"))), ""),
 });
 
 // Test builds may shrink limits (a row cap of 3 is easier to reach than 1,000,000).

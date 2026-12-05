@@ -208,7 +208,7 @@ export abstract class EntityDO extends DurableObject {
     const committed = after.t === "live" && after.sync.revision > (before.t === "live" ? before.sync.revision : 0);
     const calling = step.effects.some((e) => e.t === "call_shard");
     (after.t === "live" && committed && !calling ? [after] : []).forEach((live) => this.emit(live, none));
-    transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity, placeOf(this.ctx.id).jur);
+    transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity, placeOf(this.ctx.id).jurisdiction);
     return step.reply;
   }
 

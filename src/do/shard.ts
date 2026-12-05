@@ -203,7 +203,7 @@ export class IndexShard extends DurableObject {
     const rows = this.rows();
     annotate("shard.put", {
       method: "put",
-      jurisdiction: placeOf(this.ctx.id).jur,
+      jurisdiction: placeOf(this.ctx.id).jurisdiction,
       outcome: st.reply.outcome,
       id: i.row.id,
       revision: i.row.revision,

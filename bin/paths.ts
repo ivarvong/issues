@@ -89,7 +89,7 @@ const path = (id: string, group: string, claim: string, expect: Expect, needs: r
   save,
 });
 const eventually = (within_ms: number, p: Path): Path => ({ ...p, within_ms });
-const tokenOf = (name: string): Path["save"] => (_got, body) => ({ [`token.${name}`]: text(body, "token"), [`tid.${name}`]: text(body, "tid"), [`exp.${name}`]: String(number(body, "exp")) });
+const tokenOf = (name: string): Path["save"] => (_got, body) => ({ [`token.${name}`]: text(body, "token"), [`token_id.${name}`]: text(body, "token_id"), [`expires_at.${name}`]: String(number(body, "expires_at")) });
 const etagAs = (name: string): Path["save"] => (got) => ({ [name]: getOr(option(got.headers.get("etag")), ""), ...readToken(got) });
 const readToken = (got: Got): Flat => match(option(got.headers.get("x-read-token")), { some: (rt) => ({ rt }), none: () => ({}) });
 const nextPage = (got: Got): Flat => ({ next: getOr(map(option(/<https?:\/\/[^/]+([^>]+)>/.exec(getOr(option(got.headers.get("link")), ""))), (m) => String(m[1])), "") });
@@ -103,7 +103,7 @@ const WROTE = ["issue.transition", "IndexShard.put", "shard.put"];
 // A fresh object has no send in flight, so its first revision's stream.send is its own. Later revisions may ride on
 // an earlier request's send (one send at a time per object), so only creates require the line.
 const CREATED = [...WROTE, "stream.send"];
-const mint = (scope: string, act: readonly string[], ttl_seconds: number, auth: string, account: Flat = {}): Req => SEND("POST", "/v1/tokens", { ...account, scope, act, ttl_seconds }, {}, auth);
+const mint = (scope: string, actions: readonly string[], ttl_seconds: number, auth: string, account: Flat = {}): Req => SEND("POST", "/v1/tokens", { ...account, scope, actions, ttl_seconds }, {}, auth);
 
 const table: readonly Path[] = [
   // ---- tokens
@@ -207,7 +207,7 @@ const table: readonly Path[] = [
   // ---- tokens that stop working
   path("token-expired-401", "token", "An expired token is refused at the gateway: expiry is checked on every request, without calling an object.", { status: 401, outcome: "401", op: "issue.get", "touch.total": 0, "calls.IssueDO": 0 }, [], () => GET(FIX, {}, "short")),
   path("token-revoke-invalid-400", "token", "A revoke request that names neither a token nor a time is refused at the gateway.", { status: 400, outcome: "400", op: "token.revoke", "calls.AccountConfigDO": 0 }, [], () => SEND("POST", "/v1/tokens/revoke", {})),
-  path("token-revoke-200", "token", "Revoking a token is the one request path that calls the account's config object directly.", { status: 200, outcome: "ok", op: "token.revoke", "touch.config": 1, "touch.issue": 0, "touch.namespace": 0, "touch.shard": 0, "out.gateway": "AccountConfigDO.revoke,ConfigEntry" }, ["AccountConfigDO.revoke", "config.transition", "ConfigEntry POST /purge"], (v) => SEND("POST", "/v1/tokens/revoke", { tid: v("tid.victim"), exp: Number(v("exp.victim")) })),
+  path("token-revoke-200", "token", "Revoking a token is the one request path that calls the account's config object directly.", { status: 200, outcome: "ok", op: "token.revoke", "touch.config": 1, "touch.issue": 0, "touch.namespace": 0, "touch.shard": 0, "out.gateway": "AccountConfigDO.revoke,ConfigEntry" }, ["AccountConfigDO.revoke", "config.transition", "ConfigEntry POST /purge"], (v) => SEND("POST", "/v1/tokens/revoke", { token_id: v("token_id.victim"), expires_at: Number(v("expires_at.victim")) })),
   eventually(75_000, path("token-revoked-401", "token", "A revoked token is refused within the revocation record's staleness bound (30 s in isolate memory, then a cached read). Eventually, not at once: see attempts and waited_ms.", { status: 401, outcome: "401", op: "issue.get", "touch.total": 0, "calls.IssueDO": 0 }, [], () => GET(FIX, {}, "victim"))),
 
   // ---- archive: last, because it stops writes to the namespace
@@ -358,7 +358,7 @@ const byId = (events: readonly unknown[]): readonly unknown[] =>
 const ACTORS = ["IssueDO", "NamespaceDO", "IndexShard", "AccountConfigDO", "ListEntry", "ConfigEntry"];
 const HOSTS: Readonly<Record<string, string>> = { "config.internal": "ConfigEntry", "list.internal": "ListEntry" };
 const GATEWAY_KEYS = ["op", "outcome", "status", "account", "namespace", "indexed", "rehome", "index_lag_ms", "pool.k", "pool.version", "cache.status", "config.miss", "minted.scope"];
-const LOG_DROP = ["span", "token.tid", "minted.tid", "level"];
+const LOG_DROP = ["span", "token.id", "minted.id", "level"];
 
 type Span = Readonly<{
   span_id: string;

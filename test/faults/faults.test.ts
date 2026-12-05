@@ -220,3 +220,30 @@ test("a seal that lands while a growth step waits on its shards is not overwritt
   const after = await config.getPool({ pool });
   expect([after.record.writable.includes(`${pool}#0`), after.record.version >= sealed.record.version, after.record.listable.length]).toEqual([false, true, 4]);
 });
+
+test("an issue that is slow to answer is asked once more: the write happens once, is answered, and the hedge is reported", async () => {
+  const w = await world("f-hedge");
+  const quiet = logged();
+  const count = { n: 0 };
+  // the first call to the issue does its work and never answers
+  vi.spyOn(door, "pass").mockImplementation((at, work) => {
+    count.n += at === "entity" ? 1 : 0;
+    return at === "entity" && count.n === 1 ? work().then(() => new Promise<never>(() => none)) : pass(at, work);
+  });
+  const created = await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "once" });
+  const lines = quiet().filter((l) => l.includes('"rpc.hedged"'));
+  heal();
+  const made = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  vi.spyOn(door, "pass").mockImplementation((at, work) => {
+    count.n += at === "entity" ? 1 : 0;
+    return at === "entity" && count.n === 3 ? work().then(() => new Promise<never>(() => none)) : pass(at, work);
+  });
+  const comment = await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "once" });
+  const hedges = quiet().filter((l) => l.includes('"rpc.hedged"'));
+  heal();
+  const comments = await get(w.token, `${w.namespace}/issues/a/comments`);
+  // 200, not 201: the second call found the write already made (by the first), which is what a replay is.
+  expect([created.status, lines.length, made.status, comment.status, count.n]).toEqual([404, 1, 201, 200, 4]);
+  expect(hedges.some((l) => l.includes('"outcome":"second"') && l.includes('"site":"entity"'))).toBe(true);
+  expect(getOr(map(read(comments, object({ items: array(object({ body: str })) })), (b) => b.items.length), -1)).toBe(1);
+});

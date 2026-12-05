@@ -35,7 +35,8 @@ This is pre-release software: the API can change without notice. The examples be
 ## Conventions
 
 - **Names.** A namespace name is 1 to 64 characters and an issue key 1 to 128, from `A-Z a-z 0-9 . _ -`. The names `.` and `..` cannot be used. Names are case-insensitive: `Fix-Login` and `fix-login` are the same issue, displayed as first written.
-- **Bodies** are JSON objects. `Content-Type` is not required. If a JSON object repeats a key, the last one counts, as in any JSON parser.
+- **Bodies** are JSON objects in UTF-8. Bytes that are not UTF-8, a NUL character or an unpaired surrogate in any string are a `400`: text is stored as sent or not at all. `Content-Type` is not required. If a JSON object repeats a key, the last one counts, as in any JSON parser.
+- **Methods.** Only the methods in the endpoint table exist: `HEAD` and `OPTIONS` are `405`. This is a server-to-server API with no CORS headers, so a browser page cannot call it directly, and none are planned.
 - **Timestamps** are ISO 8601, UTC.
 - **Lengths** are counted in Unicode code points: an emoji is one character.
 - **Caching.** Every response carries `Cache-Control: private, no-cache` (`no-store` when it holds a token): keep a copy if you like, and revalidate it with its `ETag`.
@@ -91,7 +92,9 @@ Use a fresh key (1 to 128 characters, a UUID is ideal) for each logical write, a
 | Patch an issue or namespace | `200` and the thing as it is now. Nothing changes | for 24 hours (and at most its 1,024 most recent patches) |
 
 - A key belongs to the thing it was sent to. The same key on two issues is two writes.
-- A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request.
+- A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request. Bodies are compared as JSON values, so key order and spacing do not matter; `{"labels":["a","b"]}` and `{"labels":["b","a"]}` are different bodies.
+- A patch that changes nothing still uses up its key.
+- A write that the service had to send twice internally can answer `200` where you expected `201`. The write happened once, and the body is the thing as it is.
 - A retry of a write that succeeded is answered the same way after the namespace is archived.
 - A replayed patch changes nothing even when other writes landed in between:
 
@@ -104,6 +107,8 @@ Use a fresh key (1 to 128 characters, a UUID is ideal) for each logical write, a
 ### Conditional changes: `If-Match`
 
 Every issue and namespace has a `revision` that goes up by one on each change, and its `ETag` is that revision. `If-Match: "<revision>"` on a `PATCH` applies the change only if nothing else has changed it since; otherwise `412 precondition_failed`, and you read again and retry. Without `If-Match`, or with `If-Match: *`, the last write wins. `"3"`, `W/"3"` and `3` are all accepted.
+
+A create takes no `If-Match`: there is nothing yet to match, so it is a `400`. Use `Idempotency-Key` to make a create safe to retry.
 
 ### Seeing your own write: `X-Indexed` and `X-Read-Token`
 
@@ -250,6 +255,7 @@ An item is the issue without its `body`.
 | `per_page` | 0 to 100 | 30 |
 | `after` | the cursor from a `Link` header | |
 
+- **Paging by `sort=updated` can miss an issue that changes during the walk:** it moves behind or ahead of your cursor. It never returns one twice. To sync everything changed since a time, page with `sort=updated&direction=asc&since=<last updated_at you saw>`, and start the next sync from the last `updated_at` you read. `sort=created` does not have this problem.
 - **Paging:** follow `Link: <...>; rel="next"` until there is no `Link` header. A cursor belongs to the query that produced it: used with different filters or order it is a `400`.
 - **Size:** `per_page=0` returns `{"items":[],"counts":{"total":3}}`. `total` is an estimate of all issues in the namespace, whatever their state; filters do not apply to it. For an exact or filtered count, page through.
 - **`ETag`:** equal ETags mean equal responses. An ETag is specific to the exact query, so `If-None-Match` answers `304` only for the query that produced it.
@@ -312,17 +318,17 @@ A token belongs to one account and carries a scope, a set of actions and an expi
 
 ```
 POST /v1/tokens
-{"scope":"docs/fix-login","act":["read"],"ttl_seconds":60}
+{"scope":"docs/fix-login","actions":["read"],"ttl_seconds":60}
 
 201
 Cache-Control: no-store
-{"token":"<token>","tid":"32bb7188-9639-4e47-823a-9257914b4919","account":"readme","scope":"docs/fix-login","act":["read"],"exp":1796497721}
+{"token":"<token>","token_id":"32bb7188-9639-4e47-823a-9257914b4919","account":"readme","scope":"docs/fix-login","actions":["read"],"expires_at":1796497721}
 ```
 
 | Field | Rule |
 |---|---|
 | `scope` | required. `*` (the whole account), `{namespace}` (one namespace) or `{namespace}/{key}` (one issue), in lower case |
-| `act` | required. A non-empty list from `read`, `write`, `admin`, `mint` |
+| `actions` | required. A non-empty list from `read`, `write`, `admin`, `mint` |
 | `ttl_seconds` | required. 1 to 7,776,000 (90 days). There is no default |
 | `jurisdiction` | optional, operator token only. `eu`, `us` or `fedramp`. See [Data location](#data-location) |
 | `location_hint` | optional, operator token only. `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me` |
@@ -330,7 +336,7 @@ Cache-Control: no-store
 
 - Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`.
 - The namespace or issue named by the scope need not exist yet.
-- Keep `tid` and `exp` from the response: you need both to revoke the token.
+- Keep `token_id` and `expires_at` from the response: you need both to revoke the token.
 
 ### Data location
 
@@ -365,7 +371,7 @@ The operator gives you one of two things.
   ```
   POST /v1/tokens
   Authorization: Bearer <operator token>
-  {"account":"readme","scope":"*","act":["read","write","admin","mint"],"ttl_seconds":3600}
+  {"account":"readme","scope":"*","actions":["read","write","admin","mint"],"ttl_seconds":3600}
   ```
 
   On any other endpoint an operator token gets `403`.
@@ -377,16 +383,17 @@ Accounts are isolated: a token for one account gets `404` for another account's 
 Needs `admin` on scope `*`. Send exactly one of two forms:
 
 ```
-POST /v1/tokens/revoke   {"tid":"<token id>","exp":1796497721}     one token
+POST /v1/tokens/revoke   {"token_id":"<token id>","expires_at":1796497721}     one token
 POST /v1/tokens/revoke   {"before":1796490000}                      every token issued before this Unix time
 
 200
 {"revoked_before":0,"revoked":1}
 ```
 
-- The answer is the account's revocation state after the call: the `before` mark in force, and how many single tokens are revoked. It does not say whether the `tid` named a real token.
+- `token_id` is the UUID returned at mint and `expires_at` that token's own. `before` is in **seconds** and cannot be later than now: a time in milliseconds, or in the future, is a `400`, because it would also revoke tokens not yet minted.
+- The answer is the account's revocation state after the call: the `before` mark in force, and how many single tokens are revoked. It does not say whether the `token_id` named a real token.
 - **A revocation is in force everywhere within about 10 seconds.** Until then the token may be refused on one request and accepted on the next.
-- **Revoking a token revokes every token minted from it,** and from those, at any depth. A token can be at most 8 generations from an operator-minted one.
+- **Revoking a token revokes every token minted from it,** and from those, at any depth. A token can be at most 8 generations from an operator-minted one; a mint past that is `403`.
 
 ## Errors
 
@@ -447,6 +454,7 @@ There is no request rate limit today.
 
 - **A `500` is a bug.** The service is built never to answer one.
 - **A `503` means part of the service did not answer within its time bound** (5 seconds at most for a write, 10 for a list), so a request never hangs. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
+- **Alpha: the data is reset without notice.** Until release, a deploy may empty the service and invalidate every token. Each reset is announced on [issue #6](https://github.com/ivarvong/issues/issues/6) after the fact. Do not keep anything here you cannot recreate.
 - **Objective:** 99.99% of requests answered without a server error.
 - **Typical latency** inside the service: read 15 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 500 ms for the list index, and normally hears back in about 70 ms). Reuse connections: a new connection adds about 120 ms.
 

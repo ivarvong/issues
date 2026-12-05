@@ -20,6 +20,12 @@ export const call = async (token: string, method: string, path: string, body: Op
   return { status: res.status, body: json(text), headers: res.headers, touched: andThen(andThen(option(res.headers.get("x-touched")), json), touchedOf) };
 };
 
+// A body sent byte for byte, for what JSON.stringify cannot produce.
+export const raw = async (token: string, method: string, path: string, body: BodyInit, headers: Headers_ = {}): Promise<Got> => {
+  const res = await exports.default.fetch(new Request(`https://issues.test${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, body }));
+  return { status: res.status, body: json(await res.text()), headers: res.headers, touched: none };
+};
+
 export const get = (token: string, path: string, headers: Headers_ = {}): Promise<Got> => call(token, "GET", path, none, headers);
 export const send = (token: string, method: string, path: string, body: unknown, headers: Headers_ = {}): Promise<Got> =>
   call(token, method, path, some(body), headers);
@@ -32,10 +38,10 @@ const tokenOf = (got: Got): string => getOr(map(read(got, object({ token: str })
 
 // Mint from the magic token: an account-wide token for `account`.
 export const mint = async (account: string): Promise<string> =>
-  tokenOf(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account, scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 }));
+  tokenOf(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }));
 // Mint a narrower token from one already held.
-export const narrow = async (token: string, scope: string, act: readonly string[]): Promise<string> =>
-  tokenOf(await send(token, "POST", "/v1/tokens", { scope, act, ttl_seconds: 60 }));
+export const narrow = async (token: string, scope: string, actions: readonly string[]): Promise<string> =>
+  tokenOf(await send(token, "POST", "/v1/tokens", { scope, actions, ttl_seconds: 60 }));
 
 export type World = Readonly<{ token: string; name: string; namespace: string }>;
 // A token and a fresh namespace. Each test names its own, so tests do not depend on each other.

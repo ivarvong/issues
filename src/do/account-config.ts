@@ -16,7 +16,7 @@ import { all, hasTable, one } from "./sql.ts";
 
 const DDL = [
   "CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS revoked (tid TEXT PRIMARY KEY, exp INTEGER NOT NULL) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL)",
 ];
 // The revocation record is bounded (LIMITS.max_revoked). At the bound, a single-token revocation is refused
@@ -39,7 +39,7 @@ export const poolRecordOf: Decoder<P.PoolRecord> = object({ version: int, listab
 
 export type PoolReply = Readonly<{ outcome: Outcome; record: P.PoolRecord; touched: Touched }>;
 export type RevocationsReply = Readonly<{ outcome: Outcome; full: boolean; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
-export type Revoke = Readonly<{ t: "token"; tid: string; exp: number }> | Readonly<{ t: "before"; before: number }>;
+export type Revoke = Readonly<{ t: "token"; token_id: string; expires_at: number }> | Readonly<{ t: "before"; before: number }>;
 
 type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;
 
@@ -98,7 +98,7 @@ export class AccountConfigDO extends DurableObject {
   private async step(pool: string, m: P.ConfigMsg): Promise<PoolReply> {
     const before = this.stored(pool);
     const run = await this.drive(pool, P.poolStep(pool, before, m, limitsOf(this.env)), [this.self()]);
-    annotate("config.transition", { method: m.t, jurisdiction: placeOf(this.ctx.id).jur, outcome: "ok", "pool.version": run.record.version, "pool.k": run.record.listable.length, growth: run.record.growth.t });
+    annotate("config.transition", { method: m.t, jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome: "ok", "pool.version": run.record.version, "pool.k": run.record.listable.length, growth: run.record.growth.t });
     return { outcome: "ok", record: run.record, touched: run.touched };
   }
 
@@ -120,7 +120,7 @@ export class AccountConfigDO extends DurableObject {
     return {
       revoked_before: exists ? getOr(map(one(sql, object({ revoked_before: int }), "SELECT revoked_before FROM revocation"), (r) => r.revoked_before), 0) : 0,
       // The table never holds more than LIMITS.max_revoked unexpired rows (see `revoke`), so this is the whole set.
-      revoked: exists ? all(sql, object({ tid: str }), "SELECT tid FROM revoked WHERE exp > ?", Math.floor(Date.now() / 1000)).map((r) => r.tid) : [],
+      revoked: exists ? all(sql, object({ token_id: str }), "SELECT token_id FROM revoked WHERE expires_at > ?", Math.floor(Date.now() / 1000)).map((r) => r.token_id) : [],
     };
   }
 
@@ -134,11 +134,11 @@ export class AccountConfigDO extends DurableObject {
     const max = limitsOf(this.env).max_revoked;
     const full = this.ctx.storage.transactionSync(() => {
       DDL.forEach((ddl) => sql.exec(ddl));
-      sql.exec("DELETE FROM revoked WHERE exp <= ?", now_s); // expired entries are dropped on later writes
-      const held = getOr(map(one(sql, object({ n: int }), "SELECT count(*) AS n FROM revoked WHERE tid != ?", i.t === "token" ? i.tid : ""), (r) => r.n), 0);
+      sql.exec("DELETE FROM revoked WHERE expires_at <= ?", now_s); // expired entries are dropped on later writes
+      const held = getOr(map(one(sql, object({ n: int }), "SELECT count(*) AS n FROM revoked WHERE token_id != ?", i.t === "token" ? i.token_id : ""), (r) => r.n), 0);
       switch (i.t) {
         case "token":
-          (held < max ? [i] : []).forEach((r) => sql.exec("INSERT OR REPLACE INTO revoked (tid, exp) VALUES (?, ?)", r.tid, r.exp));
+          (held < max ? [i] : []).forEach((r) => sql.exec("INSERT OR REPLACE INTO revoked (token_id, expires_at) VALUES (?, ?)", r.token_id, r.expires_at));
           return held >= max;
         case "before":
           sql.exec(
@@ -148,7 +148,7 @@ export class AccountConfigDO extends DurableObject {
           return false;
       }
     });
-    annotate("config.transition", { method: "revoke", jurisdiction: placeOf(this.ctx.id).jur, outcome: full ? "full" : "ok" });
+    annotate("config.transition", { method: "revoke", jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome: full ? "full" : "ok" });
     return { ...this.getRevocations(), full };
   }
 

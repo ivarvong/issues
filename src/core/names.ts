@@ -31,7 +31,7 @@ export const key = (raw: string): Option<Key> => fold<"key">(raw, MAX_KEY);
 // Durable Object names: pure functions of the token's account and the URL's names.
 // EPOCH is part of every name. Pre-release, a change to stored shapes bumps it and starts an empty world
 // instead of migrating; the old objects stay where they were, unreachable.
-const EPOCH = "6";
+const EPOCH = "7";
 export const issueName = (a: Account, n: Namespace, k: Key): string => `issue:${EPOCH}/${a}/${n}/${k}`;
 export const namespaceName = (a: Account, n: Namespace): string => `namespace:${EPOCH}/${a}/${n}`;
 export const accountName = (a: Account): string => `account:${EPOCH}/${a}`;
@@ -47,6 +47,10 @@ export const parseShard = (name: string): Option<ShardRef> =>
 // `idx:{account}` or `idx:{account}/{namespace}` -> the account that owns the pool.
 export const poolAccount = (pool: string): Option<Account> =>
   andThen(option(/^idx:[^/]+\/([^/]+)(\/.*)?$/.exec(pool)), (m) => account(String(m[1])));
+
+// The namespace a pool indexes: some for a namespace's issue pool, none for the account's pool of namespaces.
+export const poolNamespace = (pool: string): Option<string> =>
+  andThen(option(/^idx:[^/]+\/[^/]+\/(.+)$/.exec(pool)), (m) => map(option(m[1]), String));
 
 // Resource path used by token scopes: '' for the account, `{namespace}`, or `{namespace}/{key}`.
 export type Resource = Readonly<{ t: "account" }> | Readonly<{ t: "namespace"; namespace: Namespace }> | Readonly<{ t: "issue"; namespace: Namespace; key: Key }>;

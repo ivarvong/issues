@@ -3,7 +3,7 @@ import { evictAllDurableObjects } from "cloudflare:test";
 import { expect, test } from "vitest";
 import { array, int, json, object, str } from "../../src/core/decode.ts";
 import { getOr, map, none, some } from "../../src/core/option.ts";
-import { call, errorCode, get, header, idem, mint, narrow, read, send, world } from "../support/client.ts";
+import { call, errorCode, get, header, idem, mint, narrow, raw, read, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -110,8 +110,8 @@ test("tokens: garbage is 401, scope and actions are enforced with 403, a token c
   expect((await get(reader, `${w.namespace}/issues`)).status).toBe(403);
   expect((await send(reader, "PATCH", `${w.namespace}/issues/one`, { title: "no" })).status).toBe(403);
   expect((await get(await mint("other"), `${w.namespace}/issues/one`)).status).toBe(404); // another account, another address
-  expect((await send(w.token, "POST", "/v1/tokens", { scope: "*", act: ["read"], ttl_seconds: 6000 })).status).toBe(403);
-  expect((await send(reader, "POST", "/v1/tokens", { scope: "*", act: ["read"], ttl_seconds: 10 })).status).toBe(403);
+  expect((await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 6000 })).status).toBe(403);
+  expect((await send(reader, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 10 })).status).toBe(403);
 });
 
 test("an archived namespace refuses creates and still serves reads", async () => {
@@ -222,17 +222,17 @@ test("a scoped token with mint can mint inside its scope and nowhere else; wrong
   const w = await world("api-mint2");
   const scope = w.namespace.split("/").slice(-1).join("");
   const parent = await narrow(w.token, scope, ["read", "mint"]);
-  const child = await send(parent, "POST", "/v1/tokens", { scope: `${scope}/one`, act: ["read"], ttl_seconds: 60 });
+  const child = await send(parent, "POST", "/v1/tokens", { scope: `${scope}/one`, actions: ["read"], ttl_seconds: 60 });
   expect(child.status).toBe(201);
-  expect((await send(parent, "POST", "/v1/tokens", { scope: "*", act: ["read"], ttl_seconds: 60 })).status).toBe(403);
-  expect((await send(parent, "POST", "/v1/tokens", { scope, act: ["write"], ttl_seconds: 60 })).status).toBe(403);
+  expect((await send(parent, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 60 })).status).toBe(403);
+  expect((await send(parent, "POST", "/v1/tokens", { scope, actions: ["write"], ttl_seconds: 60 })).status).toBe(403);
   const noMint = await narrow(w.token, scope, ["read"]);
-  expect((await send(noMint, "POST", "/v1/tokens", { scope, act: ["read"], ttl_seconds: 60 })).status).toBe(403);
-  const bad = await send(w.token, "POST", "/v1/tokens", { scope, act: ["read"], ttl_seconds: 0 });
+  expect((await send(noMint, "POST", "/v1/tokens", { scope, actions: ["read"], ttl_seconds: 60 })).status).toBe(403);
+  const bad = await send(w.token, "POST", "/v1/tokens", { scope, actions: ["read"], ttl_seconds: 0 });
   expect([bad.status, message(bad).startsWith("`ttl_seconds`")]).toEqual([400, true]);
   const wrong = await call(w.token, "DELETE", `${w.namespace}/issues/x`, none, {});
   expect([wrong.status, header(wrong, "allow")]).toEqual([405, "PUT, GET, PATCH"]);
-  expect((await send(w.token, "POST", "/v1/tokens/revoke", { tid: "t", exp: 1, before: 1 })).status).toBe(400);
+  expect((await send(w.token, "POST", "/v1/tokens/revoke", { token_id: "t", expires_at: 1, before: 1 })).status).toBe(400);
 });
 
 // ---- found by a reader with only the README and a token (GitHub #7 to #13) ----
@@ -270,7 +270,7 @@ test("bodies where none belong, array bodies and namespace-list filters are refu
   const w = await world("api-shape");
   expect((await send(w.token, "PUT", "/v1/namespaces/api-shape-b", { x: 1 }, idem("b"))).status).toBe(400);
   const arr = await send(w.token, "PUT", `${w.namespace}/issues/a`, [1], idem("a"));
-  expect([arr.status, message(arr)]).toEqual([400, "the body must be a JSON object"]);
+  expect([arr.status, message(arr)]).toEqual([400, "the body must be a JSON object in UTF-8, with no NUL and no unpaired surrogate in any string"]);
   expect((await get(w.token, "/v1/namespaces?labels=x")).status).toBe(400);
   expect((await get(w.token, "/v1/namespaces?state=active")).status).toBe(200);
   expect(message(await get(w.token, `${w.namespace}/issues/nope`))).toBe("no such issue in this namespace");
@@ -307,12 +307,12 @@ test("a body-only edit shows in lists: revision, updated_at and since", async ()
 
 test("revoking a token revokes every token minted from it", async () => {
   const w = await world("api-cascade");
-  const parent = object({ token: str, tid: str, exp: int });
-  const made = getOr(read(await send(w.token, "POST", "/v1/tokens", { scope: "*", act: ["read", "mint"], ttl_seconds: 300 }), parent), { token: "", tid: "", exp: 0 });
+  const parent = object({ token: str, token_id: str, expires_at: int });
+  const made = getOr(read(await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read", "mint"], ttl_seconds: 300 }), parent), { token: "", token_id: "", expires_at: 0 });
   const child = await narrow(made.token, "api-cascade", ["read", "mint"]);
   const grandchild = await narrow(child, "api-cascade", ["read"]);
   expect((await get(grandchild, w.namespace)).status).toBe(200);
-  expect((await send(w.token, "POST", "/v1/tokens/revoke", { tid: made.tid, exp: made.exp })).status).toBe(200);
+  expect((await send(w.token, "POST", "/v1/tokens/revoke", { token_id: made.token_id, expires_at: made.expires_at })).status).toBe(200);
   expect([(await get(made.token, w.namespace)).status, (await get(child, w.namespace)).status, (await get(grandchild, w.namespace)).status]).toEqual([401, 401, 401]);
   expect((await get(w.token, w.namespace)).status).toBe(200);
 });
@@ -339,8 +339,8 @@ test("a label filter pages in both directions and returns exactly the labelled i
 
 test("single-token revocations are bounded: past the bound a revocation is refused, never dropped", async () => {
   const token = await mint("revoke-cap");
-  const exp = Math.floor(Date.now() / 1000) + 600;
-  const revoke = (tid: string): Promise<Got> => send(token, "POST", "/v1/tokens/revoke", { tid, exp });
+  const expires_at = Math.floor(Date.now() / 1000) + 600;
+  const revoke = (token_id: string): Promise<Got> => send(token, "POST", "/v1/tokens/revoke", { token_id, expires_at });
   const first = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map((i) => revoke(`00000000-0000-4000-8000-00000000000${i}`)));
   expect(first.map((r) => r.status)).toEqual(Array(8).fill(200));
   const over = await revoke("00000000-0000-4000-8000-000000000009");
@@ -371,7 +371,7 @@ test("the body survives writes that do not touch it, and an eviction", async () 
 test("a place is set at mint, shown on the token, inherited, and cannot be changed by a minted token", async () => {
   const minted = object({ token: str, location_hint: str });
   const unset = { token: "", location_hint: "" };
-  const ask = { account: "placed", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 };
+  const ask = { account: "placed", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 };
   const hinted = getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, location_hint: "weur" }), minted), unset);
   expect(hinted.location_hint).toBe("weur");
   const namespace = "/v1/namespaces/home";
@@ -383,10 +383,10 @@ test("a place is set at mint, shown on the token, inherited, and cannot be chang
   // a hint is not part of an object's address: the same account without it sees the same data
   expect((await get(await mint("placed"), `${namespace}/issues/a`)).status).toBe(200);
   // inherited; may be repeated; may not be changed
-  const child = getOr(read(await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, location_hint: "weur" }), minted), unset);
+  const child = getOr(read(await send(hinted.token, "POST", "/v1/tokens", { scope: "home", actions: ["read"], ttl_seconds: 60, location_hint: "weur" }), minted), unset);
   expect([child.location_hint, (await get(child.token, `${namespace}/issues/a`)).status]).toEqual(["weur", 200]);
-  expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, location_hint: "apac" })).status).toBe(403);
-  expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, jurisdiction: "eu" })).status).toBe(403);
+  expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", actions: ["read"], ttl_seconds: 60, location_hint: "apac" })).status).toBe(403);
+  expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", actions: ["read"], ttl_seconds: 60, jurisdiction: "eu" })).status).toBe(403);
   // a jurisdiction is accepted at mint and shown; an unknown one is refused by name
   const eu = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, jurisdiction: "eu" });
   expect([eu.status, JSON.stringify(eu.body).includes('"jurisdiction":"eu"')]).toEqual([201, true]);
@@ -416,4 +416,66 @@ test("a namespace says where its issues live: set at create, shown, fixed, and i
   expect((await call(token, "PUT", "/v1/namespaces/plain", none, idem("p"))).status).toBe(201);
   const missing = await get(token, "/v1/namespaces/never-made/issues/a");
   expect([missing.status, JSON.stringify(missing.body).includes("namespace")]).toEqual([404, true]);
+});
+
+test("list items name their own namespace, and the namespace list has namespace-shaped items", async () => {
+  const w = await world("shape");
+  await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "One" }, idem("a"));
+  const listed = await get(w.token, `${w.namespace}/issues`);
+  const namespaces = await get(w.token, "/v1/namespaces");
+  expect(getOr(map(read(listed, object({ items: array(object({ key: str, namespace: str })) })), (b) => b.items), [])).toEqual([{ key: "one", namespace: "shape" }]);
+  const shapes = getOr(map(read(namespaces, object({ items: array(object({ name: str, state: str })) })), (b) => b.items.filter((i) => i.name === "shape")), []);
+  expect(shapes).toEqual([{ name: "shape", state: "active" }]);
+});
+
+test("an Idempotency-Key identifies the request by meaning: re-serialized JSON replays, a no-op patch is remembered", async () => {
+  const w = await world("meaning");
+  const at = `${w.namespace}/issues/one`;
+  const first = await raw(w.token, "PUT", at, '{"title":"One","labels":["a"]}', idem("k"));
+  const again = await raw(w.token, "PUT", at, '{ "labels": ["a"],\n  "title": "One" }', idem("k"));
+  const other = await raw(w.token, "PUT", at, '{"title":"Two","labels":["a"]}', idem("k"));
+  expect([first.status, again.status, other.status, errorCode(other)]).toEqual([201, 200, 422, "key_reused"]);
+  const same = await send(w.token, "PATCH", at, { title: "One" }, idem("p")); // changes nothing
+  const reused = await send(w.token, "PATCH", at, { title: "Changed" }, idem("p"));
+  const after = await get(w.token, at);
+  expect([same.status, reused.status, errorCode(reused), getOr(map(read(after, issue), (i) => i.title), "")]).toEqual([200, 422, "key_reused", "One"]);
+});
+
+test("text must be text: invalid UTF-8, NUL and unpaired surrogates are refused, not rewritten", async () => {
+  const w = await world("text");
+  const bytes = new Uint8Array([...new TextEncoder().encode('{"title":"a'), 0xff, ...new TextEncoder().encode('"}')]);
+  const answers = [
+    await raw(w.token, "PUT", `${w.namespace}/issues/bad-bytes`, bytes, idem("a")),
+    await raw(w.token, "PUT", `${w.namespace}/issues/nul`, '{"title":"a\\u0000b"}', idem("b")),
+    await raw(w.token, "PUT", `${w.namespace}/issues/lone`, '{"title":"a\\ud800b"}', idem("c")),
+    await raw(w.token, "PUT", `${w.namespace}/issues/pair`, '{"title":"a\\ud83d\\ude00b"}', idem("d")),
+  ];
+  expect(answers.map((a) => a.status)).toEqual([400, 400, 400, 201]);
+  expect((await get(w.token, `${w.namespace}/issues/nul`)).status).toBe(404);
+});
+
+test("a create takes no If-Match, and a revocation that cannot mean what was intended is refused", async () => {
+  const w = await world("strict");
+  const conditional = await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "One" }, { ...idem("a"), "if-match": '"7"' });
+  expect([conditional.status, (await get(w.token, `${w.namespace}/issues/one`)).status]).toEqual([400, 404]);
+  const revokes = await Promise.all(
+    [{ before: Date.now() }, { before: Math.floor(Date.now() / 1000) + 86_400 }, { token_id: "nope", expires_at: 1 }, { token_id: crypto.randomUUID(), expires_at: 0 }].map((body) => send(w.token, "POST", "/v1/tokens/revoke", body)),
+  );
+  expect(revokes.map((r) => r.status)).toEqual([400, 400, 400, 400]);
+  expect((await get(w.token, w.namespace)).status).toBe(200); // the account is not locked out
+});
+
+test("a refused mint says which part is wrong, and a chain ends after its last generation with a 403", async () => {
+  const w = await world("mint-says");
+  const scope = await send(w.token, "POST", "/v1/tokens", { scope: "mint-says/P1", actions: ["read"], ttl_seconds: 60 });
+  const account = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "Acme", scope: "*", actions: ["read"], ttl_seconds: 60 });
+  expect([scope.status, message(scope).includes("`scope`"), message(scope).includes("`account`")]).toEqual([400, true, false]);
+  expect([account.status, message(account).includes("`account`"), message(account).includes("`scope`")]).toEqual([400, true, false]);
+  const next = (token: string): Promise<Got> => send(token, "POST", "/v1/tokens", { scope: "*", actions: ["mint"], ttl_seconds: 30 });
+  const chain = async (token: string, left: number): Promise<Got> => {
+    const got = await next(token);
+    return left === 0 || got.status !== 201 ? got : chain(getOr(map(read(got, object({ token: str })), (b) => b.token), ""), left - 1);
+  };
+  const last = await chain(w.token, 20);
+  expect([last.status, message(last).includes("generations")]).toEqual([403, true]);
 });

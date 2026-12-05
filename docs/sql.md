@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS meta (
 
 ```sql
 CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS revoked (tid TEXT PRIMARY KEY, exp INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL);
 ```
 
@@ -117,8 +117,8 @@ An issue or namespace object creates its whole schema once, in the transaction t
 |---|---|---|
 | Pool read | `SELECT record FROM pool WHERE name = ?` | primary key seek |
 | Pool change | `INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)` | 1 row |
-| Revocations read | `SELECT revoked_before FROM revocation`, `SELECT tid FROM revoked WHERE exp > ?` | at most 1,000 rows |
-| Revoke | `DELETE FROM revoked WHERE exp <= ?`, `SELECT count(*) AS n FROM revoked WHERE tid != ?`, then `INSERT OR REPLACE INTO revoked ...` or the `revocation` upsert | at most 1,000 rows read |
+| Revocations read | `SELECT revoked_before FROM revocation`, `SELECT token_id FROM revoked WHERE expires_at > ?` | at most 1,000 rows |
+| Revoke | `DELETE FROM revoked WHERE expires_at <= ?`, `SELECT count(*) AS n FROM revoked WHERE token_id != ?`, then `INSERT OR REPLACE INTO revoked ...` or the `revocation` upsert | at most 1,000 rows read |
 
 ## Audit of 2026-12-05
 

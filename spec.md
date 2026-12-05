@@ -231,16 +231,16 @@ Tokens are stateless signed bearer tokens. Verifying one on a warm isolate perfo
 
 | Claim | Type | Meaning |
 | --- | --- | --- |
-| `tid` | string | Token ID, a v4 UUID |
+| `token_id` | string | Token ID, a v4 UUID |
 | `account` | string | Account ID |
 | `scope` | string | `*`, `{namespace}` or `{namespace}/{key}`, normalized |
-| `act` | string array | Any of `read`, `write`, `admin`, `mint` |
-| `iat` | number | Issued at, seconds |
-| `exp` | number | Expiry, seconds. At most 90 days after `iat` |
+| `actions` | string array | Any of `read`, `write`, `admin`, `mint` |
+| `issued_at` | number | Issued at, seconds |
+| `expires_at` | number | Expiry, seconds. At most 90 days after `issued_at` |
 
 ### Authorization
 
-Each request has a resource path: empty for account-level calls, `{namespace}` for a namespace, `{namespace}/{key}` for an issue. A token allows the request when its `act` contains the endpoint's action and one of these holds:
+Each request has a resource path: empty for account-level calls, `{namespace}` for a namespace, `{namespace}/{key}` for an issue. A token allows the request when its `actions` contains the endpoint's action and one of these holds:
 
 - `scope` is `*`.
 - `scope` equals the resource path.
@@ -251,24 +251,24 @@ Account-level calls require `scope` of `*`.
 ### Verification
 
 1. Split the token, look up the key by `kid`, and verify the MAC with a constant-time comparison.
-2. Reject if `exp` has passed.
-3. Reject if `tid` is in the account's revocation record, or `iat` is before its `revoked_before`.
+2. Reject if `expires_at` has passed.
+3. Reject if `token_id` is in the account's revocation record, or `issued_at` is before its `revoked_before`.
 4. Apply the authorization check.
 
-Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for at most 5 minutes or until `exp`. Step 3 still runs on every request.
+Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for at most 5 minutes or until `expires_at`. Step 3 still runs on every request.
 
 ### Minting
 
-`POST /v1/tokens` with `{account?, scope, act, ttl_seconds}`.
+`POST /v1/tokens` with `{account?, scope, actions, ttl_seconds}`.
 
 - **Magic tokens:** the secret `MAGIC_TOKEN_HASHES` holds SHA-256 hashes of root tokens. A magic token may mint any token for any `account`. Compare hashes in constant time.
 - **Ordinary tokens** need `mint`. The new token must have the same `account`, a scope equal to or inside the minter's, actions that are a subset of the minter's, and an expiry no later than the minter's.
-- Minting writes nothing. Record `tid`, `account`, `scope` and the minter's `tid` as span attributes.
+- Minting writes nothing. Record `token_id`, `account`, `scope` and the minter's `token_id` as span attributes.
 
 ### Revocation
 
-- `POST /v1/tokens/revoke` with `{tid, exp}` or `{before}`. Requires `admin` with scope `*`.
-- `AccountConfigDO` stores `revoked_before` and a table of revoked `tid` values with their expiry. Expired entries are dropped on later writes.
+- `POST /v1/tokens/revoke` with `{token_id, expires_at}` or `{before}`. Requires `admin` with scope `*`.
+- `AccountConfigDO` stores `revoked_before` and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes.
 - The gateway reads the record through a cached entrypoint with `max-age=30, stale-while-revalidate=30, stale-if-error=3600`, and also keeps it in isolate memory for 30 seconds.
 - After a revoke, purge the record's cache tag, best effort.
 
@@ -414,7 +414,7 @@ getPool(pool: string): { outcome; record: PoolRecord; touched }
 grow(pool: string, seen_version: number): { outcome; record: PoolRecord; touched }
 seal(pool: string, shard: string): { outcome; record: PoolRecord; touched }
 getRevocations(): { outcome; revoked_before: number; revoked: string[]; touched }
-revoke(i: { tid?: string; exp?: number; before?: number }): { outcome; touched }
+revoke(i: { token_id?: string; expires_at?: number; before?: number }): { outcome; touched }
 
 interface PoolRecord {
   version: number;
@@ -435,7 +435,7 @@ All paths are under `/v1`, take `Authorization: Bearer {token}`, and return JSON
 | Method and path | Action | Purpose |
 | --- | --- | --- |
 | `POST /tokens` | `mint` | Mint a token |
-| `POST /tokens/revoke` | `admin`, scope `*` | Revoke by `tid` or by issue time |
+| `POST /tokens/revoke` | `admin`, scope `*` | Revoke by `token_id` or by issue time |
 | `GET /namespaces` | `read`, scope `*` | List namespaces |
 | `PUT /namespaces/{namespace}` | `admin` | Create a namespace if absent |
 | `GET /namespaces/{namespace}` | `read` | Read a namespace |
@@ -730,7 +730,7 @@ Use Workers Observability only. Tracing is automatic for RPC calls into Durable 
 | `index_lag_ms` | Time from commit to shard ack, on awaited writes |
 | `pool.k`, `pool.version` | From the pool record used |
 | `cache.status` | `Cf-Cache-Status` of the cached entrypoint's response, on lists |
-| `token.tid` | Token ID. Never log the token |
+| `token.token_id` | Token ID. Never log the token |
 
 ### Attributes elsewhere
 
@@ -898,7 +898,7 @@ These check platform behavior the design assumes. Report the results. Do not cha
 
 - [ ] **Revocation failure policy:** serve on a cached record up to 1 hour old, then `503`. With nothing cached, `503`.
 - [ ] **Token lifetime:** 90 days at most.
-- [ ] **Tokens are not recorded.** They cannot be listed, only revoked by `tid` or by issue time.
+- [ ] **Tokens are not recorded.** They cannot be listed, only revoked by `token_id` or by issue time.
 - [ ] **Namespace archive lag:** issue writes may be accepted for about 60 seconds after archiving.
 - [ ] **Comments are nested** under their issue in the URL, which differs from GitHub's flat comment path.
 - [ ] **The five limits** in the Control plane section are placeholders until the shard write budget is measured.

@@ -13,7 +13,7 @@ const namespace = `collapse-${Date.now().toString(36)}`;
 const call = (token: string, method: string, path: string, body: string, headers: Readonly<Record<string, string>>): Promise<Response> =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, ...(body === "" ? {} : { body }) });
 
-const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ account: "smoke", scope: "*", act: ["read", "write", "admin"], ttl_seconds: 600 }), {});
+const minted = await call(magic, "POST", "/v1/tokens", JSON.stringify({ account: "smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 600 }), {});
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
 await call(token, "PUT", `/v1/namespaces/${namespace}`, "", { "idempotency-key": namespace });
 await call(token, "POST", `/v1/namespaces/${namespace}/issues`, JSON.stringify({ title: "one" }), { "idempotency-key": "one" });

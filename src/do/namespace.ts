@@ -56,7 +56,7 @@ const kind: Kind = {
     map(one(sql, namespaceRow, "SELECT * FROM namespace"), (r) => ({
       t: "live",
       identity,
-      data: { t: "namespace", archived: r.archived === 1, list_max_age: r.list_max_age, place: { jur: r.jurisdiction, loc: r.location_hint } },
+      data: { t: "namespace", archived: r.archived === 1, list_max_age: r.list_max_age, place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint } },
       updated_at: r.updated_at,
       last_op: r.last_op,
       sync: { revision: r.revision, indexed_revision: r.indexed_revision, home: r.shard },
@@ -67,7 +67,7 @@ const kind: Kind = {
         sql.exec(
           `INSERT OR REPLACE INTO namespace (one, updated_at, archived, list_max_age, jurisdiction, location_hint, revision, shard, indexed_revision, last_op)
            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ...[l.updated_at, l.data.archived ? 1 : 0, l.data.list_max_age, l.data.place.jur, l.data.place.loc, l.sync.revision, nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
+          ...[l.updated_at, l.data.archived ? 1 : 0, l.data.list_max_age, l.data.place.jurisdiction, l.data.place.location_hint, l.sync.revision, nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
         );
         break;
       case "issue":

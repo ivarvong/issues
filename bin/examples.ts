@@ -27,10 +27,10 @@ const run = Date.now().toString(36);
 const namespace = `/v1/namespaces/Docs-${run}`;
 const J = JSON.stringify;
 
-const minted = await call(magic, "POST", "/v1/tokens", J({ account, scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 3600 }), {}, true);
+const minted = await call(magic, "POST", "/v1/tokens", J({ account, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 3600 }), {}, true);
 const t = tokenOf(minted);
 await call(magic, "GET", "/v1/namespaces", "", {}, true);
-await call(magic, "POST", "/v1/tokens", J({ scope: "*", act: ["read"], ttl_seconds: 60 }), {}, true);
+await call(magic, "POST", "/v1/tokens", J({ scope: "*", actions: ["read"], ttl_seconds: 60 }), {}, true);
 
 await call(t, "PUT", namespace, "", { "idempotency-key": "namespace-1" }, true);
 const created = await call(t, "PUT", `${namespace}/issues/Fix-Login`, J({ title: "Fix login", body: "It is broken.", labels: ["bug", "p1"], assignee: "sam" }), { "idempotency-key": "k1" }, true);
@@ -76,9 +76,9 @@ await call(t, "PATCH", namespace, J({ list_max_age_seconds: 30 }), {}, true);
 await call(t, "GET", "/v1/namespaces?per_page=1", "", {}, true);
 
 // tokens
-const scoped = await call(t, "POST", "/v1/tokens", J({ scope: `docs-${run}`, act: ["read", "mint"], ttl_seconds: 600 }), {}, true);
-await call(tokenOf(scoped), "POST", "/v1/tokens", J({ scope: `docs-${run}/fix-login`, act: ["read"], ttl_seconds: 60 }), {}, true);
-await call(tokenOf(scoped), "POST", "/v1/tokens", J({ scope: "*", act: ["read"], ttl_seconds: 60 }), {}, true);
+const scoped = await call(t, "POST", "/v1/tokens", J({ scope: `docs-${run}`, actions: ["read", "mint"], ttl_seconds: 600 }), {}, true);
+await call(tokenOf(scoped), "POST", "/v1/tokens", J({ scope: `docs-${run}/fix-login`, actions: ["read"], ttl_seconds: 60 }), {}, true);
+await call(tokenOf(scoped), "POST", "/v1/tokens", J({ scope: "*", actions: ["read"], ttl_seconds: 60 }), {}, true);
 await call(tokenOf(scoped), "PATCH", `${namespace}/issues/fix-login`, J({ title: "no" }), {}, true);
 await call("not-a-token", "GET", namespace, "", {}, true);
-await call(t, "POST", "/v1/tokens/revoke", J({ tid: "00000000-0000-4000-8000-000000000000", exp: 1900000000 }), {}, true);
+await call(t, "POST", "/v1/tokens/revoke", J({ token_id: "00000000-0000-4000-8000-000000000000", expires_at: 1900000000 }), {}, true);

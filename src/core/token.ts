@@ -1,7 +1,7 @@
 // Stateless signed bearer tokens: parse, check, authorize, mint. The MAC itself is computed by the shell
 // (it needs WebCrypto); everything decided about a token is decided here.
 //
-//   iss_v3.{kid}.{claims}.{mac}    mac = HMAC-SHA256 over "iss_v3.{kid}.{claims}"
+//   iss_v4.{kid}.{claims}.{mac}    mac = HMAC-SHA256 over "iss_v4.{kid}.{claims}"
 
 import { array, b64url, int, json, maybe, object, oneOf, str, unb64url } from "./decode.ts";
 import type { Decoder } from "./decode.ts";
@@ -16,34 +16,34 @@ export type Action = (typeof ACTIONS)[number];
 
 // Where an account's Durable Objects live. Fixed when an operator mints for the account and inherited by
 // every token minted from that one. "" means not set.
-//   jur: a jurisdiction. Every object of the account is created in it and never leaves it. The same account
+//   jurisdiction: a jurisdiction. Every object of the account is created in it and never leaves it. The same account
 //        name in another jurisdiction is a different, separate account.
-//   loc: a location hint, used when an object is first created. Best effort.
+//   location_hint: a location hint, used when an object is first created. Best effort.
 export const JURISDICTIONS = ["eu", "us", "fedramp"] as const;
 export const LOCATIONS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"] as const;
 export type Jurisdiction = (typeof JURISDICTIONS)[number] | "";
 export type Location = (typeof LOCATIONS)[number] | "";
-export type Place = Readonly<{ jur: Jurisdiction; loc: Location }>;
-export const ANYWHERE: Place = { jur: "", loc: "" };
+export type Place = Readonly<{ jurisdiction: Jurisdiction; location_hint: Location }>;
+export const ANYWHERE: Place = { jurisdiction: "", location_hint: "" };
 // A place as stored or sent: each part is a known value or "".
 export const jurisdictionOf: Decoder<Jurisdiction> = oneOf(["", ...JURISDICTIONS]);
 export const locationOf: Decoder<Location> = oneOf(["", ...LOCATIONS]);
 
 export type Claims = Readonly<{
-  tid: string; // token id, a v4 UUID
-  anc: readonly string[]; // the ids of the tokens it descends from, oldest first: revoking any of them revokes it
+  token_id: string; // token id, a v4 UUID
+  ancestors: readonly string[]; // the ids of the tokens it descends from, oldest first: revoking any of them revokes it
   account: string;
-  jur: Jurisdiction;
-  loc: Location;
+  jurisdiction: Jurisdiction;
+  location_hint: Location;
   scope: string; // "*", "{namespace}" or "{namespace}/{key}", normalized
-  act: readonly Action[];
-  iat: number; // seconds
-  exp: number; // seconds, at most 90 days after iat
+  actions: readonly Action[];
+  issued_at: number; // seconds
+  expires_at: number; // seconds, at most 90 days after issued_at
 }>;
 
 export const MAX_TTL_S = 90 * 24 * 60 * 60;
 export const MAX_DEPTH = 8; // how many generations a token can be minted from another
-export const PREFIX = "iss_v3";
+export const PREFIX = "iss_v4";
 
 const validScope = (scope: string): boolean => {
   const parts = scope.split("/");
@@ -58,20 +58,20 @@ const validScope = (scope: string): boolean => {
 // A token minted before places existed has neither field: it is placed nowhere in particular.
 const orUnset = <T extends string>(d: Decoder<T>): Decoder<T | ""> => (u) => (u === "" ? some("") : map(maybe(d)(u), (o) => getOr<T | "">(o, "")));
 const claimsShape: Decoder<Claims> = object({
-  tid: str,
-  anc: array(str),
+  token_id: str,
+  ancestors: array(str),
   account: str,
-  jur: orUnset(oneOf(JURISDICTIONS)),
-  loc: orUnset(oneOf(LOCATIONS)),
+  jurisdiction: orUnset(oneOf(JURISDICTIONS)),
+  location_hint: orUnset(oneOf(LOCATIONS)),
   scope: str,
-  act: array(oneOf(ACTIONS)),
-  iat: int,
-  exp: int,
+  actions: array(oneOf(ACTIONS)),
+  issued_at: int,
+  expires_at: int,
 });
 
 export const decodeClaims = (u: unknown): Option<Claims> =>
   andThen(claimsShape(u), (c) =>
-    isSome(names.account(c.account)) && c.account === c.account.toLowerCase() && validScope(c.scope) && c.anc.length <= MAX_DEPTH && c.exp > c.iat && c.exp - c.iat <= MAX_TTL_S
+    isSome(names.account(c.account)) && c.account === c.account.toLowerCase() && validScope(c.scope) && c.ancestors.length <= MAX_DEPTH && c.expires_at > c.issued_at && c.expires_at - c.issued_at <= MAX_TTL_S
       ? some(c)
       : none,
   );
@@ -100,7 +100,7 @@ export const noRevocations: Revocations = { revoked_before: 0, revoked: [] };
 
 export type Validity = "valid" | "expired" | "revoked";
 export const validity = (c: Claims, now_s: number, r: Revocations): Validity =>
-  c.exp <= now_s ? "expired" : [c.tid, ...c.anc].some((t) => r.revoked.includes(t)) || c.iat < r.revoked_before ? "revoked" : "valid";
+  c.expires_at <= now_s ? "expired" : [c.token_id, ...c.ancestors].some((t) => r.revoked.includes(t)) || c.issued_at < r.revoked_before ? "revoked" : "valid";
 
 // ---- authorization -------------------------------------------------------------------------------
 
@@ -108,7 +108,7 @@ export const validity = (c: Claims, now_s: number, r: Revocations): Validity =>
 export const within = (inner: string, outer: string): boolean =>
   outer === "*" || (inner !== "" && (inner === outer || inner.startsWith(`${outer}/`)));
 
-export const allows = (c: Claims, action: Action, path: string): boolean => c.act.includes(action) && within(path, c.scope);
+export const allows = (c: Claims, action: Action, path: string): boolean => c.actions.includes(action) && within(path, c.scope);
 
 // ---- minting -------------------------------------------------------------------------------------
 
@@ -118,34 +118,42 @@ export type Minter = Readonly<{ t: "magic" }> | Readonly<{ t: "token"; claims: C
 export type MintRequest = Readonly<{
   account: Option<string>;
   scope: string;
-  act: readonly Action[];
+  actions: readonly Action[];
   ttl_seconds: number;
   jurisdiction: Option<Jurisdiction>;
   location_hint: Option<Location>;
 }>;
-export type MintError = "invalid" | "forbidden";
-export type MintEnv = Readonly<{ now_s: number; tid: string }>;
+// invalid_account, invalid_scope: malformed. too_deep: one generation too many. forbidden: more than the minter holds.
+export type MintError = "invalid_account" | "invalid_scope" | "too_deep" | "forbidden";
+export type MintEnv = Readonly<{ now_s: number; token_id: string }>;
 
-const drafted = (account: string, place: Place, anc: readonly string[], r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
-  const claims: Claims = { tid: env.tid, anc, account, jur: place.jur, loc: place.loc, scope: r.scope, act: r.act, iat: env.now_s, exp: env.now_s + r.ttl_seconds };
-  return isSome(decodeClaims(claims)) && r.act.length > 0 ? ok(claims) : err("invalid");
+const drafted = (account: string, place: Place, ancestors: readonly string[], r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
+  const claims: Claims = { token_id: env.token_id, ancestors, account, jurisdiction: place.jurisdiction, location_hint: place.location_hint, scope: r.scope, actions: r.actions, issued_at: env.now_s, expires_at: env.now_s + r.ttl_seconds };
+  const account_ok = isSome(names.account(account)) && account === account.toLowerCase();
+  return !account_ok
+    ? err("invalid_account")
+    : ancestors.length > MAX_DEPTH
+      ? err("too_deep")
+      : isSome(decodeClaims(claims)) && r.actions.length > 0
+        ? ok(claims)
+        : err("invalid_scope");
 };
 
 export const mint = (minter: Minter, r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
   switch (minter.t) {
     case "magic":
-      return r.account.t === "some" ? drafted(r.account.value, { jur: getOr(r.jurisdiction, ""), loc: getOr(r.location_hint, "") }, [], r, env) : err("invalid");
+      return r.account.t === "some" ? drafted(r.account.value, { jurisdiction: getOr(r.jurisdiction, ""), location_hint: getOr(r.location_hint, "") }, [], r, env) : err("invalid_account");
     case "token": {
       const m = minter.claims;
-      const draft = drafted(m.account, { jur: m.jur, loc: m.loc }, [...m.anc, m.tid], r, env);
+      const draft = drafted(m.account, { jurisdiction: m.jurisdiction, location_hint: m.location_hint }, [...m.ancestors, m.token_id], r, env);
       const allowed =
-        m.act.includes("mint") &&
+        m.actions.includes("mint") &&
         (r.account.t === "none" || r.account.value === m.account) &&
-        getOr(r.jurisdiction, m.jur) === m.jur &&
-        getOr(r.location_hint, m.loc) === m.loc &&
+        getOr(r.jurisdiction, m.jurisdiction) === m.jurisdiction &&
+        getOr(r.location_hint, m.location_hint) === m.location_hint &&
         within(r.scope === "*" ? "" : r.scope, m.scope) &&
-        r.act.every((a) => m.act.includes(a)) &&
-        env.now_s + r.ttl_seconds <= m.exp;
+        r.actions.every((a) => m.actions.includes(a)) &&
+        env.now_s + r.ttl_seconds <= m.expires_at;
       return draft.t === "err" ? draft : allowed ? draft : err("forbidden");
     }
   }

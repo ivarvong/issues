@@ -89,7 +89,7 @@ The service's traces show 14 creates in that run that answered `X-Indexed: false
 - 13 of the index writes completed within 0.4 seconds of the response, most of them before the response had reached the client.
 - 1 completed 4.7 seconds after the request: the index object stalled, the issue's 2-second bound on that call expired, and the write finished late. The next touch of that issue confirmed it.
 
-In short: read `X-Indexed`, send `X-Read-Token`, and a list that follows a write includes it. A client that does neither sees its own write about 999 times in 1,000, and the rest within seconds.
+In short: read `X-Indexed`, send `X-Read-Token`, and a list that follows a write includes it. A client that does neither sees its own write about 996 times in 1,000 (customer measurement, 500 creates at 5-way concurrency, 2026-12-05, before the create path waited 500 ms; not re-measured since), and the rest within a second.
 
 ## Developing
 
@@ -127,3 +127,19 @@ Every trouble path has a line, so a wrong answer can be traced to its cause:
 | `stream.send` | the event stream did not take a row |
 
 Every span carries the code version that ran it. Storage is documented in [sql.md](sql.md).
+
+## Hedged calls to an issue or namespace object
+
+The gateway's call to an issue or namespace object is sent once more if it has not answered in 1.5 s
+(`rpc_hedge_ms`), and the first answer wins. Total time stays inside the 5 s bound. This is safe because every
+method is idempotent and both sends carry the same operation id (`Call.op`: the `Idempotency-Key`, or one id
+made up once per request). Each hedge is one `rpc.hedged` line: `site`, `after_ms`, `outcome` (`first`,
+`second`, `neither`). A create or comment whose first send did the work and whose second send answered is a
+`200`, not a `201`.
+
+Why it exists: on 2026-12-05 there were 38 `503`s where the gateway waited the full 5 s for an object that
+never answered. The cause is not known. Deploy times for those versions are no longer listed by
+`cf workers deployments list` (it returns the last 10), so the restart-on-deploy theory can be neither
+confirmed nor ruled out from that data. A hedge is a mitigation, not a fix: if `rpc.hedged` shows
+`outcome: second`, the first send stalled and the second did not, which points at a stuck connection or
+isolate and not at the object; `neither` points at the object.

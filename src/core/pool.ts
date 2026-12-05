@@ -32,6 +32,8 @@ export const LIMITS = {
   max_shards: 256, // bounds the pool record
   // Every RPC has an explicit bound. A call that exceeds it is an unknown outcome, never a hang.
   rpc_entity_ms: 5_000,
+  // An entity call not answered within this is sent once more, and the first answer wins.
+  rpc_hedge_ms: 1_500,
   rpc_shard_write_ms: 2_000,
   rpc_shard_read_ms: 3_000,
   rpc_config_ms: 5_000,
