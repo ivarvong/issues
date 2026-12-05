@@ -21,7 +21,7 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { bounded, call, hedged, placeQuery, stubOf } from "../rpc.ts";
+import { bounded, call, hedged, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
@@ -498,9 +498,11 @@ const listComments = async (c: Call, namespace: Namespace, key: Key): Promise<An
 
 // ---- lists -------------------------------------------------------------------------------------------
 
-const seg = (o: Option<string>): string => encodeURIComponent(getOr(o, "-"));
+// Named parameters in one fixed order, unset ones left out: one spelling per query.
+const named = (pairs: readonly (readonly [string, Option<string>])[]): string =>
+  new URLSearchParams(pairs.flatMap(([name, value]) => (value.t === "some" ? [[name, value.value]] : []))).toString();
 
-// The canonical list path. It is the whole cache key, so every parameter has exactly one spelling.
+// The canonical list URL. It is the whole cache key, so every parameter has exactly one spelling.
 // `filter` names the query without its page (pool, order, filters): a cursor is valid only for the filter that
 // produced it. `page` names the exact request: the ETag carries it, so an ETag from one query never matches another.
 type Listing = Readonly<{ path: string; filter: string; page: string }>;
@@ -518,16 +520,26 @@ const listing = async (c: Call, pool: string, kind: "issues" | "namespaces", def
           const order = getOr(v.sort, "created");
           const dir = getOr(v.direction, "desc");
           const since = map(v.since, (t) => String(Date.parse(t)));
-          const parts = [encodeURIComponent(pool), order, dir, seg(state === "all" ? none : some(state)), seg(v.labels), seg(v.assignee), seg(v.creator), seg(since)];
-          const filter = (await sha256Hex(parts.join("/"))).slice(0, 8);
+          const asked: readonly (readonly [string, Option<string>])[] = [
+            ["pool", some(pool)],
+            ["sort", some(order)],
+            ["direction", some(dir)],
+            ["state", state === "all" ? none : some(state)],
+            ["labels", v.labels],
+            ["assignee", v.assignee],
+            ["creator", v.creator],
+            ["since", since],
+          ];
+          const filter = (await sha256Hex(named(asked))).slice(0, 8);
           // A cursor is `<filter>.<position>`: refused when it came from another query.
           const cursor = map(v.after, (a) => a.split("."));
           const position = andThen(cursor, (p) => (p.length === 2 && p[0] === filter ? option(p[1]) : none));
           const per_page = String(getOr(v.per_page, 30));
-          const page = (await sha256Hex([...parts, per_page, getOr(position, "")].join("/"))).slice(0, 8);
+          const paged: typeof asked = [...asked, ["per_page", some(per_page)], ["after", position]];
+          const page = (await sha256Hex(named(paged))).slice(0, 8);
           return v.after.t === "some" && getOr(map(position, (x) => decodeCursor(x).t === "none"), true)
             ? err({ reason: "cursor from another query", message: "`after` must be the cursor from the Link header of this same query" })
-            : ok({ path: ["/list", ...parts, per_page, seg(position), seg(token), String(max_age)].join("/"), filter, page });
+            : ok({ path: `/list?${named([...paged, ["read", token], ["max_age", some(String(max_age))], ["jurisdiction", some(c.where.jurisdiction)], ["location_hint", some(c.where.location_hint)]])}`, filter, page });
         })();
 };
 
@@ -549,7 +561,7 @@ const list = async (c: Call, pool: string, kind: "issues" | "namespaces", defaul
   const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
   const made = await listing(c, pool, kind, default_state, max_age);
   // Called through ctx.exports with no Authorization header, so Workers Cache can serve and coalesce it.
-  const res = made.t === "ok" && !missing ? await call("list", () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}${placeQuery(c.where)}`)), P.LIMITS.list_ms) : none;
+  const res = made.t === "ok" && !missing ? await call("list", () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), P.LIMITS.list_ms) : none;
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.list_ms) : none;
   return made.t === "err"
     ? invalid(made.error)

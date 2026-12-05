@@ -1,7 +1,7 @@
 // ListEntry: the cached fan-out (scatter-gather) for one canonical list request. The path IS the cache
 // key: the gateway builds it, there is no query string and no Authorization header.
 //
-//   /list/{pool}/{order}/{dir}/{state}/{label}/{assignee}/{creator}/{since}/{per_page}/{cursor}/{read_token}/{max_age}
+//   /list?pool=…&sort=…&direction=…[&state][&labels][&assignee][&creator][&since]&per_page=…[&after][&read]&max_age=…&jurisdiction=…&location_hint=…
 //
 // A shell over the machine in core/merge.ts: each round performs the machine's reads in parallel, each
 // with its own bound, and feeds the answers back. One failed shard fails the request (never a partial
@@ -11,7 +11,7 @@ import { intOf, oneOf } from "../core/decode.ts";
 import * as names from "../core/names.ts";
 import * as M from "../core/merge.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, head, map, match, none, some } from "../core/option.ts";
+import { andThen, getOr, map, match, none, option, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Touch, Touched } from "../core/types.ts";
 import type { Place } from "../core/token.ts";
@@ -58,17 +58,22 @@ const run = async (ctx: Ctx, place: Place, pool: string, st: M.ListStep, touched
   return next.reply.t === "pending" && answers.length > 0 ? run(ctx, place, pool, next, all) : { reply: next.reply, stats: next.state.stats, touched: all };
 };
 
-const dash = (s: string): Option<string> => (s === "-" || s === "" ? none : some(s));
-
-const parse = (parts: readonly string[]): Option<Readonly<{ pool: string; q: M.ListQ }>> => {
-  const at = (i: number): string => getOr(head(parts.slice(i)), "");
-  const order = oneOf(["created", "updated"])(at(1));
-  const dir = oneOf(["asc", "desc"])(at(2));
-  const per_page = intOf(at(8));
-  const since = map(dash(at(7)), intOf);
-  const after = map(dash(at(9)), M.decodeCursor);
+// The gateway's list URL (see `listing` there): named parameters, unset ones absent. Strict: a name this
+// code does not know means the gateway is on another version, and guessing would serve the wrong list.
+const NAMES = ["pool", "sort", "direction", "state", "labels", "assignee", "creator", "since", "per_page", "after", "read", "max_age", "jurisdiction", "location_hint"];
+const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; max_age: number }>> => {
+  const at = (name: string): Option<string> => option(p.get(name));
+  const pool = at("pool");
+  const order = andThen(at("sort"), oneOf(["created", "updated"]));
+  const dir = andThen(at("direction"), oneOf(["asc", "desc"]));
+  const per_page = andThen(at("per_page"), intOf);
+  const max_age = andThen(at("max_age"), intOf);
+  const since = map(at("since"), intOf);
+  const after = map(at("after"), M.decodeCursor);
   const valid =
-    parts.length === 12 &&
+    [...p.keys()].every((name) => NAMES.includes(name) && p.getAll(name).length === 1) &&
+    pool.t === "some" &&
+    max_age.t === "some" &&
     order.t === "some" &&
     dir.t === "some" &&
     per_page.t === "some" &&
@@ -78,11 +83,12 @@ const parse = (parts: readonly string[]): Option<Readonly<{ pool: string; q: M.L
     getOr(map(after, (c) => c.t === "some"), true);
   return valid
     ? some({
-        pool: at(0),
+        pool: pool.value,
+        max_age: Math.min(LIMITS.list_max_age_cap_s, Math.max(0, max_age.value)),
         q: {
           order: order.value,
           dir: dir.value,
-          filter: { state: dash(at(3)), label: dash(at(4)), assignee: dash(at(5)), creator: dash(at(6)), since: andThen(since, (s) => s) },
+          filter: { state: at("state"), label: at("labels"), assignee: at("assignee"), creator: at("creator"), since: andThen(since, (s) => s) },
           after: andThen(after, (c) => c),
           per_page: per_page.value,
         },
@@ -109,9 +115,8 @@ export class ListEntry extends WorkerEntrypoint {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const place = placeFrom(url);
-    const parts = url.pathname.split("/").slice(2).map(decodeURIComponent);
-    const parsed = parse(parts);
-    const max_age = Math.min(LIMITS.list_max_age_cap_s, Math.max(0, getOr(andThen(head(parts.slice(11)), intOf), 0)));
+    const parsed = parse(url.searchParams);
+    const max_age = getOr(map(parsed, (v) => v.max_age), 0);
     const now = Date.now();
     const ran: Option<Readonly<{ pool: string; ran: Option<Ran>; config: Touched }>> =
       parsed.t === "some"
@@ -125,7 +130,7 @@ export class ListEntry extends WorkerEntrypoint {
       // Only the gateway builds these paths, so a path this code cannot read means the gateway is on another
       // version (the two overlap for a few seconds after a deploy) or the two have a bug. Either must be visible.
       none: () => {
-        annotate("list.bad_path", { outcome: "bad_path", segments: parts.length });
+        annotate("list.bad_path", { outcome: "bad_path", names: [...url.searchParams.keys()].join(",") });
         return noStore(400, "bad_list_path", []);
       },
       some: ({ pool, ran: r, config }) =>

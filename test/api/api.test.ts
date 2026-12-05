@@ -479,3 +479,11 @@ test("a refused mint says which part is wrong, and a chain ends after its last g
   const last = await chain(w.token, 20);
   expect([last.status, message(last).includes("generations")]).toEqual([403, true]);
 });
+
+test("a filter value of a single dash is a value, not 'unset'", async () => {
+  const w = await world("dash");
+  await send(w.token, "PUT", `${w.namespace}/issues/plain`, { title: "Plain" }, idem("a"));
+  await send(w.token, "PUT", `${w.namespace}/issues/dashed`, { title: "Dashed", labels: ["-"] }, idem("b"));
+  const put = await send(w.token, "PATCH", `${w.namespace}/issues/dashed`, { state: "open" });
+  expect(keysOf(await get(w.token, `${w.namespace}/issues?labels=-`, { "x-read-token": header(put, "x-read-token") }))).toEqual(["dashed"]);
+});

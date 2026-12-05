@@ -574,7 +574,7 @@ A list reads every listable shard in the pool through a cached entrypoint and me
 
 The gateway calls the cached entrypoints through `ctx.exports`, with no `Authorization` header, on a path it builds itself:
 
-`/list/{pool}/{order}/{dir}/{state}/{label}/{assignee}/{creator}/{since}/{per_page}/{cursor}/{read_token}`
+`/list?pool=…&sort=…&direction=…[&state][&labels][&assignee][&creator][&since]&per_page=…[&after][&read]&max_age=…&jurisdiction=…&location_hint=…` (named parameters in this fixed order; unset ones are absent)
 
 Empty values are written as `-`. This path is the cache key. Do not put any parameter in a query string.
 
