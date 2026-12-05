@@ -180,9 +180,10 @@ PUT /v1/namespaces/Docs          Idempotency-Key: a
 201 {"name":"Docs","state":"active","creator":"...","created_at":"...","updated_at":"...","revision":1}
 
 PATCH /v1/namespaces/docs        {"archived":true}
-200 {"name":"Docs","state":"archived",...,"revision":2}
+200 {"name":"Docs","state":"archived","list_max_age_seconds":0,...,"revision":2}
 ```
 
+- **List freshness is yours to set.** `PATCH /v1/namespaces/{ns}` with `{"list_max_age_seconds": N}` (0 to 300, default 0) lets lists of that namespace be served from cache for up to N seconds, and as long again while a fresh copy is fetched. At 0 every list is revalidated. A higher value makes lists faster and cheaper at the price of that much staleness; a list sent with `X-Read-Token` is always computed fresh. The change takes up to about 60 seconds to apply everywhere. If the service cannot read the namespace's settings, lists are served with a 60-second lifetime until it can.
 - A new namespace is usable for issue writes at once from the connection that created it, and within about 5 seconds everywhere.
 - **Archiving takes up to about 60 seconds to take full effect.** After that, issue creates, patches and new comments return `409` (`archived`). Reads and lists keep working. Un-archive with `{"archived":false}`.
 - `GET /v1/namespaces` lists them with the same paging and `ETag` behaviour as issue lists.
