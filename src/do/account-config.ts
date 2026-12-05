@@ -40,7 +40,7 @@ export type PoolReply = Readonly<{ outcome: Outcome; record: P.PoolRecord; touch
 export type RevocationsReply = Readonly<{ outcome: Outcome; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
 export type Revoke = Readonly<{ t: "token"; tid: string; exp: number }> | Readonly<{ t: "before"; before: number }>;
 
-type Run = Readonly<{ record: P.PoolRecord; touched: Touched; purge: boolean }>;
+type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;
 
 export class AccountConfigDO extends DurableObject {
   private self(): Touch {
@@ -54,7 +54,7 @@ export class AccountConfigDO extends DurableObject {
   }
 
   // Apply a step's effects: store version changes, send every setPool with a bound, feed the acks back.
-  private async drive(pool: string, st: P.ConfigStep, touched: Touched, purge: boolean): Promise<Run> {
+  private async drive(pool: string, st: P.ConfigStep, touched: Touched): Promise<Run> {
     const sql = this.ctx.storage.sql;
     const limits = limitsOf(this.env);
     this.ctx.storage.transactionSync(() =>
@@ -65,7 +65,6 @@ export class AccountConfigDO extends DurableObject {
             sql.exec("INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)", pool, JSON.stringify(e.record));
             break;
           case "set_pool":
-          case "purge":
             break;
         }
       }),
@@ -89,15 +88,12 @@ export class AccountConfigDO extends DurableObject {
         { record: st.record, effects: [] },
       );
     const all_touched = [...touched, ...calls.map((c): Touch => ({ cls: "shard", name: c.shard, via: "direct" }))];
-    const purged = purge || st.effects.some((e) => e.t === "purge");
-    return folded.effects.length > 0
-      ? this.drive(pool, folded, all_touched, purged)
-      : { record: folded.record, touched: all_touched, purge: purged || folded.effects.some((e) => e.t === "purge") };
+    return folded.effects.length > 0 ? this.drive(pool, folded, all_touched) : { record: folded.record, touched: all_touched };
   }
 
   private async step(pool: string, m: P.ConfigMsg): Promise<PoolReply> {
     const before = this.stored(pool);
-    const run = await this.drive(pool, P.poolStep(pool, before, m, limitsOf(this.env)), [this.self()], false);
+    const run = await this.drive(pool, P.poolStep(pool, before, m, limitsOf(this.env)), [this.self()]);
     annotate("config.transition", { method: m.t, outcome: "ok", "pool.version": run.record.version, "pool.k": run.record.listable.length, growth: run.record.growth.t });
     return { outcome: "ok", record: run.record, touched: run.touched };
   }

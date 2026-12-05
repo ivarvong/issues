@@ -3,7 +3,7 @@
 import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
 import { int, maybe, object, str } from "../core/decode.ts";
-import * as E from "../core/entity.ts";
+import type * as E from "../core/entity.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, map, match, nullable } from "../core/option.ts";
@@ -15,7 +15,7 @@ const DDL = [
   `CREATE TABLE IF NOT EXISTS namespace (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     updated_at INTEGER NOT NULL, archived INTEGER NOT NULL, list_max_age INTEGER NOT NULL DEFAULT 0,
-    revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0, pending_remove TEXT,
+    revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
     last_op TEXT NOT NULL)`,
 ];
 
@@ -42,7 +42,6 @@ const nsRow = object({
   revision: int,
   shard: maybe(str),
   indexed_revision: int,
-  pending_remove: maybe(str),
   last_op: str,
 });
 
@@ -58,18 +57,16 @@ const kind: Kind = {
       data: { t: "ns", archived: r.archived === 1, list_max_age: r.list_max_age },
       updated_at: r.updated_at,
       last_op: r.last_op,
-      sync: { revision: r.revision, indexed_revision: r.indexed_revision, placement: E.placement(r.shard, r.pending_remove) },
+      sync: { revision: r.revision, indexed_revision: r.indexed_revision, home: r.shard },
     }));
   },
   save: (sql, l) => {
-    const p = l.sync.placement;
     switch (l.data.t) {
       case "ns":
         sql.exec(
-          `INSERT OR REPLACE INTO namespace (one, updated_at, archived, list_max_age, revision, shard, indexed_revision, pending_remove, last_op)
-           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ...[l.updated_at, l.data.archived ? 1 : 0, l.data.list_max_age, l.sync.revision, nullable(E.homeOf(p)), l.sync.indexed_revision],
-          ...[nullable(E.strayOf(p)), l.last_op],
+          `INSERT OR REPLACE INTO namespace (one, updated_at, archived, list_max_age, revision, shard, indexed_revision, last_op)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+          ...[l.updated_at, l.data.archived ? 1 : 0, l.data.list_max_age, l.sync.revision, nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
         );
         break;
       case "issue":

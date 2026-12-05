@@ -1,0 +1,293 @@
+{
+ "id": "issue-patch-invalid-400",
+ "ray": "a6551559fd91f3ba",
+ "trace_ids": [
+  "c9203e9b648c0cd1d8a207e7d836e345"
+ ],
+ "events": [
+  {
+   "source": {
+    "level": "info",
+    "message": "PATCH https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/fix-login"
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796495021123,
+   "$workers": {
+    "truncated": false,
+    "event": {
+     "request": {
+      "cf": {
+       "isEUCountry": false,
+       "httpProtocol": "HTTP/1.1",
+       "clientAcceptEncoding": "gzip, deflate, br",
+       "requestPriority": "",
+       "requestHeaderNames": [
+        "host",
+        "connection",
+        "content-type",
+        "authorization",
+        "accept",
+        "accept-language",
+        "sec-fetch-mode",
+        "user-agent",
+        "accept-encoding",
+        "content-length"
+       ],
+       "colo": "EWR",
+       "asOrganization": "Cloudflare, Inc.",
+       "country": "US",
+       "city": "New York City",
+       "continent": "NA",
+       "region": "New York",
+       "regionCode": "NY",
+       "timezone": "America/New_York",
+       "longitude": "-74.00597",
+       "latitude": "40.71427",
+       "postalCode": "10004",
+       "metroCode": "501",
+       "tlsVersion": "TLSv1.3",
+       "tlsCipher": "AEAD-AES256-GCM-SHA384",
+       "tlsClientCiphersSha1": "kXrN3VEKDdzz2cPKTQaKzpxVTxQ=",
+       "tlsClientExtensionsSha1": "1eY97BUYYO8vDaTfHQywB1pcNdM=",
+       "tlsClientExtensionsSha1Le": "u4wtEMFQBY18l3BzHAvORm+KGRw=",
+       "tlsClientHelloLength": "1606",
+       "verifiedBotCategory": "",
+       "edgeRequestKeepAliveStatus": 1,
+       "clientTcpRtt": 0,
+       "clientQuicRtt": 0,
+       "edgeL4": {
+        "deliveryRate": 0
+       }
+      },
+      "headers": {
+       "accept": "*/*",
+       "accept-encoding": "gzip, br",
+       "accept-language": "*",
+       "cf-connecting-ip": "104.28.204.181",
+       "cf-ipcountry": "US",
+       "cf-ray": "a6551559fd91f3ba",
+       "cf-visitor": "{\"scheme\":\"https\"}",
+       "connection": "Keep-Alive",
+       "content-length": "17",
+       "content-type": "application/json",
+       "host": "issues.ivar.workers.dev",
+       "sec-fetch-mode": "cors",
+       "user-agent": "node",
+       "x-forwarded-proto": "https",
+       "x-real-ip": "104.28.204.181"
+      },
+      "method": "PATCH",
+      "url": "https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/fix-login"
+     },
+     "path": "/v1/namespaces/paths-mxaqqxtr/issues/fix-login",
+     "response": {
+      "status": 400
+     }
+    },
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "5ed0e460-18ba-4a2d-8201-adcb004d6da0"
+    },
+    "eventType": "fetch",
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "wallTimeMs": 0,
+    "cpuTimeMs": 0
+   },
+   "$metadata": {
+    "id": "01M93Q5523000000000000000G",
+    "requestId": "c6757dff21b77a94ec31ceb5a47c4f7d",
+    "rayId": "a6551559fd91f3ba",
+    "traceId": "c9203e9b648c0cd1d8a207e7d836e345",
+    "trigger": "PATCH /v1/namespaces/paths-mxaqqxtr/issues/fix-login",
+    "timestampNs": "1796495021123000000",
+    "service": "issues",
+    "level": "info",
+    "message": "PATCH https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/fix-login",
+    "type": "cf-worker-event",
+    "origin": "fetch",
+    "eventSize": 3845
+   }
+  },
+  {
+   "source": {
+    "span": "gateway",
+    "op": "issue.patch",
+    "acc": "smoke",
+    "ns": "paths-mxaqqxtr",
+    "outcome": "400",
+    "status": 400,
+    "touch": {
+     "issue": 0,
+     "ns": 0,
+     "shard": 0,
+     "config": 0,
+     "entities": 0,
+     "total": 0
+    },
+    "config": {
+     "miss": 0
+    }
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796495021123,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "5ed0e460-18ba-4a2d-8201-adcb004d6da0"
+    },
+    "eventType": "fetch",
+    "executionModel": "stateless",
+    "event": {
+     "request": {
+      "method": "PATCH",
+      "url": "https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/fix-login",
+      "path": "/v1/namespaces/paths-mxaqqxtr/issues/fix-login"
+     }
+    }
+   },
+   "$metadata": {
+    "id": "01M93Q5523000000000000000E",
+    "requestId": "c6757dff21b77a94ec31ceb5a47c4f7d",
+    "rayId": "a6551559fd91f3ba",
+    "traceId": "c9203e9b648c0cd1d8a207e7d836e345",
+    "spanId": "cd301ba7e42ebd23",
+    "trigger": "PATCH /v1/namespaces/paths-mxaqqxtr/issues/fix-login",
+    "timestampNs": "1796495021123000000",
+    "service": "issues",
+    "type": "cf-worker",
+    "origin": "fetch",
+    "eventSize": 1055
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "EWR",
+     "script_name": "issues",
+     "script_version": {
+      "id": "5ed0e460-18ba-4a2d-8201-adcb004d6da0"
+     },
+     "execution_model": "stateless",
+     "handler_type": "fetch",
+     "ray_id": "a6551559fd91f3ba",
+     "verified_bot_category": "",
+     "outcome": "ok",
+     "invocation": {
+      "sequence": {
+       "number": 1
+      }
+     },
+     "response": {
+      "time_to_first_byte_ms": 0
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "5ed0e460-18ba-4a2d-8201-adcb004d6da0",
+     "invocation_id": "c6757dff21b77a94ec31ceb5a47c4f7d",
+     "trigger": "http"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "url": {
+     "full": "https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/fix-login",
+     "path": "/v1/namespaces/paths-mxaqqxtr/issues/fix-login",
+     "query": "",
+     "scheme": "https"
+    },
+    "http": {
+     "request": {
+      "method": "PATCH",
+      "header": {
+       "accept": "*/*",
+       "accept-encoding": "gzip, br",
+       "accept-language": "*"
+      },
+      "body": {
+       "size": 17
+      }
+     },
+     "response": {
+      "status_code": 400
+     }
+    },
+    "user_agent": {
+     "original": "node"
+    },
+    "server": {
+     "port": "",
+     "address": "issues.ivar.workers.dev"
+    },
+    "network": {
+     "protocol": {
+      "name": "https"
+     }
+    },
+    "op": "issue.patch",
+    "acc": "smoke",
+    "ns": "paths-mxaqqxtr",
+    "outcome": "400",
+    "traceId": "c9203e9b648c0cd1d8a207e7d836e345",
+    "spanId": "cd301ba7e42ebd23",
+    "name": "PATCH",
+    "status": 400,
+    "touch": {
+     "issue": 0,
+     "ns": 0,
+     "shard": 0,
+     "config": 0,
+     "entities": 0,
+     "total": 0
+    },
+    "config": {
+     "miss": 0
+    },
+    "cpu_time_ms": 0,
+    "wall_time_ms": 0,
+    "startTime": 1796495021123,
+    "endTime": 1796495021123,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796495021123,
+   "$metadata": {
+    "id": "01M93Q55230000000000000001",
+    "requestId": "c6757dff21b77a94ec31ceb5a47c4f7d",
+    "rayId": "a6551559fd91f3ba",
+    "traceId": "c9203e9b648c0cd1d8a207e7d836e345",
+    "spanId": "cd301ba7e42ebd23",
+    "trigger": "issues",
+    "transactionName": "PATCH https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/fix-login",
+    "startTime": 1796495021123,
+    "startTimeNs": "1796495021123000000",
+    "endTime": 1796495021123,
+    "endTimeNs": "1796495021123000000",
+    "timestampNs": "1796495021123000000",
+    "service": "issues",
+    "level": "info",
+    "message": "issues PATCH 400",
+    "spanName": "PATCH",
+    "type": "span",
+    "eventSize": 2258,
+    "spanStatus": "unset"
+   }
+  }
+ ]
+}

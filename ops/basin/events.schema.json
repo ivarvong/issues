@@ -1,0 +1,102 @@
+[
+  {
+    "name": "ts",
+    "type": "timestamp",
+    "required": true
+  },
+  {
+    "name": "kind",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "acc",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "ns",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "key",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "display_key",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "revision",
+    "type": "int32",
+    "required": true
+  },
+  {
+    "name": "indexed",
+    "type": "bool",
+    "required": true
+  },
+  {
+    "name": "state",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "labels",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "assignee",
+    "type": "string",
+    "required": false
+  },
+  {
+    "name": "creator",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "comment_count",
+    "type": "int32",
+    "required": true
+  },
+  {
+    "name": "created_at",
+    "type": "timestamp",
+    "required": true
+  },
+  {
+    "name": "updated_at",
+    "type": "timestamp",
+    "required": true
+  },
+  {
+    "name": "shard",
+    "type": "string",
+    "required": false
+  },
+  {
+    "name": "shard_outcome",
+    "type": "string",
+    "required": false
+  },
+  {
+    "name": "shard_bytes",
+    "type": "int64",
+    "required": false
+  },
+  {
+    "name": "shard_rows",
+    "type": "int64",
+    "required": false
+  },
+  {
+    "name": "shard_writes_per_s",
+    "type": "float64",
+    "required": false
+  }
+]

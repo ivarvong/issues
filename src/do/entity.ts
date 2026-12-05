@@ -4,13 +4,11 @@
 //   request -> step() -> store effects in ONE synchronous transaction -> shard calls leave -> reply
 //   shard answer or timeout -> step(shard_reply) -> same again
 import { DurableObject } from "cloudflare:workers";
-import { int, object } from "../core/decode.ts";
 import type { Decoder } from "../core/decode.ts";
 import * as E from "../core/entity.ts";
 import type { Option } from "../core/option.ts";
 import { getOr, map, match, none, option, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
-import type { Loads } from "../core/pool.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
 import { bounded, within } from "../rpc.ts";
 import { annotate, transition } from "../telemetry.ts";
@@ -21,10 +19,8 @@ export type EntityReply = Readonly<{
   entity: Option<E.Live>;
   created: boolean;
   indexed: boolean;
-  rehomed: boolean;
   index_lag_ms: Option<number>;
   pool_version: number; // the newest pool version a shard echoed during this request (0: none heard)
-  loads: Loads; // what the shards said about their load, for the gateway's two-choice placement
   touched: Touched;
 }>;
 export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; touched: Touched }>;
@@ -39,63 +35,55 @@ export type Kind = Readonly<{
   save: (sql: SqlStorage, live: E.Live) => void;
 }>;
 
-const streamRow = object({ revision: int });
-
 const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
   one INTEGER PRIMARY KEY CHECK (one = 1),
   acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
   create_token TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
 
-export type AuditVerdict = "ok" | "absent" | "orphan" | "behind" | "ahead" | "stray";
+export type AuditVerdict = "ok" | "absent" | "orphan" | "behind" | "ahead";
 export type AuditReply = Readonly<{ verdict: AuditVerdict; revision: number; indexed_revision: number }>;
 
 // `since`: the number of shard calls sent before this request began. A request owns only the calls sent
 // after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
-// ---- event stream ------------------------------------------------------------------------------------
-// One row per committed revision goes to the Pipelines stream (then Basin, for analytics and reconciliation).
-// It is the row the index gets, plus the address: no title, no body. Rows are idempotent by (key, revision):
-// a query takes the highest revision per key, so a duplicate or a skipped intermediate revision is harmless.
+// ---- the event ---------------------------------------------------------------------------------------
+// One wide row per write goes to the Pipelines stream (then Basin table issues.events). It is sent by the entity
+// when its shard answers, so it carries both sides of the write: the entity's revision and whether the index
+// took it, and what the shard said about itself in the same reply (database size, estimated rows, write rate).
+// Nothing else reports shard size or load: it rides here.
 //
-//   caught_up --commit--> behind --send ok--> caught_up
-//                         behind --send fails or times out--> behind   (retried on the next touch of the entity)
-//
-// `streamed` is durable, so a crash between commit and send leaves the entity behind, not silently done.
-const STREAM_DDL = "CREATE TABLE IF NOT EXISTS stream (one INTEGER PRIMARY KEY CHECK (one = 1), revision INTEGER NOT NULL)";
-type EventRow = Readonly<Record<string, string | number>>;
-const eventOf = (cls: string, l: E.Live): EventRow => {
+// A commit that sends no row to a shard (a body-only edit) sends the event at commit, without the shard columns.
+// Best effort, bounded, never awaited by the request, and not tracked: rows are idempotent by (key, revision),
+// the entity is the record, and a lost event loses a data point, not data. No title, no body.
+type EventRow = Readonly<Record<string, string | number | boolean>>;
+export type ShardSaid = Readonly<{ shard: string; outcome: string; bytes: number; rows: number; writes_per_s: number }>;
+const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
   const r = E.toRow(l);
   return {
-    ts: new Date(r.updated_at).toISOString(),
+    ts: new Date().toISOString(),
     kind: cls,
     acc: l.identity.acc,
     ns: l.identity.ns,
     key: r.id,
     display_key: r.display_id,
     revision: r.revision,
+    indexed: l.sync.indexed_revision >= r.revision,
     state: r.state,
     labels: JSON.stringify(r.labels),
     ...(r.assignee.t === "some" ? { assignee: r.assignee.value } : {}),
     creator: r.creator,
     comment_count: r.comment_count,
     created_at: new Date(r.created_at).toISOString(),
+    updated_at: new Date(r.updated_at).toISOString(),
+    ...(l.sync.home.t === "some" ? { shard: l.sync.home.value } : {}),
+    ...(said.t === "some"
+      ? { shard_outcome: said.value.outcome, shard_bytes: said.value.bytes, shard_rows: said.value.rows, shard_writes_per_s: said.value.writes_per_s }
+      : {}),
   };
 };
 
-// The same fact as an Analytics Engine point, for the fast path (seconds, sampled at volume, no acknowledgement,
-// so nothing tracks it: Basin is the complete record, this is the quick one). Column order is the schema:
-//   index1  acc/ns (the sampling key)
-//   blobs   kind, acc, ns, key, state, transition, creator
-//   doubles revision, comment_count, labels
-const pointOf = (cls: string, transitionName: string, l: E.Live) => {
-  const r = E.toRow(l);
-  return {
-    indexes: [`${l.identity.acc}/${l.identity.ns}`.slice(0, 96)],
-    blobs: [cls, l.identity.acc, l.identity.ns, r.id, r.state, transitionName, r.creator],
-    doubles: [r.revision, r.comment_count, r.labels.length],
-  };
-};
-
-type Watch = { since: number; touched: Touch[]; rehomed: boolean; loads: Loads; pool_version: number };
+// `since`: the number of shard calls sent before this request began. A request owns only the calls sent
+// after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
+type Watch = { since: number; touched: Touch[]; pool_version: number };
 
 export abstract class EntityDO extends DurableObject {
   protected abstract kind(): Kind;
@@ -106,8 +94,6 @@ export abstract class EntityDO extends DurableObject {
   private changed = Promise.withResolvers<boolean>();
   private readonly watches = new Set<Watch>();
   private sent = 0;
-  private streamed: Option<number> = none;
-  private streaming = false;
 
   private current(): E.State {
     const sql = this.ctx.storage.sql;
@@ -163,76 +149,44 @@ export abstract class EntityDO extends DurableObject {
     this.ctx.storage.transactionSync(() => step.effects.forEach((e) => this.persist(e)));
     this.state = some(step.state);
     step.effects.forEach((e) => (e.t === "call_shard" ? this.ctx.waitUntil(this.callShard(e)) : none));
-    this.ctx.waitUntil(this.publish());
     const after = step.state.entity;
-    const committed = after.t === "live" && after.sync.revision > (before.t === "live" ? before.sync.revision : 0) ? some(after) : none;
-    map(committed, (live) => this.env.METRICS.writeDataPoint(pointOf(this.kind().cls, m.t, live)));
+    const committed = after.t === "live" && after.sync.revision > (before.t === "live" ? before.sync.revision : 0);
+    const calling = step.effects.some((e) => e.t === "call_shard");
+    (after.t === "live" && committed && !calling ? [after] : []).forEach((live) => this.emit(live, none));
     transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity);
     return step.reply;
   }
 
-  private streamedRevision(): number {
-    const sql = this.ctx.storage.sql;
-    const held = match(this.streamed, {
-      some: (n) => n,
-      none: () => (hasTable(sql, "stream") ? getOr(map(one(sql, streamRow, "SELECT revision FROM stream"), (r) => r.revision), 0) : 0),
-    });
-    this.streamed = some(held);
-    return held;
-  }
-
-  // Send the current revision if the stream is behind and no send is in flight. One send at a time per entity.
-  private async publish(): Promise<void> {
-    const entity = this.current().entity;
-    const owed = entity.t === "live" && !this.streaming && entity.sync.revision > this.streamedRevision() ? some(entity) : none;
-    await match(owed, { some: (live) => this.send(live), none: () => Promise.resolve() });
-  }
-
-  private async send(live: E.Live): Promise<void> {
-    this.streaming = true;
-    const revision = live.sync.revision;
-    const sent = await bounded(
-      this.env.EVENTS.send([eventOf(this.kind().cls, live)]).then(
-        () => true,
-        () => false,
-      ),
-      LIMITS.rpc_stream_ms,
+  private emit(live: E.Live, said: Option<ShardSaid>): void {
+    const row = eventOf(this.kind().cls, live, said);
+    this.ctx.waitUntil(
+      bounded(
+        this.env.EVENTS.send([row]).then(
+          () => true,
+          () => false,
+        ),
+        LIMITS.rpc_stream_ms,
+      ).then((sent) => annotate("stream.send", { method: "send", outcome: getOr(sent, false) ? "ok" : sent.t === "none" ? "timeout" : "error", revision: live.sync.revision })),
     );
-    this.streaming = false;
-    const ok = getOr(sent, false);
-    const sql = this.ctx.storage.sql;
-    const reached = Math.max(revision, this.streamedRevision());
-    (ok ? [reached] : []).forEach((r) =>
-      this.ctx.storage.transactionSync(() => {
-        sql.exec(STREAM_DDL);
-        sql.exec("INSERT OR REPLACE INTO stream (one, revision) VALUES (1, ?)", r);
-      }),
-    );
-    this.streamed = ok ? some(reached) : this.streamed;
-    annotate("stream.send", { method: "send", outcome: ok ? "ok" : sent.t === "none" ? "timeout" : "error", revision });
-    // A revision committed while this send was in flight is sent next. A failure waits for the next touch.
-    await (ok ? this.publish() : Promise.resolve());
   }
 
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
     this.sent += 1;
     const seq = this.sent;
     const stub = this.ctx.exports.IndexShard.getByName(e.shard, within(LIMITS.rpc_shard_write_ms));
-    const answer =
-      e.op === "put"
-        ? await bounded(stub.put({ shard: e.shard, row: e.row }), LIMITS.rpc_shard_write_ms)
-        : await bounded(stub.remove({ shard: e.shard, id: e.id, revision: e.revision }), LIMITS.rpc_shard_write_ms);
+    const answer = await bounded(stub.put({ shard: e.shard, row: e.row }), LIMITS.rpc_shard_write_ms);
     const result: E.ShardResult = match(answer, { some: (a) => a.outcome, none: () => "error" });
     [...this.watches].filter((w) => seq > w.since).forEach((w) => {
-      // Re-home (spec: "on busy, sealed, an error or a timeout, re-home"): this request already tried another
-      // shard. That includes a first placement whose first candidate refused, where no home existed yet.
-      const elsewhere = w.touched.some((t) => t.cls === "shard" && t.name !== e.shard);
       w.touched.push({ cls: "shard", name: e.shard, via: "direct" });
-      w.rehomed = w.rehomed || (e.op === "put" && (e.role === "rehome" || elsewhere));
       w.pool_version = Math.max(w.pool_version, getOr(map(answer, (a) => a.pool_version), 0));
-      w.loads = match(answer, { some: (a) => ({ ...w.loads, [e.shard]: a.load }), none: () => w.loads });
     });
-    this.dispatch({ t: "shard_reply", op: e.op, shard: e.shard, revision: e.op === "put" ? e.row.revision : e.revision, result });
+    this.dispatch({ t: "shard_reply", shard: e.shard, revision: e.row.revision, result });
+    const entity = this.current().entity;
+    const said: ShardSaid = match(answer, {
+      some: (a) => ({ shard: e.shard, outcome: a.outcome, bytes: a.load.bytes, rows: a.rows, writes_per_s: a.load.writes_per_s }),
+      none: () => ({ shard: e.shard, outcome: "error", bytes: 0, rows: 0, writes_per_s: 0 }),
+    });
+    (entity.t === "live" ? [entity] : []).forEach((live) => this.emit(live, some(said)));
     const waiting = this.changed;
     this.changed = Promise.withResolvers<boolean>();
     waiting.resolve(true);
@@ -253,10 +207,9 @@ export abstract class EntityDO extends DurableObject {
 
   // Audit: is the row a shard holds for this entity one the entity agrees with? Read-only.
   //   absent  the shard holds a row for an entity that does not exist
-  //   orphan  the entity does not count this shard as home or stray
+  //   orphan  this shard is not the entity's home
   //   behind  the shard holds less than the entity was told it holds
   //   ahead   the shard holds a revision the entity never committed
-  //   stray   a known leftover the entity still owes a removal for (not a mismatch)
   audit(i: Readonly<{ shard: string; revision: number }>): AuditReply {
     const entity = this.current().entity;
     const verdict: AuditVerdict =
@@ -268,9 +221,7 @@ export abstract class EntityDO extends DurableObject {
             : i.revision < entity.sync.indexed_revision
               ? "behind"
               : "ok"
-          : getOr(map(E.strayOf(entity.sync.placement), (stray) => stray === i.shard), false)
-            ? "stray"
-            : "orphan";
+          : "orphan";
     return {
       verdict,
       revision: entity.t === "live" ? entity.sync.revision : 0,
@@ -283,7 +234,7 @@ export abstract class EntityDO extends DurableObject {
   }
 
   protected async request(m: E.Msg): Promise<EntityReply> {
-    const watch: Watch = { since: this.sent, touched: [this.self()], rehomed: false, loads: {}, pool_version: 0 };
+    const watch: Watch = { since: this.sent, touched: [this.self()], pool_version: 0 };
     this.watches.add(watch);
     const started = Date.now();
     const reply = this.dispatch(m);
@@ -294,7 +245,7 @@ export abstract class EntityDO extends DurableObject {
     });
     this.watches.delete(watch);
     const fresh = this.current().entity;
-    const base = { rehomed: watch.rehomed, loads: watch.loads, pool_version: watch.pool_version, touched: watch.touched };
+    const base = { pool_version: watch.pool_version, touched: watch.touched };
     const failed = (outcome: Fail): EntityReply => ({ ...base, outcome, entity: none, created: false, indexed: false, index_lag_ms: none });
     switch (reply.t) {
       case "entity":

@@ -52,14 +52,13 @@ const page = object({
   shards: int,
   checked: int,
   ok: int,
-  stray: int,
   unreachable: int,
   mismatches: array(object({ key: str, verdict: str, row_revision: int, revision: int, indexed_revision: int })),
   next_shard: int,
   next_after: str,
   done: bool,
 });
-type Total = Readonly<{ checked: number; ok: number; stray: number; unreachable: number; mismatches: number; pages: number; shards: number; errors: number }>;
+type Total = Readonly<{ checked: number; ok: number; unreachable: number; mismatches: number; pages: number; shards: number; errors: number }>;
 const walk = async (shard: number, after: string, total: Total): Promise<Total> => {
   const res = await call(token, "GET", `/v1/namespaces/${ns}/audit?shard=${shard}${after === "" ? "" : `&after=${encodeURIComponent(after)}`}`, "", {});
   const got = andThen(json(await res.text()), page);
@@ -73,7 +72,6 @@ const walk = async (shard: number, after: string, total: Total): Promise<Total> 
       ? {
           checked: total.checked + got.value.checked,
           ok: total.ok + got.value.ok,
-          stray: total.stray + got.value.stray,
           unreachable: total.unreachable + got.value.unreachable,
           mismatches: total.mismatches + got.value.mismatches.filter((m) => m.verdict !== "unreachable").length,
           pages: total.pages + 1,
@@ -84,8 +82,8 @@ const walk = async (shard: number, after: string, total: Total): Promise<Total> 
   return got.t === "some" && !got.value.done ? walk(got.value.next_shard, got.value.next_after, next) : next;
 };
 const started = performance.now();
-const total = await walk(0, "", { checked: 0, ok: 0, stray: 0, unreachable: 0, mismatches: 0, pages: 0, shards: 0, errors: 0 });
+const total = await walk(0, "", { checked: 0, ok: 0, unreachable: 0, mismatches: 0, pages: 0, shards: 0, errors: 0 });
 console.log(
-  `audit ${ns}: ${total.shards} shards, ${total.pages} pages, ${total.checked} rows checked, ${total.ok} ok, ${total.stray} stray, ${total.unreachable} unreachable, ${total.mismatches} mismatches, ${total.errors} errors, ${Math.round((performance.now() - started) / 100) / 10} s`,
+  `audit ${ns}: ${total.shards} shards, ${total.pages} pages, ${total.checked} rows checked, ${total.ok} ok, ${total.unreachable} unreachable, ${total.mismatches} mismatches, ${total.errors} errors, ${Math.round((performance.now() - started) / 100) / 10} s`,
 );
 process.exitCode = total.mismatches === 0 && total.errors === 0 && total.unreachable === 0 && (fill === 0 || total.checked >= fill - sum((t) => t.failed)) ? 0 : 1;

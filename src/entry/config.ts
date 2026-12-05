@@ -2,11 +2,9 @@
 // records and revocation records are read here through Workers Cache, never by calling a per-account or
 // per-namespace object from a request path. Every header is derived from a written staleness bound.
 //
-//   GET  /pool/{pool}             current record        max-age=3600, swr=86400, sie=604800 (version echo corrects it)
 //   GET  /pool/{pool}/{version}   that version or newer max-age=31536000, immutable
 //   GET  /ns/{acc}/{ns}           namespace record      max-age=60, swr=300, sie=3600; not found: max-age=5
 //   GET  /revocations/{acc}       revocation record     max-age=30, swr=30, sie=3600
-//   POST /purge/{tag}             purge this entrypoint's cache by tag (purge is per entrypoint), best effort
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { memo, fresh } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
@@ -21,7 +19,6 @@ import { poolRecordOf } from "../do/account-config.ts";
 import { bounded, within } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 
-const POOL_CURRENT = "max-age=3600, stale-while-revalidate=86400, stale-if-error=604800";
 const POOL_VERSION = "max-age=31536000, immutable";
 const NS_FOUND = "max-age=60, stale-while-revalidate=300, stale-if-error=3600";
 const NS_MISSING = "max-age=5";
@@ -45,7 +42,7 @@ const servePool = async (ctx: Ctx, pool: string, version: Option<number>): Promi
     none: unavailable,
     some: (a) =>
       match(version, {
-        none: () => reply(200, a.record, POOL_CURRENT, `pool:${pool}`, a.touched),
+        none: unavailable,
         // A versioned read answers with that version or a newer one, and then never changes.
         some: (v) => (a.record.version >= v ? reply(200, a.record, POOL_VERSION, `pool:${pool}`, a.touched) : unavailable()),
       }),
@@ -83,25 +80,12 @@ export class ConfigEntry extends WorkerEntrypoint {
     const route = `${request.method} ${at(0)} ${parts.length}`;
     annotate("config.read", { route });
     switch (route) {
-      case "GET pool 2":
-        return servePool(this.ctx, at(1), none);
       case "GET pool 3":
         return servePool(this.ctx, at(1), intOf(at(2)));
       case "GET ns 3":
         return serveNamespace(this.ctx, names.acc(at(1)), names.ns(at(2)));
       case "GET revocations 2":
         return serveRevocations(this.ctx, names.acc(at(1)));
-      case "POST purge 2": {
-        const cache = option(this.ctx.cache);
-        const done = cache.t === "some" ? await bounded(cache.value.purge({ tags: [at(1)] }), P.LIMITS.rpc_config_ms) : none;
-        const success = getOr(map(done, (d) => d.success), false);
-        annotate("config.purge", {
-          method: "purge",
-          outcome: cache.t === "none" ? "no_cache_api" : done.t === "none" ? "timeout" : success ? "ok" : "refused",
-          errors: getOr(map(done, (d) => d.errors.map((e) => `${e.code}`).join(",")), ""),
-        });
-        return new Response(JSON.stringify({ purged: success }), { headers: { "cache-control": "no-store" } });
-      }
       default:
         return new Response("{}", { status: 404, headers: { "cache-control": "no-store" } });
     }
@@ -205,8 +189,3 @@ export const readRevocations = async (ctx: Ctx, acc: names.Acc, now: number): Pr
   }));
 };
 export const noteRevocations = (acc: names.Acc, r: Revocations, now: number): void => revocations.set(acc, r, now);
-
-export const purgeConfig = async (ctx: Ctx, tag: string): Promise<void> => {
-  const res = await bounded(ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal/purge/${seg(tag)}`, { method: "POST" })), P.LIMITS.rpc_config_ms);
-  await (res.t === "some" ? bounded(res.value.text(), P.LIMITS.rpc_config_ms) : Promise.resolve(none)); // read it, or the subrequest shows as canceled
-};

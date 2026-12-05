@@ -55,7 +55,7 @@ const zero: readonly (readonly [string, readonly Filter[]])[] = [
   ["no issue path calls config directly", [f("op", "in", ISSUE_PATHS.join(",")), f("touch.config", "gt", 0)]],
   ["no issue path calls a namespace object directly", [f("op", "in", ISSUE_PATHS.join(",")), f("touch.ns", "gt", 0)]],
   ["a successful write touches one entity", [f("op", "in", WRITES.join(",")), f("outcome", "eq", "ok"), f("touch.entities", "neq", 1)]],
-  ["writes without re-home touch at most one shard", [f("op", "in", "issue.create,issue.patch"), f("rehome", "eq", false), f("touch.shard", "gt", 1)]],
+  ["a write touches at most one shard", [f("op", "in", "issue.create,issue.patch"), f("touch.shard", "gt", 1)]],
   ["token minting touches nothing", [f("op", "eq", "token.mint"), f("touch.total", "gt", 0)]],
 ];
 
@@ -75,7 +75,6 @@ const lag = run([has("index_lag_ms")], [
   { operator: "max", alias: "max", key: "index_lag_ms", keyType: "number" },
 ], []);
 const unindexed = total(run([f("indexed", "eq", false), f("op", "in", "issue.create,issue.patch,ns.create,ns.patch")], [count], []));
-const rehomes = total(run([f("rehome", "eq", true)], [count], []));
 const misses = total(run([f("config.miss", "gt", 0)], [count], []));
 const lists = total(run([f("op", "eq", "issue.list")], [count], []));
 const fanouts = run([has("shards.read")], [
@@ -89,7 +88,7 @@ const stream = run([f("method", "eq", "send")], [count], ["outcome"]);
 const puts = run([f("method", "eq", "put")], [count], ["cloudflare.durable_object.id"]);
 
 console.log(`
-visibility    index_lag_ms p50=${one(lag, "p50")} p99=${one(lag, "p99")} max=${one(lag, "max")}   indexed=false: ${unindexed}   re-homes: ${rehomes}
+visibility    index_lag_ms p50=${one(lag, "p50")} p99=${one(lag, "p99")} max=${one(lag, "max")}   indexed=false: ${unindexed}
 config        requests that missed the config cache: ${misses}
 collapsing    ${one(fanouts, "n")} fan-outs for ${lists} list requests   cache: ${[...cache].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join(" ")}
 pagination    rows fetched / returned = ${one(fanouts, "fetched")} / ${one(fanouts, "returned")}

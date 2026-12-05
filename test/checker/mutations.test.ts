@@ -39,7 +39,7 @@ const mutations: readonly Mutation[] = [
     fails: /answered wrongly/,
   },
   {
-    rule: "write-ahead placement: the entity forgets a shard it sent a row to when the answer is lost",
+    rule: "one home for life: the entity forgets its home when the shard's answer is lost",
     scenario: sync,
     core: {
       ...realCore,
@@ -47,8 +47,8 @@ const mutations: readonly Mutation[] = [
         const st = E.step(s, m, env);
         const l = st.state.entity;
         const forgot: E.Entity =
-          l.t === "live" ? { ...l, sync: { ...l.sync, placement: E.placement(E.homeOf(l.sync.placement), none) } } : l;
-        return m.t === "shard_reply" && m.result === "error" && s.activity.t === "put_stray" && forgot.t === "live"
+          l.t === "live" ? { ...l, sync: { ...l.sync, home: none } } : l;
+        return m.t === "shard_reply" && m.result === "error" && s.activity.t === "putting" && forgot.t === "live"
           ? { ...st, state: { ...st.state, entity: forgot }, effects: [...st.effects, { t: "store", live: forgot }] }
           : st;
       },

@@ -1,0 +1,295 @@
+{
+ "id": "issue-create-archived-409",
+ "ray": "a6551827cf83f3ba",
+ "trace_ids": [
+  "7195fab4be6b54d0c16fc2e342394817"
+ ],
+ "events": [
+  {
+   "source": {
+    "level": "info",
+    "message": "PUT https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1"
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796495135968,
+   "$workers": {
+    "truncated": false,
+    "event": {
+     "request": {
+      "cf": {
+       "isEUCountry": false,
+       "httpProtocol": "HTTP/1.1",
+       "clientAcceptEncoding": "gzip, deflate, br",
+       "requestPriority": "",
+       "requestHeaderNames": [
+        "host",
+        "connection",
+        "content-type",
+        "idempotency-key",
+        "authorization",
+        "accept",
+        "accept-language",
+        "sec-fetch-mode",
+        "user-agent",
+        "accept-encoding",
+        "content-length"
+       ],
+       "colo": "EWR",
+       "asOrganization": "Cloudflare, Inc.",
+       "country": "US",
+       "city": "New York City",
+       "continent": "NA",
+       "region": "New York",
+       "regionCode": "NY",
+       "timezone": "America/New_York",
+       "longitude": "-74.00597",
+       "latitude": "40.71427",
+       "postalCode": "10004",
+       "metroCode": "501",
+       "tlsVersion": "TLSv1.3",
+       "tlsCipher": "AEAD-AES256-GCM-SHA384",
+       "tlsClientCiphersSha1": "kXrN3VEKDdzz2cPKTQaKzpxVTxQ=",
+       "tlsClientExtensionsSha1": "1eY97BUYYO8vDaTfHQywB1pcNdM=",
+       "tlsClientExtensionsSha1Le": "u4wtEMFQBY18l3BzHAvORm+KGRw=",
+       "tlsClientHelloLength": "1606",
+       "verifiedBotCategory": "",
+       "edgeRequestKeepAliveStatus": 1,
+       "clientTcpRtt": 0,
+       "clientQuicRtt": 0,
+       "edgeL4": {
+        "deliveryRate": 0
+       }
+      },
+      "headers": {
+       "accept": "*/*",
+       "accept-encoding": "gzip, br",
+       "accept-language": "*",
+       "cf-connecting-ip": "104.28.204.181",
+       "cf-ipcountry": "US",
+       "cf-ray": "a6551827cf83f3ba",
+       "cf-visitor": "{\"scheme\":\"https\"}",
+       "connection": "Keep-Alive",
+       "content-length": "25",
+       "content-type": "application/json",
+       "host": "issues.ivar.workers.dev",
+       "idempotency-key": "REDACTED",
+       "sec-fetch-mode": "cors",
+       "user-agent": "node",
+       "x-forwarded-proto": "https",
+       "x-real-ip": "104.28.204.181"
+      },
+      "method": "PUT",
+      "url": "https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1"
+     },
+     "path": "/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1",
+     "response": {
+      "status": 409
+     }
+    },
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "5ed0e460-18ba-4a2d-8201-adcb004d6da0"
+    },
+    "eventType": "fetch",
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "wallTimeMs": 0,
+    "cpuTimeMs": 0
+   },
+   "$metadata": {
+    "id": "01M93Q8N70000000000000000G",
+    "requestId": "79899bb887609e695442607a93fff5a9",
+    "rayId": "a6551827cf83f3ba",
+    "traceId": "7195fab4be6b54d0c16fc2e342394817",
+    "trigger": "PUT /v1/namespaces/paths-mxaqqxtr/issues/after-archive-1",
+    "timestampNs": "1796495135968000000",
+    "service": "issues",
+    "level": "info",
+    "message": "PUT https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1",
+    "type": "cf-worker-event",
+    "origin": "fetch",
+    "eventSize": 3989
+   }
+  },
+  {
+   "source": {
+    "span": "gateway",
+    "op": "issue.create",
+    "acc": "smoke",
+    "ns": "paths-mxaqqxtr",
+    "outcome": "archived",
+    "status": 409,
+    "touch": {
+     "issue": 0,
+     "ns": 0,
+     "shard": 0,
+     "config": 0,
+     "entities": 0,
+     "total": 0
+    },
+    "config": {
+     "miss": 0
+    }
+   },
+   "dataset": "cloudflare-workers",
+   "timestamp": 1796495135968,
+   "$workers": {
+    "truncated": false,
+    "scriptName": "issues",
+    "scriptVersion": {
+     "id": "5ed0e460-18ba-4a2d-8201-adcb004d6da0"
+    },
+    "eventType": "fetch",
+    "executionModel": "stateless",
+    "event": {
+     "request": {
+      "method": "PUT",
+      "url": "https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1",
+      "path": "/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1"
+     }
+    }
+   },
+   "$metadata": {
+    "id": "01M93Q8N70000000000000000E",
+    "requestId": "79899bb887609e695442607a93fff5a9",
+    "rayId": "a6551827cf83f3ba",
+    "traceId": "7195fab4be6b54d0c16fc2e342394817",
+    "spanId": "dc1827af831ff886",
+    "trigger": "PUT /v1/namespaces/paths-mxaqqxtr/issues/after-archive-1",
+    "timestampNs": "1796495135968000000",
+    "service": "issues",
+    "type": "cf-worker",
+    "origin": "fetch",
+    "eventSize": 1081
+   }
+  },
+  {
+   "source": {
+    "cloudflare": {
+     "colo": "EWR",
+     "script_name": "issues",
+     "script_version": {
+      "id": "5ed0e460-18ba-4a2d-8201-adcb004d6da0"
+     },
+     "execution_model": "stateless",
+     "handler_type": "fetch",
+     "ray_id": "a6551827cf83f3ba",
+     "verified_bot_category": "",
+     "outcome": "ok",
+     "invocation": {
+      "sequence": {
+       "number": 1
+      }
+     },
+     "response": {
+      "time_to_first_byte_ms": 0
+     }
+    },
+    "faas": {
+     "invoked_region": "ENAM",
+     "name": "issues",
+     "version": "5ed0e460-18ba-4a2d-8201-adcb004d6da0",
+     "invocation_id": "79899bb887609e695442607a93fff5a9",
+     "trigger": "http"
+    },
+    "cloud": {
+     "provider": "cloudflare",
+     "platform": "cloudflare.workers"
+    },
+    "telemetry": {
+     "sdk": {
+      "language": "js",
+      "name": "workers-observability"
+     }
+    },
+    "service": {
+     "name": "issues"
+    },
+    "scope": {
+     "name": "workers-observability"
+    },
+    "url": {
+     "full": "https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1",
+     "path": "/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1",
+     "query": "",
+     "scheme": "https"
+    },
+    "http": {
+     "request": {
+      "method": "PUT",
+      "header": {
+       "accept": "*/*",
+       "accept-encoding": "gzip, br",
+       "accept-language": "*"
+      },
+      "body": {
+       "size": 25
+      }
+     },
+     "response": {
+      "status_code": 409
+     }
+    },
+    "user_agent": {
+     "original": "node"
+    },
+    "server": {
+     "port": "",
+     "address": "issues.ivar.workers.dev"
+    },
+    "network": {
+     "protocol": {
+      "name": "https"
+     }
+    },
+    "op": "issue.create",
+    "acc": "smoke",
+    "ns": "paths-mxaqqxtr",
+    "outcome": "archived",
+    "traceId": "7195fab4be6b54d0c16fc2e342394817",
+    "spanId": "dc1827af831ff886",
+    "name": "PUT",
+    "status": 409,
+    "touch": {
+     "issue": 0,
+     "ns": 0,
+     "shard": 0,
+     "config": 0,
+     "entities": 0,
+     "total": 0
+    },
+    "config": {
+     "miss": 0
+    },
+    "cpu_time_ms": 0,
+    "wall_time_ms": 0,
+    "startTime": 1796495135968,
+    "endTime": 1796495135968,
+    "durationMS": 0
+   },
+   "dataset": "otel",
+   "timestamp": 1796495135968,
+   "$metadata": {
+    "id": "01M93Q8N700000000000000001",
+    "requestId": "79899bb887609e695442607a93fff5a9",
+    "rayId": "a6551827cf83f3ba",
+    "traceId": "7195fab4be6b54d0c16fc2e342394817",
+    "spanId": "dc1827af831ff886",
+    "trigger": "issues",
+    "transactionName": "PUT https://issues.ivar.workers.dev/v1/namespaces/paths-mxaqqxtr/issues/after-archive-1",
+    "startTime": 1796495135968,
+    "startTimeNs": "1796495135968000000",
+    "endTime": 1796495135968,
+    "endTimeNs": "1796495135968000000",
+    "timestampNs": "1796495135968000000",
+    "service": "issues",
+    "level": "info",
+    "message": "issues PUT 409",
+    "spanName": "PUT",
+    "type": "span",
+    "eventSize": 2284,
+    "spanStatus": "unset"
+   }
+  }
+ ]
+}

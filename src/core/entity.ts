@@ -1,40 +1,26 @@
 // Transitions for IssueDO and NamespaceDO (virtual actor / aggregate), including index sync
-// (transactional outbox) and re-homing (lazy shard migration).
+// (transactional outbox).
 //
 //   step(state, message, env) -> { state, effects, reply }
 //
-// The shell applies `store*` effects in one synchronous transaction, then fires `call_shard` effects and
-// feeds each answer (or its timeout) back as a `shard_reply` message.
+// The shell applies `store*` effects in one synchronous transaction, then fires the `call_shard` effect and
+// feeds its answer (or its timeout) back as a `shard_reply` message.
 //
 // Three explicit machines live here.
 //
 // 1. Lifecycle (durable):   absent --create--> live.   Nothing leaves `live`. Identity never changes.
 //
-// 2. Placement (durable): which shards may hold this entity's row. Write-ahead: a shard is recorded here
-//    BEFORE it is sent a row, so rows can exist only in {home, stray} whatever is lost or crashes.
-//
-//      unplaced            no shard may hold a row
-//      homed               the home may hold a row
-//      homed_with_stray    the home, and one other shard (a re-home target, or the previous home)
-//      stray_only          the home refused the row; a stray is still to be removed
+// 2. Home (durable):        none --first sync--> some(shard).   Chosen once, never changed. It is recorded
+//    BEFORE the shard is sent a row, so a row for this entity can exist on that one shard only.
 //
 // 3. Activity (volatile, lost on eviction): at most one shard call in flight.
 //
-//      activity      answer    placement change             next
-//      -----------   -------   --------------------------   -----------------------------------
-//      idle          -         -                            drive
-//      put_home      acked     indexed := sent              drive
-//      put_home      refused   drop home                    adopt next candidate as home, or idle
-//      put_home      unknown   stray := target (first)      put_stray to target, or idle
-//      put_stray     acked     home := stray, stray := old  drive (removes the old home's row)
-//      put_stray     refused   drop stray                   put_stray to next target, or idle
-//      put_stray     unknown   -                            idle (stray stays recorded)
-//      remove_stray  gone      drop stray                   drive
-//      remove_stray  unknown   -                            idle
+//      idle     --behind (indexed_revision < revision)--> putting
+//      putting  --acked-->    idle, indexed := sent; then again if a newer revision was committed meanwhile
+//      putting  --unknown-->  idle. The next request to this entity sends again, to the same shard.
 //
-//    drive (only from idle): behind -> put_home (adopting a candidate when there is no home);
-//    current with a stray -> remove_stray; otherwise stay idle. It runs after every request: this is
-//    the only repair mechanism.
+// There is no other repair mechanism and no second shard: a put that fails leaves the entity correct and its
+// list row behind, and the write's response says so (`indexed: false`).
 //
 // Every request carries an `op` id. A request whose `op` equals the last applied one is a replay
 // (the runtime re-ran a retryable RPC): it answers from current state and changes nothing.
@@ -70,14 +56,8 @@ export type IssueData = Readonly<{
 export type NsData = Readonly<{ t: "ns"; archived: boolean; list_max_age: number }>;
 export type Data = IssueData | NsData;
 
-export type Placement =
-  | Readonly<{ t: "unplaced" }>
-  | Readonly<{ t: "homed"; home: string }>
-  | Readonly<{ t: "homed_with_stray"; home: string; stray: string }>
-  | Readonly<{ t: "stray_only"; stray: string }>;
-
-// The outbox.
-export type Sync = Readonly<{ revision: number; indexed_revision: number; placement: Placement }>;
+// The outbox. `home` is the one shard that lists this entity.
+export type Sync = Readonly<{ revision: number; indexed_revision: number; home: Option<string> }>;
 
 export type Live = Readonly<{
   t: "live";
@@ -89,11 +69,7 @@ export type Live = Readonly<{
 }>;
 export type Entity = Readonly<{ t: "absent" }> | Live;
 
-export type Activity =
-  | Readonly<{ t: "idle" }>
-  | Readonly<{ t: "put_home"; shard: string; revision: number; rest: readonly string[] }>
-  | Readonly<{ t: "put_stray"; shard: string; revision: number; rest: readonly string[] }>
-  | Readonly<{ t: "remove_stray"; shard: string; revision: number }>;
+export type Activity = Readonly<{ t: "idle" }> | Readonly<{ t: "putting"; shard: string; revision: number }>;
 
 export type State = Readonly<{ entity: Entity; activity: Activity; candidates: readonly string[] }>;
 
@@ -137,16 +113,14 @@ export type Msg =
   | Readonly<{ t: "comment_add"; op: string; author: string; body: string; replay: Option<Comment> }>
   | Readonly<{ t: "comment_edit"; op: string; body: string; existing: Option<Comment> }>
   | Readonly<{ t: "comment_remove"; op: string; existing: Option<Comment> }>
-  | Readonly<{ t: "ensure_indexed"; shards: readonly string[] }>
-  | Readonly<{ t: "shard_reply"; op: "put" | "remove"; shard: string; revision: number; result: ShardResult }>;
+  | Readonly<{ t: "shard_reply"; shard: string; revision: number; result: ShardResult }>;
 
 export type Effect =
   | Readonly<{ t: "store_identity"; identity: Identity }>
   | Readonly<{ t: "store"; live: Live }>
   | Readonly<{ t: "store_comment"; comment: Comment }>
   | Readonly<{ t: "delete_comment"; seq: number }>
-  | Readonly<{ t: "call_shard"; op: "put"; role: "home" | "rehome"; shard: string; row: Row }>
-  | Readonly<{ t: "call_shard"; op: "remove"; shard: string; id: string; revision: number }>;
+  | Readonly<{ t: "call_shard"; shard: string; row: Row }>;
 
 export type Reply =
   | Readonly<{ t: "none" }>
@@ -158,45 +132,6 @@ export type Reply =
 
 export type Env = Readonly<{ now: number }>;
 export type Step = Readonly<{ state: State; effects: readonly Effect[]; reply: Reply }>;
-
-// ---- placement ---------------------------------------------------------------------------------------
-
-export const homeOf = (p: Placement): Option<string> => {
-  switch (p.t) {
-    case "homed":
-    case "homed_with_stray":
-      return some(p.home);
-    case "unplaced":
-    case "stray_only":
-      return none;
-  }
-};
-
-export const strayOf = (p: Placement): Option<string> => {
-  switch (p.t) {
-    case "homed_with_stray":
-    case "stray_only":
-      return some(p.stray);
-    case "unplaced":
-    case "homed":
-      return none;
-  }
-};
-
-// The one constructor: a stray equal to the home is just the home.
-export const placement = (home: Option<string>, stray: Option<string>): Placement =>
-  match(home, {
-    some: (h) =>
-      match(stray, {
-        some: (s): Placement => (s === h ? { t: "homed", home: h } : { t: "homed_with_stray", home: h, stray: s }),
-        none: (): Placement => ({ t: "homed", home: h }),
-      }),
-    none: () =>
-      match(stray, {
-        some: (s): Placement => ({ t: "stray_only", stray: s }),
-        none: (): Placement => ({ t: "unplaced" }),
-      }),
-  });
 
 // ---- rows --------------------------------------------------------------------------------------------
 
@@ -238,191 +173,61 @@ export const isIndexed = (l: Live, revision: number): boolean => l.sync.indexed_
 type Out = Readonly<{ state: State; effects: readonly Effect[] }>;
 
 const store = (live: Live): Effect => ({ t: "store", live });
-const place = (l: Live, p: Placement): Live => ({ ...l, sync: { ...l.sync, placement: p } });
-const stop = (s: State, l: Live, effects: readonly Effect[]): Out => ({
-  state: { ...s, entity: l, activity: idle },
-  effects,
+
+const putTo = (s: State, l: Live, shard: string, effects: readonly Effect[]): Out => ({
+  state: { ...s, entity: l, activity: { t: "putting", shard, revision: l.sync.revision } },
+  effects: [...effects, { t: "call_shard", shard, row: toRow(l) }],
 });
 
-const putHome = (s: State, l: Live, shard: string, rest: readonly string[], effects: readonly Effect[]): Out => ({
-  state: { ...s, entity: l, activity: { t: "put_home", shard, revision: l.sync.revision, rest } },
-  effects: [...effects, { t: "call_shard", op: "put", role: "home", shard, row: toRow(l) }],
-});
-
-// No home: adopt the next candidate as home, durably, then send.
-const adopt = (s: State, l: Live, rest: readonly string[], effects: readonly Effect[]): Out =>
-  match(head(rest), {
-    none: () => stop(s, l, effects),
-    some: (shard) => {
-      const next = place(l, placement(some(shard), strayOf(l.sync.placement)));
-      return putHome(s, next, shard, rest.slice(1), [...effects, store(next)]);
-    },
-  });
-
-// The home did not confirm and may hold an older row. Offer the row to another shard.
-// With a stray already recorded, only that shard is eligible: a second stray could not be recorded.
-const rehome = (s: State, l: Live, home: string, rest: readonly string[], effects: readonly Effect[]): Out => {
-  const eligible = rest.filter((c) => c !== home);
-  const recorded = strayOf(l.sync.placement);
-  return match(recorded.t === "some" ? recorded : head(eligible), {
-    none: () => stop(s, l, effects),
-    some: (target) => {
-      const next = place(l, placement(some(home), some(target)));
-      return {
-        state: {
-          ...s,
-          entity: next,
-          activity: {
-            t: "put_stray",
-            shard: target,
-            revision: next.sync.revision,
-            rest: eligible.filter((c) => c !== target),
-          },
-        },
-        effects: [
-          ...effects,
-          store(next),
-          { t: "call_shard", op: "put", role: "rehome", shard: target, row: toRow(next) },
-        ],
-      };
-    },
-  });
-};
-
+// Behind and idle: send the row home. With no home yet, take the first candidate and record it first.
 const driveLive = (s: State, l: Live, effects: readonly Effect[]): Out =>
-  l.sync.indexed_revision < l.sync.revision
-    ? match(homeOf(l.sync.placement), {
-        some: (home) =>
-          putHome(
-            s,
-            l,
-            home,
-            s.candidates.filter((c) => c !== home),
-            effects,
-          ),
-        none: () => adopt(s, l, s.candidates, effects),
-      })
-    : match(strayOf(l.sync.placement), {
-        some: (stray): Out => ({
-          state: { ...s, activity: { t: "remove_stray", shard: stray, revision: l.sync.revision } },
-          effects: [
-            ...effects,
-            { t: "call_shard", op: "remove", shard: stray, id: l.identity.id, revision: l.sync.revision },
-          ],
-        }),
-        none: (): Out => ({ state: s, effects }),
+  l.sync.indexed_revision >= l.sync.revision
+    ? { state: s, effects }
+    : match(l.sync.home, {
+        some: (home) => putTo(s, l, home, effects),
+        none: () =>
+          match(head(s.candidates), {
+            none: (): Out => ({ state: s, effects }),
+            some: (shard) => {
+              const homed: Live = { ...l, sync: { ...l.sync, home: some(shard) } };
+              return putTo(s, homed, shard, [...effects, store(homed)]);
+            },
+          }),
       });
 
 const drive = (s: State, effects: readonly Effect[]): Out =>
   s.entity.t === "live" && s.activity.t === "idle" ? driveLive(s, s.entity, effects) : { state: s, effects };
 
-type Verdict = "acked" | "refused" | "unknown";
-const verdict = (r: ShardResult): Verdict => {
+const acked = (r: ShardResult): boolean => {
   switch (r) {
     case "ok":
     case "stale_revision": // the shard already holds this revision or a later one
-      return "acked";
-    case "busy":
-    case "sealed": // only answered for a new id: the shard holds no row
-      return "refused";
+      return true;
     case "error":
     case "conflict":
     case "not_found":
     case "precondition_failed":
     case "archived":
-      return "unknown";
-  }
-};
-
-const indexed = (l: Live, revision: number, p: Placement): Live => ({
-  ...l,
-  sync: { ...l.sync, indexed_revision: Math.max(l.sync.indexed_revision, revision), placement: p },
-});
-
-const onPutHome = (s: State, l: Live, a: Extract<Activity, { t: "put_home" }>, v: Verdict): Out => {
-  switch (v) {
-    case "acked": {
-      const next = indexed(l, a.revision, l.sync.placement);
-      return drive({ ...s, entity: next }, [store(next)]);
-    }
-    case "refused": {
-      const next = place(l, placement(none, strayOf(l.sync.placement)));
-      return adopt(s, next, a.rest, [store(next)]);
-    }
-    case "unknown":
-      return rehome(s, l, a.shard, a.rest, []);
-  }
-};
-
-const onPutStray = (s: State, l: Live, a: Extract<Activity, { t: "put_stray" }>, v: Verdict): Out => {
-  const home = homeOf(l.sync.placement);
-  switch (v) {
-    case "acked": {
-      // Swap: the target becomes home and the old home becomes the stray to remove.
-      const next = indexed(l, a.revision, placement(some(a.shard), home));
-      return drive({ ...s, entity: next }, [store(next)]);
-    }
-    case "refused": {
-      const next = place(l, placement(home, none));
-      return match(home, {
-        some: (h) => rehome(s, next, h, a.rest, [store(next)]),
-        none: () => stop(s, next, [store(next)]),
-      });
-    }
-    case "unknown":
-      return stop(s, l, []);
-  }
-};
-
-const onRemoveStray = (s: State, l: Live, result: ShardResult): Out => {
-  switch (result) {
-    case "ok":
-    case "not_found": {
-      const next = place(l, placement(homeOf(l.sync.placement), none));
-      return drive({ ...s, entity: next }, [store(next)]);
-    }
-    case "error":
-    case "conflict":
-    case "precondition_failed":
-    case "busy":
-    case "sealed":
-    case "stale_revision":
-    case "archived":
-      return stop(s, l, []);
+      return false;
   }
 };
 
 type ShardReply = Extract<Msg, { t: "shard_reply" }>;
 
 // A reply to a call this incarnation did not make (sent before a crash) is ignored.
-const answers = (a: Activity, m: ShardReply): boolean => {
-  switch (a.t) {
-    case "idle":
-      return false;
-    case "put_home":
-    case "put_stray":
-      return m.op === "put" && m.shard === a.shard && m.revision === a.revision;
-    case "remove_stray":
-      return m.op === "remove" && m.shard === a.shard && m.revision === a.revision;
-  }
+const onShardReply = (s: State, m: ShardReply): Out => {
+  const a = s.activity;
+  const mine = s.entity.t === "live" && a.t === "putting" && a.shard === m.shard && a.revision === m.revision ? some(s.entity) : none;
+  return match(mine, {
+    none: (): Out => ({ state: s, effects: [] }),
+    some: (l) => {
+      const next: Live = { ...l, sync: { ...l.sync, indexed_revision: Math.max(l.sync.indexed_revision, m.revision) } };
+      return acked(m.result)
+        ? drive({ ...s, entity: next, activity: idle }, [store(next)])
+        : { state: { ...s, activity: idle }, effects: [] };
+    },
+  });
 };
-
-const settle = (s: State, l: Live, a: Activity, m: ShardReply): Out => {
-  const settled: State = { ...s, activity: idle };
-  switch (a.t) {
-    case "idle":
-      return { state: s, effects: [] };
-    case "put_home":
-      return onPutHome(settled, l, a, verdict(m.result));
-    case "put_stray":
-      return onPutStray(settled, l, a, verdict(m.result));
-    case "remove_stray":
-      return onRemoveStray(settled, l, m.result);
-  }
-};
-
-const onShardReply = (s: State, m: ShardReply): Out =>
-  s.entity.t === "live" && answers(s.activity, m) ? settle(s, s.entity, s.activity, m) : { state: s, effects: [] };
 
 // ---- requests ----------------------------------------------------------------------------------------
 
@@ -486,7 +291,7 @@ const born = (m: Create, env: Env): Live => ({
   data: m.data,
   updated_at: env.now,
   last_op: m.identity.create_token,
-  sync: { revision: 1, indexed_revision: 0, placement: { t: "unplaced" } },
+  sync: { revision: 1, indexed_revision: 0, home: none },
 });
 
 const create = (s0: State, m: Create, env: Env): Step => {
@@ -585,8 +390,6 @@ const onLive = (s: State, l: Live, m: Exclude<Msg, Create | ShardReply>, env: En
   switch (m.t) {
     case "get":
       return showing(s, l, none);
-    case "ensure_indexed":
-      return showing({ ...s, candidates: m.shards }, l, some(l.sync.revision));
     case "patch":
       return patchLive({ ...s, candidates: m.shards }, l, m, env);
     case "comment_add":
@@ -612,7 +415,6 @@ export const step = (s: State, m: Msg, env: Env): Step => {
     case "create":
       return create(s, m, env);
     case "get":
-    case "ensure_indexed":
     case "patch":
     case "comment_add":
     case "comment_edit":
@@ -623,5 +425,4 @@ export const step = (s: State, m: Msg, env: Env): Step => {
   }
 };
 
-export const hasStray = (l: Live): boolean => strayOf(l.sync.placement).t === "some";
-export const isHome = (l: Live, shard: string): boolean => is(homeOf(l.sync.placement), shard);
+export const isHome = (l: Live, shard: string): boolean => is(l.sync.home, shard);

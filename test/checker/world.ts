@@ -19,7 +19,6 @@ import type { Row } from "../../src/core/types.ts";
 export type Core = Readonly<{
   entityStep: typeof E.step;
   put: typeof S.put;
-  remove: typeof S.remove;
   setPool: typeof S.setPool;
   poolStep: typeof P.poolStep;
   listStep: typeof M.listStep;
@@ -28,7 +27,6 @@ export type Core = Readonly<{
 export const realCore: Core = {
   entityStep: E.step,
   put: S.put,
-  remove: S.remove,
   setPool: S.setPool,
   poolStep: P.poolStep,
   listStep: M.listStep,
@@ -60,8 +58,7 @@ type ShardModel = Readonly<{ shard: S.Shard; rows: Readonly<Record<string, Row>>
 
 type Wire =
   | Readonly<{ t: "put"; from: string; shard: string; row: Row }>
-  | Readonly<{ t: "remove"; from: string; shard: string; id: string; revision: number }>
-  | Readonly<{ t: "reply"; to: string; op: "put" | "remove"; shard: string; revision: number; result: E.ShardResult }>
+  | Readonly<{ t: "reply"; to: string; shard: string; revision: number; result: E.ShardResult }>
   | Readonly<{ t: "set_pool"; shard: string; pool_version: number; writable: boolean }>
   | Readonly<{ t: "config"; msg: P.ConfigMsg }>;
 
@@ -69,7 +66,6 @@ type ListRun = Readonly<{
   state: M.ListState;
   pending: readonly M.ListEffect[];
   expect: Readonly<Record<string, number>>; // id -> revision acknowledged when the list began
-  exempt: readonly string[]; // ids whose row was removed from a shard while the list ran (re-home)
 }>;
 
 export type World = Readonly<{
@@ -124,11 +120,7 @@ const tell = (w: World, core: Core, id: string, msg: E.Msg): Told => {
   const firstCall = step.effects.findIndex((e) => e.t === "call_shard");
   const lastStore = step.effects.findLastIndex((e) => e.t === "store" || e.t === "store_identity");
   const calls: readonly Wire[] = step.effects.flatMap((e): readonly Wire[] =>
-    e.t !== "call_shard"
-      ? []
-      : e.op === "put"
-        ? [{ t: "put", from: id, shard: e.shard, row: e.row }]
-        : [{ t: "remove", from: id, shard: e.shard, id: e.id, revision: e.revision }],
+    e.t !== "call_shard" ? [] : [{ t: "put", from: id, shard: e.shard, row: e.row }],
   );
   const next: World = {
     ...w,
@@ -206,8 +198,6 @@ const applyShard = (m: ShardModel, shard: S.Shard, effects: readonly S.ShardEffe
       switch (e.t) {
         case "row_put":
           return { ...acc, rows: sorted({ ...acc.rows, [e.row.id]: e.row }) };
-        case "row_del":
-          return { ...acc, rows: Object.fromEntries(Object.entries(acc.rows).filter(([id]) => id !== e.id)) };
         case "meta":
         case "label_add":
         case "label_del":
@@ -227,7 +217,6 @@ const asks = (name: string, effects: readonly S.ShardEffect[]): readonly Wire[] 
       case "ask_seal":
         return [{ t: "config", msg: { t: "seal", shard: name } }];
       case "row_put":
-      case "row_del":
       case "meta":
       case "label_add":
       case "label_del":
@@ -280,7 +269,7 @@ const deliver = (w0: World, core: Core, sc: Scenario, i: number): World => {
               shards: { ...w.shards, [msg.shard]: after },
               wire: [
                 ...w.wire,
-                { t: "reply", to: msg.from, op: "put", shard: msg.shard, revision: msg.row.revision, result: st.reply.outcome },
+                { t: "reply", to: msg.from, shard: msg.shard, revision: msg.row.revision, result: st.reply.outcome },
                 ...asks(msg.shard, st.effects),
               ],
             },
@@ -288,23 +277,9 @@ const deliver = (w0: World, core: Core, sc: Scenario, i: number): World => {
             `${msg.shard}: revision of ${msg.row.id} decreased`,
           );
         }
-        case "remove": {
-          const m = shardOf(w, msg.shard);
-          const st = core.remove(m.shard, lookup(m.rows, msg.id), msg.revision);
-          return {
-            ...w,
-            shards: { ...w.shards, [msg.shard]: applyShard(m, st.shard, st.effects) },
-            lists: st.reply.outcome === "ok" ? w.lists.map((l) => ({ ...l, exempt: [...l.exempt, msg.id] })) : w.lists,
-            wire: [
-              ...w.wire,
-              { t: "reply", to: msg.from, op: "remove", shard: msg.shard, revision: msg.revision, result: st.reply.outcome },
-            ],
-          };
-        }
         case "reply":
           return tell(w, core, msg.to, {
             t: "shard_reply",
-            op: msg.op,
             shard: msg.shard,
             revision: msg.revision,
             result: msg.result,
@@ -367,7 +342,6 @@ const answer = (w: World, e: M.ListEffect): M.ListMsg => {
 
 const missing = (run: ListRun, page: M.Page): readonly string[] =>
   Object.entries(run.expect)
-    .filter(([id]) => !run.exempt.includes(id))
     .filter(([id, revision]) => !page.rows.some((r) => r.id === id && r.revision >= revision))
     .map(([id]) => id);
 
@@ -441,18 +415,16 @@ export const events = (w: World, core: Core, sc: Scenario): readonly Event[] => 
   ...w.wire.map((m, i): Event => ({ label: `deliver ${m.t} ${JSON.stringify(m)}`, world: deliver(w, core, sc, i) })),
   // The network loses a call before delivery, or its answer after: the caller sees a timeout.
   ...w.wire.flatMap((m, i): readonly Event[] => {
-    const lost = (to: string, op: "put" | "remove", shard: string, revision: number): World => ({
+    const lost = (to: string, shard: string, revision: number): World => ({
       ...spend(w, "lose"),
-      wire: [...without(w.wire, i), { t: "reply", to, op, shard, revision, result: "error" }],
+      wire: [...without(w.wire, i), { t: "reply", to, shard, revision, result: "error" }],
     });
     switch (m.t) {
       case "put":
-        return w.budget.lose > 0 ? [{ label: `lose put to ${m.shard}`, world: lost(m.from, "put", m.shard, m.row.revision) }] : [];
-      case "remove":
-        return w.budget.lose > 0 ? [{ label: `lose remove to ${m.shard}`, world: lost(m.from, "remove", m.shard, m.revision) }] : [];
+        return w.budget.lose > 0 ? [{ label: `lose put to ${m.shard}`, world: lost(m.from, m.shard, m.row.revision) }] : [];
       case "reply":
         return w.budget.lose > 0 && m.result !== "error"
-          ? [{ label: `lose reply from ${m.shard}`, world: lost(m.to, m.op, m.shard, m.revision) }]
+          ? [{ label: `lose reply from ${m.shard}`, world: lost(m.to, m.shard, m.revision) }]
           : [];
       case "set_pool":
       case "config":
@@ -469,7 +441,7 @@ export const events = (w: World, core: Core, sc: Scenario): readonly Event[] => 
               ...spend(w, "crash"),
               entities: { ...w.entities, [id]: { ...cell, state: E.recover(cell.durable) } },
               wire: w.wire.filter(
-                (m) => !((m.t === "put" || m.t === "remove") && m.from === id) && !(m.t === "reply" && m.to === id),
+                (m) => !(m.t === "put" && m.from === id) && !(m.t === "reply" && m.to === id),
               ),
             },
           },
@@ -484,7 +456,7 @@ export const events = (w: World, core: Core, sc: Scenario): readonly Event[] => 
           label: `list starts via ${view}`,
           world: {
             ...spend(w, "lists"),
-            lists: [...w.lists, { state: st.state, pending: st.effects, expect: acknowledged(w), exempt: [] }],
+            lists: [...w.lists, { state: st.state, pending: st.effects, expect: acknowledged(w) }],
           },
         };
       })
@@ -516,13 +488,12 @@ export const invariants = (w: World): readonly string[] => [
   ...Object.entries(w.entities).flatMap(([id, c]) => {
     const d = c.durable;
     const held = holders(w, id);
-    const home = d.t === "live" ? E.homeOf(d.sync.placement) : none;
-    const stray = d.t === "live" ? E.strayOf(d.sync.placement) : none;
+    const home = d.t === "live" ? d.sync.home : none;
     const acked = d.t === "live" ? d.sync.indexed_revision : 0;
     return d.t !== "live"
       ? []
       : [
-          ...(held.every((s) => is(home, s) || is(stray, s)) ? [] : [`single home: ${id} has a row outside its placement`]),
+          ...(held.every((s) => is(home, s)) ? [] : [`single home: ${id} has a row outside its home`]),
           ...(acked === 0 ||
           match(home, {
             some: (h) => match(lookup(shardOf(w, h).rows, id), { some: (r) => r.revision >= acked, none: () => false }),
@@ -553,7 +524,7 @@ const drain = (w: World, core: Core, sc: Scenario, fuel: number): World =>
 
 const nudge = (w: World, core: Core, sc: Scenario): World => {
   const poked = Object.keys(w.entities).reduce<World>(
-    (acc, id) => tell(acc, core, id, { t: "ensure_indexed", shards: acc.config.writable }).world,
+    (acc, id) => tell(acc, core, id, { t: "get" }).world,
     { ...w, wire: [...w.wire, { t: "config", msg: { t: "get" } }] },
   );
   return drain(poked, core, sc, 500);
@@ -595,7 +566,7 @@ export const quiescent = (w0: World, core: Core, sc: Scenario): readonly string[
     ...invariants(w),
     ...live.flatMap(([id, d]) => {
       const held = holders(w, id);
-      const settled = d.sync.indexed_revision === d.sync.revision && !E.hasStray(d) && held.length === 1 && held.every((s) => E.isHome(d, s));
+      const settled = d.sync.indexed_revision === d.sync.revision && held.length === 1 && held.every((s) => E.isHome(d, s));
       return settled ? [] : [`single home: ${id} did not converge to one row at its home (${JSON.stringify(d.sync)} in ${held.join(",")})`];
     }),
     ...(paged.length === new Set(paged).size ? [] : [`paging: an id was returned twice (${paged.join(",")})`]),

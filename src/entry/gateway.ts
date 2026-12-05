@@ -4,7 +4,6 @@
 // (writes only), read the cached pool record and pick two shards (calls that may send a row), then call
 // the one IssueDO by name. Nothing here calls NamespaceDO or AccountConfigDO on an issue path.
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { memo } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
 import { array, bool, hexOf, int, intOf, json, maybe, object, oneOf, str, tri } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
@@ -13,10 +12,10 @@ import { cursorOf } from "../core/query.ts";
 import * as names from "../core/names.ts";
 import type { Acc, Key, Ns } from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, head, last, map, match, none, nullable, option, some } from "../core/option.ts";
+import { andThen, getOr, last, map, match, none, nullable, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import * as T from "../core/token.ts";
-import type { Load, Outcome, Touched } from "../core/types.ts";
+import type { Outcome, Touched } from "../core/types.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
 import { bounded, within } from "../rpc.ts";
@@ -25,7 +24,7 @@ import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
-import { followPool, noteNamespace, noteRevocations, purgeConfig, readNamespace, readPool, readPoolVersion } from "./config.ts";
+import { followPool, noteNamespace, noteRevocations, readNamespace, readPool, readPoolVersion } from "./config.ts";
 import { commentJson, errorJson, issueJson, namespaceJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
@@ -81,8 +80,6 @@ const statusOf = (o: Outcome): number => {
       return 409;
     case "precondition_failed":
       return 412;
-    case "busy":
-    case "sealed":
     case "stale_revision":
       return 503;
   }
@@ -105,46 +102,24 @@ const sameTag = (c: Call, etag: string): boolean => etag !== "" && strong(getOr(
 // cache key and its own fan-out (read-your-writes).
 const readToken = (): Headers_ => ({ "x-read-token": randomHex(16) });
 
-// ---- placement (power of two choices) ----------------------------------------------------------------------
+// ---- placement ---------------------------------------------------------------------------------------
 
-// The most recent load each shard reported, held in isolate memory. Unknown shards count as load 0.
-const loads = memo<Load>(4_096);
-
+// One writable shard of the pool, at random: the home a new entity will keep for life.
 type Placed = Readonly<{ shards: readonly string[]; attrs: Attrs; touched: Touched }>;
 const place = async (c: Call, pool: string): Promise<Placed> => {
   const record = await readPool(c.ctx, pool, c.now);
-  const known = Object.fromEntries(
-    record.value.writable.flatMap((s): readonly (readonly [string, Load])[] => match(loads.get(s, c.now), { some: (l) => [[s, l.value]], none: () => [] })),
-  );
   return {
-    shards: P.choose(record.value.writable, known, Math.random(), Math.random()),
+    shards: match(P.choose(record.value.writable, Math.random()), { some: (s) => [s], none: () => [] }),
     attrs: { "pool.k": record.value.listable.length, "pool.version": record.value.version },
     touched: record.touched,
   };
 };
-const noteLoads = (reply: EntityReply, now: number): void => Object.entries(reply.loads).forEach(([shard, load]) => loads.set(shard, load, now));
 
 // ---- entities ----------------------------------------------------------------------------------------
 
 const issueStub = (c: Call, ns: Ns, key: Key) =>
   c.ctx.exports.IssueDO.getByName(names.issueName(c.acc, ns, key), within(P.LIMITS.rpc_entity_ms));
 const nsStub = (c: Call, ns: Ns) => c.ctx.exports.NamespaceDO.getByName(names.nsName(c.acc, ns), within(P.LIMITS.rpc_entity_ms));
-
-// The echo taught this isolate a newer pool record. If the write that carried it was refused by the shards of
-// the old record (an issue left unindexed), offer the entity the new record's shards, off the request path.
-const followAndRepair = async (c: Call, pool: string, r: EntityReply): Promise<void> => {
-  const learned = await followPool(c.ctx, pool, r.pool_version, c.now);
-  const target =
-    learned && !r.indexed
-      ? andThen(r.entity, (live) =>
-          live.data.t === "issue" ? andThen(names.ns(live.identity.ns), (ns) => map(names.key(live.identity.id), (key) => ({ ns, key }))) : none,
-        )
-      : none;
-  const placed = target.t === "some" ? some(await place(c, pool)) : none;
-  await (target.t === "some" && placed.t === "some"
-    ? bounded(issueStub(c, target.value.ns, target.value.key).ensureIndexed({ shards: placed.value.shards }), P.LIMITS.rpc_entity_ms)
-    : Promise.resolve(none));
-};
 
 type Shown = Readonly<{ created_status: number; write: boolean; touched: Touched; attrs: Attrs }>;
 
@@ -153,16 +128,15 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
     none: () => unavailable(shown.touched),
     some: (r) => {
       const touched = [...shown.touched, ...r.touched];
-      noteLoads(r, c.now);
       // Version echo: a shard that answered knows the pool's version. Learn a newer one, off the request path.
-      map(andThen(head(Object.keys(r.loads)), names.parseShard), (ref) => c.ctx.waitUntil(followAndRepair(c, ref.pool, r)));
+      map(andThen(andThen(r.entity, (live) => live.sync.home), names.parseShard), (ref) => c.ctx.waitUntil(followPool(c.ctx, ref.pool, r.pool_version, c.now)));
       return match(r.entity, {
         none: () => failed(r.outcome, touched),
         some: (live) => {
           const etag = quoted(live.sync.revision);
           const unchanged = !shown.write && sameTag(c, etag);
           const attrs: Attrs = shown.write
-            ? { ...shown.attrs, indexed: r.indexed, rehome: r.rehomed, ...match(r.index_lag_ms, { some: (ms) => ({ index_lag_ms: ms }), none: () => ({}) }) }
+            ? { ...shown.attrs, indexed: r.indexed, ...match(r.index_lag_ms, { some: (ms) => ({ index_lag_ms: ms }), none: () => ({}) }) }
             : shown.attrs;
           return unchanged
             ? { status: 304, body: none, headers: { etag }, outcome: "ok", touched, attrs }
@@ -472,7 +446,6 @@ const createNamespace = async (c: Call, ns: Ns, display_name: string): Promise<A
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
         map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.acc, ns, { status: "active", list_max_age: 0 }, c.now) : none));
-        c.ctx.waitUntil(purgeConfig(c.ctx, `ns:${names.nsName(c.acc, ns)}`));
         return showEntity(c, answer, { created_status: 201, write: true, touched: placed.touched, attrs: placed.attrs });
       })()
     : refuse(400, "invalid_request", "a create needs an Idempotency-Key header");
@@ -502,7 +475,6 @@ const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
               ? noteNamespace(c.acc, ns, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age }, c.now)
               : none,
         );
-        c.ctx.waitUntil(purgeConfig(c.ctx, `ns:${names.nsName(c.acc, ns)}`));
         return showEntity(c, answer, { created_status: 200, write: true, touched: placed.touched, attrs: placed.attrs });
       })()
     : refuse(400, "invalid_request", "invalid patch body or If-Match");
@@ -556,7 +528,6 @@ const revokeToken = async (c: Call): Promise<Answer> => {
         none: () => unavailable([]),
         some: (r) => {
           noteRevocations(c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
-          c.ctx.waitUntil(purgeConfig(c.ctx, `revocations:${c.acc}`)); // best effort: the TTL is the guarantee
           return jsonOk(200, { revoked_before: r.revoked_before, revoked: r.revoked.length }, {}, "ok", r.touched, {});
         },
       });
@@ -669,10 +640,9 @@ const audit = async (c: Call, ns: Ns): Promise<Answer> => {
     shards: shards.length,
     checked: verdicts.length,
     ok: count("ok"),
-    stray: count("stray"),
     unreachable: count("unreachable"),
-    // Everything that is not ok or a known stray is listed, unreachable entities included.
-    mismatches: verdicts.filter((x) => x.verdict !== "ok" && x.verdict !== "stray"),
+    // Everything that is not ok is listed, unreachable entities included.
+    mismatches: verdicts.filter((x) => x.verdict !== "ok"),
     // Where to continue: the same shard after the last row, or the next shard, or nowhere.
     next_shard: more ? index : index + 1,
     next_after: more ? getOr(map(last(rows), (row) => encodeCursor(cursorOf(row, "created"))), "") : "",

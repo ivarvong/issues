@@ -351,7 +351,9 @@ const meta = (e: unknown, k: string): string => text(e, `$metadata.${k}`);
 const src = (e: unknown, k: string): string => text(e, `source.${k}`);
 const isSpan = (e: unknown): boolean => meta(e, "type") === "span";
 const entrypoint = (e: unknown): string => src(e, "cloudflare.entrypoint");
-const byId = (events: readonly unknown[]): readonly unknown[] => [...new Map(events.map((e) => [meta(e, "id"), e] as const)).values()];
+// $metadata.id is not unique (two invocations in the same millisecond can share one), so identity is the whole address.
+const byId = (events: readonly unknown[]): readonly unknown[] =>
+  [...new Map(events.map((e) => [["id", "traceId", "spanId", "type", "timestampNs", "message"].map((k) => meta(e, k)).join("|"), e] as const)).values()];
 
 const ACTORS = ["IssueDO", "NamespaceDO", "IndexShard", "AccountConfigDO", "ListEntry", "ConfigEntry"];
 const HOSTS: Readonly<Record<string, string>> = { "config.internal": "ConfigEntry", "list.internal": "ListEntry" };
@@ -376,7 +378,8 @@ type Span = Readonly<{
 type Seen = Readonly<{ spans: readonly Span[]; observed: Flat; trace_id: string; trace_ids: readonly string[]; version: string; missing: readonly string[]; foreign_events: number }>;
 
 // Turn the raw events of one request into ordered spans. `shards` names an IndexShard object id when known.
-const normalize = (ray: string, events: readonly unknown[], shards: Flat, response: Bag): Seen => {
+// `lenient` keeps other requests' calls that the telemetry files in these traces (the growth trace is made of them).
+const normalize = (ray: string, events: readonly unknown[], shards: Flat, response: Bag, lenient: boolean): Seen => {
   const ordered = events.toSorted((a, b) => meta(a, "timestampNs").localeCompare(meta(b, "timestampNs")));
   const spans = new Map(ordered.filter(isSpan).map((e) => [meta(e, "spanId"), e] as const));
   const root = find(ordered, (e) => isSpan(e) && meta(e, "parentSpanId") === "" && entrypoint(e) === "" && src(e, "cloudflare.ray_id") === ray);
@@ -389,7 +392,6 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
         ? "gateway"
         : getOr(map(option(spans.get(meta(e, "parentSpanId"))), actor), "");
   const parentActor = (e: unknown): string => getOr(map(option(spans.get(meta(e, "parentSpanId"))), actor), "");
-  const children = (id: string): readonly unknown[] => [...spans.values()].filter((e) => meta(e, "parentSpanId") === id);
   const objectId = (e: unknown): string => (src(e, "cloudflare.durable_object.id") === "" ? src(e, "objectId") : src(e, "cloudflare.durable_object.id"));
   const common = (e: unknown): Flat => ({
     ...(objectId(e) === "" ? {} : { object_id: objectId(e) }),
@@ -397,9 +399,14 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     ...(meta(e, "traceId") === getOr(map(root, (r) => meta(r, "traceId")), "") ? {} : { trace_id: meta(e, "traceId") }),
     ...(src(e, "cloudflare.colo") === "" ? {} : { colo: src(e, "cloudflare.colo") }),
   });
-  // Under load a busy object's invocation span also holds the inner spans of other callers' calls. An inner call
+  // A busy object's invocation span also holds the inner spans of other callers' calls. An inner call
   // names its caller span; one whose caller is not in these traces belongs to another request, with its logs and SQL.
-  const foreign = (e: unknown): boolean => src(e, "jsrpc.caller_span_id") !== "" && !spans.has(src(e, "jsrpc.caller_span_id"));
+  const caller = (e: unknown): string => src(e, "jsrpc.caller_span_id");
+  const foreign = (e: unknown): boolean => !lenient && caller(e) !== "" && !spans.has(caller(e));
+  // The mirror image: a callee's inner span that sits under another invocation's span (it was fetched by its
+  // caller's span id). With no invocation span of its own in these traces, it stands for the call.
+  const invoked = (e: unknown): boolean => [...spans.values()].some((x) => src(x, "cloudflare.handler_type") === "jsrpc" && meta(x, "parentSpanId") === caller(e));
+  const adopted = (e: unknown): boolean => meta(e, "spanName") === "jsRpcCall" && caller(e) !== "" && !invoked(e) && (spans.has(caller(e)) || lenient);
   const alien = (e: unknown): boolean => foreign(e) || getOr(map(option(spans.get(meta(e, isSpan(e) ? "parentSpanId" : "spanId"))), foreign), false);
   const logs = ordered.filter((e) => !isSpan(e) && src(e, "span") !== "");
   const spanOf = (e: unknown): Span => {
@@ -412,7 +419,7 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     const http = { ...common(e), "url.path": src(e, "url.path"), "http.status": number(e, "source.http.response.status_code") };
     // The callee's own attributes (outcome, effects, revision) are on its inner jsRpcCall span.
     // The callee's answer is the first line it logged (its transition); later lines are shard replies and sends.
-    const inner = getOr(head(children(meta(e, "spanId")).filter((c) => meta(c, "spanName") === "jsRpcCall" && !foreign(c))), {});
+    const inner = getOr(find([...spans.values()], (c) => meta(c, "spanName") === "jsRpcCall" && caller(c) === meta(e, "parentSpanId")), {});
     const spoke = getOr(find(logs, (l) => meta(l, "spanId") === meta(inner, "spanId") && meta(inner, "spanId") !== ""), inner);
     return root.t === "some" && root.value === e
       ? { ...at, name: "gateway", kind: "gateway", class: "gateway", from: "client", to: "gateway", method: src(e, "http.request.method"), outcome: src(e, "outcome"), attrs: { ...http, ...gatewayAttrs(e) } }
@@ -420,6 +427,8 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
         ? { ...at, name: name.replace("durable_object_storage_", "sql."), kind: "storage", class: actor(e), from: actor(e), to: "storage", method: src(e, "db.operation.name"), outcome: "", attrs: { ...common(e), query: src(e, "db.query.text").replaceAll(/\s+/g, " ").slice(0, 160) } }
         : handler === "jsrpc"
           ? { ...at, name: `${entrypoint(e)}.${method}`, kind: "do", class: entrypoint(e), from: parentActor(e), to: entrypoint(e), method, outcome: src(spoke, "outcome"), attrs: { ...common(e), ...Object.fromEntries(flat(getOr(dig(spoke, "source"), {}), "").filter(([k]) => ["effects", "revision", "indexed_revision", "id", "pool_version", "writable", "growth", "pool.k", "pool.version"].includes(k))) } }
+          : adopted(e)
+            ? { ...at, name: `${entrypoint(e)}.${method}`, kind: "do", class: entrypoint(e), from: getOr(map(option(spans.get(caller(e))), actor), ""), to: entrypoint(e), method, outcome: src(getOr(find(logs, (l) => meta(l, "spanId") === meta(e, "spanId")), e), "outcome"), attrs: { ...common(e), caller_span_id: caller(e), adopted: true } }
           : handler === "fetch" && entrypoint(e) !== ""
             ? { ...at, name: `${entrypoint(e)} ${src(e, "http.request.method")} ${area}`, kind: "entry", class: entrypoint(e), from: parentActor(e), to: entrypoint(e), method: src(e, "http.request.method"), outcome: src(e, "outcome") === "" ? src(e, "cloudflare.outcome") : src(e, "outcome"), attrs: { ...http, side: "callee" } }
             : name === "fetch" && Object.hasOwn(HOSTS, host)
@@ -433,7 +442,6 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     return { span_id: "", parent_span_id: meta(e, "spanId"), name: src(e, "span"), kind: "log", class: where, from: where, to: src(e, "span") === "stream.send" ? "stream" : where, method: src(e, "method"), start_ms: number(e, "timestamp") - t0, duration_ms: 0, outcome: src(e, "outcome"), attrs: Object.fromEntries(flat(getOr(dig(e, "source"), {}), "").filter(([k]) => !LOG_DROP.includes(k) && !k.startsWith("touch."))) };
   };
   const said = find(ordered, (e) => !isSpan(e) && src(e, "span") === "gateway" && meta(e, "rayId") === ray);
-  const stamp = new Map([...ordered.filter(isSpan).map((e) => [meta(e, "spanId"), meta(e, "timestampNs")] as const)]);
   const all = [...kept.map((e) => ({ at: meta(e, "timestampNs"), span: spanOf(e) })), ...own.map((e) => ({ at: meta(e, "timestampNs"), span: logOf(e) }))].toSorted((a, b) => a.at.localeCompare(b.at)).map((x) => x.span);
   const callees = all.filter((s) => s.kind === "do" || (s.kind === "entry" && s.attrs["side"] === "callee"));
   const writes = all.filter((s) => s.kind === "storage" && /^(INSERT|UPDATE|DELETE|CREATE)/.test(String(s.attrs["query"])));
@@ -457,14 +465,14 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     "header.x-indexed": text(response, "headers.x-indexed"),
   };
   // Complete: the root is there, every name the path needs is there, and every object call that left has its callee.
-  const dangling = all.filter((s) => s.kind === "other" && s.name === "durable_object_subrequest" && !callees.some((c) => c.kind === "do" && all.some((mid) => mid.span_id === c.parent_span_id && all.some((sess) => sess.span_id === mid.parent_span_id && sess.parent_span_id === s.span_id))));
+  const dangling = all.filter((s) => s.kind === "other" && s.name === "durable_object_subrequest" && !callees.some((c) => c.kind === "do" && all.some((mid) => (mid.span_id === c.parent_span_id || mid.span_id === c.attrs["caller_span_id"]) && all.some((sess) => sess.span_id === mid.parent_span_id && sess.parent_span_id === s.span_id))));
   return {
     spans: all,
     observed,
     trace_id: getOr(map(root, (r) => meta(r, "traceId")), ""),
     trace_ids: unique(ordered.map((e) => meta(e, "traceId"))),
     version: getOr(head(ordered.map((e) => src(e, "cloudflare.script_version.id")).filter((x) => x !== "")), ""),
-    missing: [...(root.t === "some" ? [] : ["gateway"]), ...dangling.map((s) => `callee of ${s.span_id}`), ...all.filter((s) => s.kind !== "log" && s.parent_span_id !== "" && !stamp.has(s.parent_span_id)).map((s) => `parent of ${s.name}`)],
+    missing: [...(root.t === "some" ? [] : ["gateway"]), ...dangling.map((s) => `callee of ${s.span_id}`), ...kept.filter((e) => !lenient && caller(e) === "" && meta(e, "parentSpanId") !== "" && !spans.has(meta(e, "parentSpanId"))).map((e) => `parent of ${meta(e, "spanName")}`)],
     foreign_events: logs.length - own.length + ordered.filter(isSpan).length - kept.length,
   };
 };
@@ -473,7 +481,7 @@ const gatewayAttrs = (e: unknown): Flat => Object.fromEntries(flat(getOr(dig(e, 
 
 type Collected = Readonly<{ entry: Entry; events: readonly unknown[]; seen: Seen; verified: boolean; complete: boolean }>;
 const judge = (entry: Entry, events: readonly unknown[], shards: Flat): Collected => {
-  const seen = normalize(entry.ray, events, shards, getOr(andThen(lookup(entry.rest, "response"), bag), {}));
+  const seen = normalize(entry.ray, events, shards, getOr(andThen(lookup(entry.rest, "response"), bag), {}), entry.select === "grow");
   const missing = [...seen.missing, ...entry.needs.filter((n) => !seen.spans.some((s) => s.name.startsWith(n)))];
   const allowed = (want: unknown): readonly Scalar[] => getOr(array(scalar)(want), somes([scalar(want)]));
   const verified = entry.ray !== "" && Object.entries(entry.expect).every(([k, want]) => match(lookup(seen.observed, k), { some: (got) => allowed(want).includes(got), none: () => false })) && allowed(entry.expect["status"]).includes(entry.status);
@@ -487,11 +495,19 @@ const gather = async (w: Window, entries: readonly Entry[]): Promise<ReadonlyMap
   const tagged = await queryIn(w, "$metadata.rayId", rays, 40);
   const traceRay = new Map(tagged.map((e) => [meta(e, "traceId"), meta(e, "rayId")] as const));
   const traced = await queryIn(w, "$metadata.traceId", [...traceRay.keys()], 8);
-  const callee = traced.filter((e) => isSpan(e) && DO_CLASSES.includes(entrypoint(e)) && meta(e, "spanName") === "jsRpcCall" && src(e, "jsrpc.target_kind") !== "fetcher");
-  const spanRay = new Map(callee.map((e) => [meta(e, "spanId"), getOr(option(traceRay.get(meta(e, "traceId"))), "")] as const));
-  const linked = await queryIn(w, "$metadata.spanId", [...spanRay.keys()], 60, [f("span", "eq", "stream.send")]);
   const rayOf = (e: unknown): string => getOr(option(traceRay.get(meta(e, "traceId"))), "");
-  const pairs = [...traced.map((e) => [rayOf(e), e] as const), ...linked.map((e) => [getOr(option(spanRay.get(meta(e, "spanId"))), ""), e] as const)];
+  // A call whose callee is not in its own trace: a busy object files the callee under the trace that opened its
+  // invocation. The callee's inner span names its caller, so it is found by that and adopted.
+  const answered = new Set(traced.map((e) => src(e, "jsrpc.caller_span_id")));
+  const unanswered = traced.filter((e) => isSpan(e) && meta(e, "spanName") === "jsRpcCall" && src(e, "jsrpc.target_kind") === "fetcher" && src(e, "jsrpc.method") !== "send" && !answered.has(meta(e, "spanId")));
+  const callerRay = new Map(unanswered.map((e) => [meta(e, "spanId"), rayOf(e)] as const));
+  const adopted = await queryIn(w, "jsrpc.caller_span_id", [...callerRay.keys()], 60);
+  const adoptedRay = new Map(adopted.map((e) => [meta(e, "spanId"), getOr(option(callerRay.get(src(e, "jsrpc.caller_span_id"))), "")] as const));
+  const said = await queryIn(w, "$metadata.spanId", [...adoptedRay.keys()], 60, [f("$metadata.type", "eq", "cf-worker")]);
+  const callee = traced.filter((e) => isSpan(e) && DO_CLASSES.includes(entrypoint(e)) && meta(e, "spanName") === "jsRpcCall" && src(e, "jsrpc.target_kind") !== "fetcher");
+  const spanRay = new Map([...callee.map((e) => [meta(e, "spanId"), rayOf(e)] as const), ...adoptedRay]);
+  const linked = await queryIn(w, "$metadata.spanId", callee.map((e) => meta(e, "spanId")), 60, [f("span", "eq", "stream.send")]);
+  const pairs = [...traced.map((e) => [rayOf(e), e] as const), ...[...adopted, ...said, ...linked].map((e) => [getOr(option(spanRay.get(meta(e, "spanId"))), ""), e] as const)];
   return new Map(rays.map((ray) => [ray, byId(pairs.filter(([r]) => r === ray).map(([, e]) => e))] as const));
 };
 
@@ -502,10 +518,10 @@ const candidates = async (w: Window, e: Entry, creates: readonly Create[]): Prom
   const mine = (extra: readonly Filter[]): Promise<readonly unknown[]> => query(w, [f("ns", "eq", BURST), f("op", "eq", "issue.create"), f("$metadata.type", "eq", "span"), ...extra]);
   const grown = async (): Promise<readonly unknown[]> => {
     const grows = await query(w, [f("span", "eq", "config.transition"), f("method", "eq", "grow")]);
-    return grows.length === 0 ? [] : queryIn(w, "$metadata.traceId", unique(grows.map((g) => meta(g, "traceId"))).slice(0, CANDIDATES), CANDIDATES, [f("ns", "eq", BURST), f("$metadata.type", "eq", "span")]);
+    return grows.length === 0 ? [] : queryIn(w, "$metadata.traceId", unique(grows.map((g) => meta(g, "traceId"))).slice(0, CANDIDATES), CANDIDATES, [f("$metadata.type", "eq", "span")]);
   };
   const hits = e.ray !== "" ? [] : e.select === "rehome" ? await mine([f("rehome", "eq", true), f("indexed", "eq", true)]) : e.select === "grow" ? await grown() : await mine([f("indexed", "eq", false), f("touch.shard", "gt", 0)]);
-  const rays = e.ray !== "" ? [e.ray] : unique(hits.map((h) => src(h, "cloudflare.ray_id")).filter((r) => r !== "")).slice(0, CANDIDATES);
+  const rays = e.ray !== "" ? [e.ray] : unique(hits.map((h) => meta(h, "rayId")).filter((r) => r !== "")).slice(0, CANDIDATES);
   return rays.map((ray) =>
     match(find(creates, (c) => c.ray === ray), {
       none: (): Entry => ({ ...e, ray }),
@@ -530,8 +546,7 @@ const shardNames = (done: readonly Collected[]): Flat => {
   return { ...(zero.length === 1 ? { [String(zero[0])]: `${pool}#0` } : {}), ...(zero.length === 1 && one.length === 1 ? { [String(one[0])]: `${pool}#1` } : {}) };
 };
 
-// Rounds end when everything is complete, at the deadline, or after STALL rounds without progress: a span that has
-// not arrived a minute after its neighbours was dropped, and no amount of waiting brings it.
+// Rounds end when everything is complete, at the deadline, or after STALL rounds without progress.
 const STALL = 5;
 const collect = async (w: Window, entries: readonly Entry[], creates: readonly Create[], deadline: number, round: number, before: readonly Collected[], stalled = 0): Promise<readonly Collected[]> => {
   const settled = before.filter((c) => c.complete && c.entry.ray !== "");
@@ -569,8 +584,8 @@ type Phase = Readonly<{ done: readonly Collected[]; creates: readonly Create[]; 
 // The ordinary paths are collected before the burst is sent: the burst's own telemetry (some 300,000 events)
 // delays and thins everything ingested alongside it.
 //
-// The telemetry drops a few percent of spans for good. A refusal can be sent again without changing anything, so
-// a refusal whose trace came back incomplete is sent once more (resent: true) while the namespace is still active:
+// A trace can come back incomplete. A refusal can be sent again without changing anything, so a refusal whose
+// trace is still incomplete when collection stalls is sent once more (resent: true) while the namespace is still active:
 // after the archive, every issue write is refused by the namespace record instead.
 const live = async (): Promise<Phase> => {
   const growing = filter === "" || filter.startsWith("growth");
@@ -607,15 +622,15 @@ const placed = done.filter((c) => c.entry.id.startsWith("placement-create-")).ma
   const put = find(c.seen.spans, (s) => s.name === "IndexShard.put");
   return { id: c.entry.id, object_id: getOr(map(put, (s) => String(getOr(lookup(s.attrs, "object_id"), ""))), ""), shard: getOr(map(put, (s) => String(getOr(lookup(s.attrs, "shard"), ""))), "") };
 });
-const cross = [
+const cross = (placed.length === 0 ? [] : [0]).map(() => (
   {
     id: "placement-two-shards",
     claim: "Creates in one namespace send their rows to different shards: placement is a random choice of two writable shards, not a hash of the key. Shard names come from the audit traces (an audit of shard n calls shard 0 and shard n).",
     paths: placed,
     observed: { distinct_shards: unique(placed.map((p) => p.object_id).filter((id) => id !== "")).length, named: placed.filter((p) => p.shard !== "").length },
     verified: unique(placed.map((p) => p.object_id).filter((id) => id !== "")).length >= 2,
-  },
-];
+  }
+));
 
 mkdirSync(`${out}/traces`, { recursive: true });
 done.forEach((c) => write(`${out}/traces/${c.entry.id}.json`, { id: c.entry.id, ray: c.entry.ray, trace_ids: c.seen.trace_ids, events: c.events.toSorted((a, b) => meta(a, "timestampNs").localeCompare(meta(b, "timestampNs"))).map(prune) }));

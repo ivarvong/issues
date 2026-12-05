@@ -3,7 +3,7 @@
 import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
 import { array, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts";
-import * as E from "../core/entity.ts";
+import type * as E from "../core/entity.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, map, match, none, nullable } from "../core/option.ts";
@@ -17,7 +17,7 @@ const DDL = [
     updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
     labels TEXT NOT NULL, assignee TEXT,
     comment_count INTEGER NOT NULL DEFAULT 0, next_comment_seq INTEGER NOT NULL DEFAULT 1,
-    revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0, pending_remove TEXT,
+    revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
     last_op TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS comment (
     seq INTEGER PRIMARY KEY, op TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
@@ -48,7 +48,6 @@ const issueRow = object({
   revision: int,
   shard: maybe(str),
   indexed_revision: int,
-  pending_remove: maybe(str),
   last_op: str,
 });
 
@@ -75,19 +74,18 @@ const kind: Kind = {
       },
       updated_at: r.updated_at,
       last_op: r.last_op,
-      sync: { revision: r.revision, indexed_revision: r.indexed_revision, placement: E.placement(r.shard, r.pending_remove) },
+      sync: { revision: r.revision, indexed_revision: r.indexed_revision, home: r.shard },
     })),
   save: (sql, l) => {
-    const p = l.sync.placement;
     switch (l.data.t) {
       case "issue":
         sql.exec(
           `INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count,
-             next_comment_seq, revision, shard, indexed_revision, pending_remove, last_op)
-           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             next_comment_seq, revision, shard, indexed_revision, last_op)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ...[l.updated_at, l.data.title, l.data.body, l.data.state, JSON.stringify(l.data.labels)],
           ...[nullable(l.data.assignee), l.data.comment_count, l.data.next_comment_seq, l.sync.revision],
-          ...[nullable(E.homeOf(p)), l.sync.indexed_revision, nullable(E.strayOf(p)), l.last_op],
+          ...[nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
         );
         break;
       case "ns":
@@ -146,10 +144,6 @@ export class IssueDO extends EntityDO {
     return this.request({ t: "patch", op: i.op, if_revision: i.if_revision, change: i.change, shards: i.shards });
   }
 
-  ensureIndexed(i: Readonly<{ shards: readonly string[] }>): Promise<EntityReply> {
-    return this.request({ t: "ensure_indexed", shards: i.shards });
-  }
-
   addComment(i: Readonly<{ op: string; author: string; body: string }>): CommentReply {
     const replay = this.exists() ? one(this.ctx.storage.sql, commentRow, "SELECT * FROM comment WHERE op = ?", i.op) : none;
     return this.commentRequest({ t: "comment_add", op: i.op, author: i.author, body: i.body, replay });
@@ -174,6 +168,6 @@ export class IssueDO extends EntityDO {
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.
   static {
     const p = this.prototype;
-    retryable(p.create, p.get, p.patch, p.addComment, p.editComment, p.removeComment, p.listComments, p.ensureIndexed, p.audit);
+    retryable(p.create, p.get, p.patch, p.addComment, p.editComment, p.removeComment, p.listComments, p.audit);
   }
 }

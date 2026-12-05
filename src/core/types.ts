@@ -6,8 +6,6 @@ export type Outcome =
   | "conflict"
   | "not_found"
   | "precondition_failed"
-  | "busy"
-  | "sealed"
   | "stale_revision"
   | "archived";
 

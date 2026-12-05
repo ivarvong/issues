@@ -12,10 +12,8 @@ export default defineConfig({
     env: {
       MODE: bindings.text("production"),
       LIMITS: bindings.text("{}"),
-      SHARD_STATS: bindings.pipeline({ streamId: "7dd434ceb56a43d78436777b770756c3" }),
-      METRICS: bindings.analyticsEngineDataset({ name: "issues_revisions" }),
-      // Stream issues_revisions -> sink issues_revisions_sink -> Basin table issues.revisions in R2 bucket issues-events.
-      EVENTS: bindings.pipeline({ streamId: "bc66fa5054ae4b4ca947b8195501af6d" }),
+      // Stream issues_events -> sink issues_events_sink -> Basin table issues.events in R2 bucket issues-events.
+      EVENTS: bindings.pipeline({ streamId: "47df871f12364d3c99ac05687fbe214d" }),
       TOKEN_KEY_k1: bindings.secret(),
       MAGIC_TOKEN_HASHES: bindings.secret(),
     },

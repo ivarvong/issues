@@ -21,7 +21,7 @@ const keyOf = (w: World): string =>
   JSON.stringify({
     ...w,
     wire: bag(w.wire),
-    lists: w.lists.map((l) => JSON.stringify({ ...l, pending: bag(l.pending), exempt: bag(l.exempt) }, canonical)).toSorted(),
+    lists: w.lists.map((l) => JSON.stringify({ ...l, pending: bag(l.pending) }, canonical)).toSorted(),
   });
 
 export const explore = (sc: Scenario, core: Core): Report => {

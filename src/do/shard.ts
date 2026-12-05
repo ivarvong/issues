@@ -50,18 +50,11 @@ const rowOf: Decoder<Row> = object({
 });
 const metaOf = object({ version: int, pool_version: int, writable: int });
 const COLUMNS = "id, display_id, revision, created_at, updated_at, state, title, creator, assignee, comment_count, labels";
-// Shards created before 2026-12-05 keyed `row` by id with no rowid. Rebuild once, oldest first, so seq follows
-// creation order. Delete this once no such shard remains.
-const MIGRATE = [
-  "ALTER TABLE row RENAME TO row_old",
-  "DROP INDEX IF EXISTS by_created",
-  "DROP INDEX IF EXISTS by_updated",
-  "DROP TABLE IF EXISTS count",
-];
 const estimateOf = object({ n: maybe(num) });
 
-export type PutReply = Readonly<{ outcome: Outcome; pool_version: number; load: Load; touched: Touched }>;
-export type RemoveReply = Readonly<{ outcome: Outcome; pool_version: number; load: Load; touched: Touched }>;
+// `load` and `rows` are the shard describing itself: database bytes, write rate, estimated rows. The entity
+// forwards them in its event, so nothing else has to report them.
+export type PutReply = Readonly<{ outcome: Outcome; pool_version: number; load: Load; rows: number; touched: Touched }>;
 export type TopReply = Readonly<{ outcome: Outcome; rows: readonly Row[]; version: number; pool_version: number; counts: Counts; touched: Touched }>;
 export type SummaryReply = Readonly<{
   outcome: Outcome;
@@ -109,7 +102,6 @@ export class IndexShard extends DurableObject {
       none: () => {
         const n = getOr(map(names.parseShard(name), (ref) => ref.n), 0);
         const stored = this.exists() ? one(sql, metaOf, "SELECT * FROM meta") : none;
-        this.migrate();
         const s: S.Shard = match(stored, {
           some: (m) => ({ ...S.initial(n), meta: { version: m.version, pool_version: m.pool_version, writable: m.writable === 1 }, bytes: sql.databaseSize }),
           none: () => S.initial(n),
@@ -122,19 +114,6 @@ export class IndexShard extends DurableObject {
 
   private row(id: string): Option<Row> {
     return this.exists() ? one(this.ctx.storage.sql, rowOf, "SELECT * FROM row WHERE id = ?", id) : none;
-  }
-
-  private migrate(): void {
-    const sql = this.ctx.storage.sql;
-    const old = hasTable(sql, "row") && all(sql, object({ sql: str }), "SELECT sql FROM sqlite_master WHERE name = 'row'").some((t) => t.sql.includes("WITHOUT ROWID"));
-    (old ? [true] : []).forEach(() =>
-      this.ctx.storage.transactionSync(() => {
-        MIGRATE.forEach((q) => sql.exec(q));
-        DDL.forEach((ddl) => sql.exec(ddl));
-        sql.exec(`INSERT INTO row (${COLUMNS}) SELECT ${COLUMNS} FROM row_old ORDER BY created_at, id`);
-        sql.exec("DROP TABLE row_old");
-      }),
-    );
   }
 
   // Estimated rows: the highest seq. One index seek.
@@ -164,9 +143,6 @@ export class IndexShard extends DurableObject {
               ...[e.row.id, e.row.display_id, e.row.revision, e.row.created_at, e.row.updated_at, e.row.state, e.row.title],
               ...[e.row.creator, nullable(e.row.assignee), e.row.comment_count, JSON.stringify(e.row.labels)],
             );
-            break;
-          case "row_del":
-            sql.exec("DELETE FROM row WHERE id = ?", e.id);
             break;
           case "label_add":
             sql.exec("INSERT OR REPLACE INTO label (label, created_at, id) VALUES (?, ?, ?)", e.label, e.created_at, e.id);
@@ -211,48 +187,21 @@ export class IndexShard extends DurableObject {
     return [{ cls: "shard", name, via: "direct" }];
   }
 
-  // Size report: database bytes and row count, to Basin table issues.shard_sizes. No alarm: a shard reports when
-  // it is written and the last report is older than shard_report_ms, so an idle shard costs nothing and its
-  // last report stays true. Both numbers are cheap: SQLite knows its size, and rows is max(seq), an estimate.
-  private reported_at = 0;
-  private report(name: string, shard: S.Shard): void {
-    const now = Date.now();
-    const limits = limitsOf(this.env);
-    const due = now - this.reported_at >= limits.shard_report_ms;
-    this.reported_at = due ? now : this.reported_at;
-    const row = {
-      ts: new Date(now).toISOString(),
-      pool: getOr(map(names.parseShard(name), (r) => r.pool), ""),
-      shard: name,
-      n: getOr(map(names.parseShard(name), (r) => r.n), 0),
-      db_bytes: this.ctx.storage.sql.databaseSize,
-      rows: this.rows(),
-      writes_per_s: S.writesPerSecond(shard.rate, now, limits),
-      version: shard.meta.version,
-      pool_version: shard.meta.pool_version,
-      writable: shard.meta.writable,
-    };
-    (due ? [row] : []).forEach((r) => {
-      annotate("shard.report", { method: "report", outcome: "ok", db_bytes: r.db_bytes, rows: r.rows });
-      this.ctx.waitUntil(bounded(this.env.SHARD_STATS.send([r]).then(() => true, () => false), LIMITS.rpc_stream_ms));
-    });
-  }
-
   put(i: Readonly<{ shard: string; row: Row }>): PutReply {
     const limits = limitsOf(this.env);
     const st = S.put(this.current(i.shard), this.row(i.row.id), i.row, { now: Date.now() }, limits);
     this.apply(i.shard, st.shard, st.effects);
-    this.report(i.shard, st.shard);
-    annotate("shard.put", { method: "put", outcome: st.reply.outcome, id: i.row.id, revision: i.row.revision });
-    return { ...st.reply, touched: this.touched(i.shard) };
-  }
-
-  remove(i: Readonly<{ shard: string; id: string; revision: number }>): RemoveReply {
-    const limits = limitsOf(this.env);
-    const st = S.remove(this.current(i.shard), this.row(i.id), i.revision);
-    this.apply(i.shard, st.shard, st.effects);
-    annotate("shard.remove", { method: "remove", outcome: st.reply.outcome, id: i.id, revision: i.revision });
-    return { ...st.reply, load: S.loadOf(st.shard, Date.now(), limits), touched: this.touched(i.shard) };
+    const rows = this.rows();
+    annotate("shard.put", {
+      method: "put",
+      outcome: st.reply.outcome,
+      id: i.row.id,
+      revision: i.row.revision,
+      db_bytes: st.reply.load.bytes,
+      rows,
+      writes_per_s: st.reply.load.writes_per_s,
+    });
+    return { ...st.reply, rows, touched: this.touched(i.shard) };
   }
 
   setPool(i: Readonly<{ shard: string; pool_version: number; writable: boolean }>): Readonly<{ outcome: Outcome; touched: Touched }> {
@@ -286,6 +235,6 @@ export class IndexShard extends DurableObject {
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.
   static {
     const p = this.prototype;
-    retryable(p.put, p.remove, p.top, p.summary, p.setPool);
+    retryable(p.put, p.top, p.summary, p.setPool);
   }
 }
