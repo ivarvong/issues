@@ -59,6 +59,14 @@ export const defaultRecord = (pool: string): PoolRecord => {
 };
 
 // ---- placement (power of two choices) ------------------------------------------------------------
+//
+// Why random, and not a hash of the key: a shard is never asked "is this name taken?". Uniqueness is decided
+// by the entity object, which is addressed by idFromName(name) and consults only its own row. A shard is a
+// derived list of rows and nothing else, so no reader or writer ever needs to compute which shard holds a
+// key: the entity remembers its own home. That is what makes the rest possible:
+//   - any writable shard is a correct place for a new row, so placement can follow load;
+//   - growing a pool moves no rows and needs no split, because nothing is located by arithmetic on the key;
+//   - a row on two shards for a moment (a re-home) is harmless: the list merge keeps the higher revision.
 
 export type Loads = Readonly<Record<string, Load>>;
 const noLoad: Load = { writes_per_s: 0, rows: 0 };
