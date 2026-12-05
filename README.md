@@ -334,14 +334,23 @@ Cache-Control: no-store
 
 ### Data location
 
-An account can be pinned to a jurisdiction and given a location hint. Both are set by the operator when it mints for the account, are shown on the minted token (`jurisdiction`, `location_hint`), and are inherited by every token minted from it. A minted token may repeat them; asking for different ones is `403`.
+Where data lives is set **per namespace**, when the namespace is created, and never changes:
 
-- **`jurisdiction`** is a guarantee about storage. Every issue, comment, namespace, list index and revocation of the account is stored and processed by objects inside that jurisdiction, and never moves out of it.
-- **A jurisdiction is part of the account's identity.** `acme` in `eu` and `acme` with no jurisdiction are two separate accounts that share nothing. Mint for an account with the same jurisdiction every time.
-- **`location_hint`** asks for objects to be created near a region. It is used when an object is first created, it is best effort, and three regions (`sam`, `afr`, `me`) currently place objects in a neighbouring region. It does not change which account a token addresses.
+```
+PUT /v1/namespaces/eu-support        Idempotency-Key: ...
+{"jurisdiction":"eu","location_hint":"weur"}
+```
+
+- **`jurisdiction`** (`eu`, `us`, `fedramp`) is a guarantee about storage. Every issue and comment in the namespace, and the index its lists are read from, is stored and processed inside that jurisdiction and never moves out of it.
+- **`location_hint`** (`wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me`) asks for the namespace's issues to be created near a region. It is best effort, and `sam`, `afr` and `me` currently place in a neighbouring region.
+- Both are optional and shown on the namespace (`null` when not set). Changing them afterwards is `400`: stored data cannot move.
+- A namespace created with no body lives where its account does.
+
+**The account's own place.** An operator can mint an account's first token with `jurisdiction` and `location_hint`. That is where the account's namespace records, its list of namespaces and its revocations live, and it is the default for its namespaces. It is inherited by every token minted from that one, and a minted token asking for a different one is `403`. An account name in two jurisdictions is two separate accounts: always mint an account with the same one.
 
 What a jurisdiction does **not** cover:
 
+- A namespace's own record (its name, state, creator and timestamps) lives with the account, not in the namespace's jurisdiction.
 - Requests are received and answered at whichever edge location is nearest the caller, anywhere in the world.
 - List responses, which include titles, are held in edge caches for the namespace's list lifetime (0 seconds by default, which means revalidated on every request, but still stored).
 - Telemetry and the per-write event record leave the jurisdiction. They carry account, namespace and issue names, labels, assignee and creator, never titles, bodies or comments.

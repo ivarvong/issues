@@ -25,6 +25,9 @@ export type Jurisdiction = (typeof JURISDICTIONS)[number] | "";
 export type Location = (typeof LOCATIONS)[number] | "";
 export type Place = Readonly<{ jur: Jurisdiction; loc: Location }>;
 export const ANYWHERE: Place = { jur: "", loc: "" };
+// A place as stored or sent: each part is a known value or "".
+export const jurisdictionOf: Decoder<Jurisdiction> = oneOf(["", ...JURISDICTIONS]);
+export const locationOf: Decoder<Location> = oneOf(["", ...LOCATIONS]);
 
 export type Claims = Readonly<{
   tid: string; // token id, a v4 UUID

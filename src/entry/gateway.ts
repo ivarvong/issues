@@ -27,7 +27,7 @@ import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
-import { followPool, noteNamespace, noteRevocations, readNamespace, readPool, readPoolVersion } from "./config.ts";
+import { followPool, locateNamespace, noteNamespace, noteRevocations, readNamespace, readPool, readPoolVersion } from "./config.ts";
 import { commentJson, errorJson, issueJson, namespaceJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
@@ -51,7 +51,8 @@ type Call = Readonly<{
   url: URL;
   now: number;
   acc: Acc;
-  where: T.Place; // the account's jurisdiction and location hint, from the token
+  home: T.Place; // the account's place, from the token: its namespaces, their list and its revocations live here
+  where: T.Place; // the place of what this request addresses: `home`, or for issues the namespace's place
   tid: string;
   touched: Touched; // what authentication touched
 }>;
@@ -149,7 +150,7 @@ const place = async (c: Call, pool: string): Promise<Placed> => {
 
 const issueStub = (c: Call, ns: Ns, key: Key) =>
   stubOf(c.ctx.exports.IssueDO, c.where, names.issueName(c.acc, ns, key), P.LIMITS.rpc_entity_ms);
-const nsStub = (c: Call, ns: Ns) => stubOf(c.ctx.exports.NamespaceDO, c.where, names.nsName(c.acc, ns), P.LIMITS.rpc_entity_ms);
+const nsStub = (c: Call, ns: Ns) => stubOf(c.ctx.exports.NamespaceDO, c.home, names.nsName(c.acc, ns), P.LIMITS.rpc_entity_ms);
 
 type Shown = Readonly<{ noun: Noun; created_status: number; write: "read" | "write"; touched: Touched; attrs: Attrs }>;
 
@@ -200,10 +201,10 @@ const showComment = (answer: Option<CommentReply>, status: number, touched: Touc
 // ---- request bodies ----------------------------------------------------------------------------------------
 
 // The body as JSON, and a short hash of its bytes: a retry is the same key with the same bytes.
-type Sent = Readonly<{ json: Option<unknown>; hash: string }>;
+type Sent = Readonly<{ json: Option<unknown>; hash: string; empty: boolean }>;
 const readBody = async (c: Call): Promise<Sent> => {
   const text = await bounded(c.request.text(), P.LIMITS.rpc_entity_ms);
-  return { json: andThen(text, json), hash: (await sha256Hex(getOr(text, ""))).slice(0, 16) };
+  return { json: andThen(text, json), hash: (await sha256Hex(getOr(text, ""))).slice(0, 16), empty: getOr(text, "") === "" };
 };
 // An endpoint that takes no body refuses one: nothing sent is dropped unread.
 const noBody = async (c: Call): Promise<Result<true, Refusal>> =>
@@ -325,7 +326,7 @@ const derivedUuid = async (seed: string): Promise<string> => {
 // new write there, and still answers the replay of one that already happened.
 type Gate = Readonly<{ t: "open"; archived: boolean; touched: Touched }> | Readonly<{ t: "shut"; answer: Answer }>;
 const gate = async (c: Call, ns: Ns): Promise<Gate> => {
-  const record = await readNamespace(c.ctx, c.where, c.acc, ns, c.now);
+  const record = await readNamespace(c.ctx, c.home, c.acc, ns, c.now);
   // What this request believed about the namespace, where the belief came from and how old it was.
   // Without it, a write accepted after an archive cannot be told from a write accepted before it.
   annotate("gate", { "gate.ns": record.value.status, "gate.source": record.source, "gate.age_ms": record.age_ms });
@@ -532,7 +533,7 @@ const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "ns", "s
 //   - a client that needs its own write still gets it: a list sent with X-Read-Token has its own cache entry.
 // Lists of namespaces have no namespace record to read and use 0.
 const list = async (c: Call, pool: string, kind: "issues" | "namespaces", default_state: string, of: Option<Ns>): Promise<Answer> => {
-  const view = of.t === "some" ? some(await readNamespace(c.ctx, c.where, c.acc, of.value, c.now)) : none;
+  const view = of.t === "some" ? some(await readNamespace(c.ctx, c.home, c.acc, of.value, c.now)) : none;
   const max_age = getOr(map(view, (v) => v.value.list_max_age), 0);
   const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
   const made = await listing(c, pool, kind, default_state, max_age);
@@ -582,20 +583,28 @@ const list = async (c: Call, pool: string, kind: "issues" | "namespaces", defaul
 
 // ---- namespaces --------------------------------------------------------------------------------------
 
+const nsCreateSpec = fields({
+  jurisdiction: optional(oneOf(T.JURISDICTIONS), `must be one of ${T.JURISDICTIONS.join(", ")}`),
+  location_hint: optional(oneOf(T.LOCATIONS), `must be one of ${T.LOCATIONS.join(", ")}`),
+});
+// A create may carry a body saying where the namespace's issues will live. No body: where the account lives.
 const createNamespace = async (c: Call, ns: Ns, display_name: string): Promise<Answer> => {
-  const input = both(both(noQuery(c.url.searchParams), await noBody(c)), idemKey(c, true));
+  const sent = await readBody(c);
+  const spec = sent.empty ? nsCreateSpec(some({})) : nsCreateSpec(sent.json);
+  const input = both(both(noQuery(c.url.searchParams), spec), idemKey(c, true));
   const idem = input.t === "ok" ? input.value[1] : none;
+  const chosen: T.Place = input.t === "ok" ? { jur: getOr(input.value[0][1].jurisdiction, c.home.jur), loc: getOr(input.value[0][1].location_hint, c.home.loc) } : c.home;
   return input.t === "err" || idem.t === "none"
     ? invalid(input.t === "err" ? input.error : { reason: "Idempotency-Key missing", message: "a create needs an Idempotency-Key header (1 to 128 characters)" })
     : (async () => {
         const placed = await place(c, names.nsPool(c.acc));
         const answer = await call(
           "entity",
-          () => nsStub(c, ns).create({ acc: c.acc, ns, display_name, create_token: idem.value, creator: c.tid, shards: placed.shards }),
+          () => nsStub(c, ns).create({ acc: c.acc, ns, display_name, create_token: idem.value, hash: sent.hash, creator: c.tid, place: chosen, shards: placed.shards }),
           P.LIMITS.rpc_entity_ms,
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
-        map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.where, c.acc, ns, { status: "active", list_max_age: 0 }, c.now) : none));
+        map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.home, c.acc, ns, { status: "active", list_max_age: 0, place: chosen }, c.now) : none));
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
@@ -619,7 +628,7 @@ const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
           andThen(answer, (r) => r.entity),
           (live) =>
             live.data.t === "ns"
-              ? noteNamespace(c.where, c.acc, ns, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age }, c.now)
+              ? noteNamespace(c.home, c.acc, ns, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age, place: live.data.place }, c.now)
               : none,
         );
         return showEntity(c, answer, { noun: "namespace", created_status: 200, write: "write", touched: placed.touched, attrs: placed.attrs });
@@ -689,7 +698,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
           none: () => unavailable([]),
           some: (r) => {
             // Even when refused the record is the current one: note it.
-            noteRevocations(c.where, c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
+            noteRevocations(c.home, c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
             return r.full
               ? refuse(409, "revocation_limit", `this account already holds ${r.revoked.length} single-token revocations, the most it can: revoke by time with {"before": <unix seconds>}`, r.touched)
               : jsonOk(200, { revoked_before: r.revoked_before, revoked: r.revoked.length }, {}, "ok", r.touched, {});
@@ -698,6 +707,19 @@ const revokeToken = async (c: Call): Promise<Answer> => {
 };
 
 // ---- dispatch ----------------------------------------------------------------------------------------
+
+// Everything about issues happens where the namespace lives. Find that first; the handler then runs with
+// `where` set to it, so every object it reaches (issue, shard, pool record) is reached there.
+const inNamespace = async (c: Call, ns: Ns, handle: (at: Call) => Promise<Answer>): Promise<Answer> => {
+  const found = await locateNamespace(c.ctx, c.home, c.acc, ns, c.now);
+  const status = found.value.status;
+  annotate("locate", { "locate.ns": status, "locate.source": found.source, "locate.jurisdiction": found.value.place.jur, "locate.location_hint": found.value.place.loc });
+  return status === "missing"
+    ? failed("not_found", found.touched, "namespace")
+    : status === "unknown"
+      ? unavailable(found.touched)
+      : withAuth(await handle({ ...c, where: found.value.place }), found.touched);
+};
 
 const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_name" | "unknown" | "wrong_method" }>): Promise<Answer> => {
   const read = (noun: Noun): Shown => ({ noun, created_status: 200, write: "read", touched: [], attrs: {} });
@@ -715,25 +737,25 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "ns_patch":
       return patchNamespace(c, r.ns);
     case "ns_audit":
-      return audit(c, r.ns);
+      return inNamespace(c, r.ns, (at) => audit(at, r.ns));
     case "issue_list":
-      return list(c, names.issuePool(c.acc, r.ns), "issues", "open", some(r.ns));
+      return inNamespace(c, r.ns, (at) => list(at, names.issuePool(c.acc, r.ns), "issues", "open", some(r.ns)));
     case "issue_post":
-      return createIssue(c, r.ns, none);
+      return inNamespace(c, r.ns, (at) => createIssue(at, r.ns, none));
     case "issue_put":
-      return createIssue(c, r.ns, some({ key: r.key, display_key: r.display_key }));
+      return inNamespace(c, r.ns, (at) => createIssue(at, r.ns, some({ key: r.key, display_key: r.display_key })));
     case "issue_get":
-      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await call("entity", () => issueStub(c, r.ns, r.key).get(), P.LIMITS.rpc_entity_ms), read("issue"));
+      return bare.t === "err" ? invalid(bare.error) : inNamespace(c, r.ns, async (at) => showEntity(at, await call("entity", () => issueStub(at, r.ns, r.key).get(), P.LIMITS.rpc_entity_ms), read("issue")));
     case "issue_patch":
-      return patchIssue(c, r.ns, r.key);
+      return inNamespace(c, r.ns, (at) => patchIssue(at, r.ns, r.key));
     case "comment_list":
-      return listComments(c, r.ns, r.key);
+      return inNamespace(c, r.ns, (at) => listComments(at, r.ns, r.key));
     case "comment_add":
-      return addComment(c, r.ns, r.key);
+      return inNamespace(c, r.ns, (at) => addComment(at, r.ns, r.key));
     case "comment_edit":
-      return editComment(c, r.ns, r.key, r.seq);
+      return inNamespace(c, r.ns, (at) => editComment(at, r.ns, r.key, r.seq));
     case "comment_remove":
-      return removeComment(c, r.ns, r.key, r.seq);
+      return inNamespace(c, r.ns, (at) => removeComment(at, r.ns, r.key, r.seq));
   }
 };
 
@@ -833,7 +855,7 @@ const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Kn
         : { answer: insufficient("a magic token only mints tokens"), attrs: base };
     case "token": {
       const attrs: Attrs = { ...base, acc: principal.acc, jurisdiction: principal.claims.jur, location_hint: principal.claims.loc, "token.tid": principal.claims.tid, ...(n.resource.t === "account" ? {} : { ns: n.resource.ns }) };
-      const c: Call = { ctx, env, request, url: new URL(request.url), now, acc: principal.acc, where: { jur: principal.claims.jur, loc: principal.claims.loc }, tid: principal.claims.tid, touched: authn.touched };
+      const c: Call = { ctx, env, request, url: new URL(request.url), now, acc: principal.acc, home: { jur: principal.claims.jur, loc: principal.claims.loc }, where: { jur: principal.claims.jur, loc: principal.claims.loc }, tid: principal.claims.tid, touched: authn.touched };
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace.
       return r.t === "token_mint"

@@ -128,7 +128,7 @@ test("index retries are bounded without a counter: waits grow with the change's 
   const live = (updated_at: number): E.Live => ({
     t: "live",
     identity: { acc: "a", ns: "n", id: "k", display: "k", create_token: "t", create_hash: "", creator: "u", created_at: 0 },
-    data: { t: "ns", archived: false, list_max_age: 0 },
+    data: { t: "ns", archived: false, list_max_age: 0, place: T.ANYWHERE },
     updated_at,
     last_op: "t",
     sync: { revision: 1, indexed_revision: 0, home: none },

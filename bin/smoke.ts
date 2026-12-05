@@ -96,6 +96,18 @@ await call(plain, "GET", home, none, {}, 404);
 await call(plain, "GET", `${home}/issues/resident`, none, {}, 404);
 await call(eu, "POST", "/v1/tokens", some({ scope: "*", act: ["read"], ttl_seconds: 60, jurisdiction: "us" }), {}, 403);
 await call(eu, "PATCH", home, some({ archived: true }), {}, 200);
+// A namespace with its own place, in an account that has none: its issue and shard live in the EU, while
+// the namespace record and the account's namespace list stay where the account is.
+const pinned = `/v1/namespaces/${run}-pinned`;
+await call(plain, "PUT", pinned, some({ jurisdiction: "eu", location_hint: "weur" }), { "idempotency-key": run }, 201);
+const pinnedIssue = await call(plain, "PUT", `${pinned}/issues/resident`, some({ title: "Namespace in the EU" }), { "idempotency-key": run }, 201);
+const pinnedList = await call(plain, "GET", `${pinned}/issues`, none, { "x-read-token": getOr(option(pinnedIssue.headers.get("x-read-token")), "") }, 200);
+const pinnedKeys = getOr(map(andThen(pinnedList.body, object({ items: array(object({ key: str })) })), (b) => b.items.map((i) => i.key)), []);
+failures += pinnedKeys.join() === "resident" ? 0 : 1;
+console.log(`     pinned namespace listed: ${pinnedKeys.join(", ")}`);
+await call(plain, "GET", `${pinned}/issues/resident`, none, {}, 200);
+await call(plain, "GET", `${pinned}/audit?shard=0`, none, {}, 200);
+await call(plain, "PATCH", pinned, some({ jurisdiction: "us" }), {}, 400);
 
 console.log(`${failures === 0 ? "PASS" : `FAILED ${failures}`} against ${base}; created=${created.status}`);
 process.exitCode = failures === 0 ? 0 : 1;

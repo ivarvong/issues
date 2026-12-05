@@ -18,6 +18,7 @@ import type { Revocations } from "../core/token.ts";
 import type { Touched } from "../core/types.ts";
 import { poolRecordOf } from "../do/account-config.ts";
 import type { Place } from "../core/token.ts";
+import { ANYWHERE, jurisdictionOf, locationOf } from "../core/token.ts";
 import { bounded, call, placeFrom, placeQuery, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 
@@ -62,8 +63,8 @@ const serveNamespace = async (ctx: Ctx, place: Place, acc: Option<names.Acc>, ns
     none: unavailable,
     some: (a) =>
       a.entity.t === "some" && a.entity.value.data.t === "ns"
-        ? reply(200, { exists: true, archived: a.entity.value.data.archived, list_max_age: a.entity.value.data.list_max_age }, NS_FOUND, tag, a.touched)
-        : reply(404, { exists: false, archived: false, list_max_age: 0 }, NS_MISSING, tag, a.touched),
+        ? reply(200, { exists: true, archived: a.entity.value.data.archived, list_max_age: a.entity.value.data.list_max_age, jur: a.entity.value.data.place.jur, loc: a.entity.value.data.place.loc }, NS_FOUND, tag, a.touched)
+        : reply(404, { exists: false, archived: false, list_max_age: 0, jur: "", loc: "" }, NS_MISSING, tag, a.touched),
   });
 };
 
@@ -162,9 +163,10 @@ export const readPoolVersion = async (ctx: Ctx, place: Place, pool: string, vers
 // Namespace record. "unknown": config is unreachable and nothing recent is held.
 export type NsStatus = "active" | "archived" | "missing" | "unknown";
 // What the gateway needs to know about a namespace: whether it takes writes, and how long its lists may be cached.
-export type NsView = Readonly<{ status: NsStatus; list_max_age: number }>;
+// `place`: where the namespace's issues and shards live. It never changes once the namespace exists.
+export type NsView = Readonly<{ status: NsStatus; list_max_age: number; place: Place }>;
 // Unreadable and nothing recent held. Writes are refused (503). Lists are still served, at the degraded lifetime.
-const UNKNOWN: NsView = { status: "unknown", list_max_age: P.LIMITS.list_max_age_degraded_s };
+const UNKNOWN: NsView = { status: "unknown", list_max_age: P.LIMITS.list_max_age_degraded_s, place: ANYWHERE };
 // How stale a namespace record or a revocation list may be: an archive or a revocation is in force
 // everywhere within twice this (this memo, then the edge cache behind it).
 const STALE_MS = 5_000;
@@ -173,14 +175,14 @@ const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>):
   age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
 });
 const namespaces = memo<NsView>(10_000);
-const nsRecord = object({ exists: bool, archived: bool, list_max_age: int });
+const nsRecord = object({ exists: bool, archived: bool, list_max_age: int, jur: jurisdictionOf, loc: locationOf });
 export const readNamespace = async (ctx: Ctx, place: Place, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsView>> => {
   const key = inPlace(place, names.nsName(acc, ns));
   const held = namespaces.get(key, now);
   const recent = held.t === "some" && held.value.age_ms <= STALE_MS ? some(held.value.value) : none;
   const fetched = recent.t === "some" ? none : await read(ctx, place, `/ns/${seg(acc)}/${seg(ns)}`, nsRecord);
   const view = andThen(fetched, (f) =>
-    map(f.value, (r): NsView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", list_max_age: r.list_max_age })),
+    map(f.value, (r): NsView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", list_max_age: r.list_max_age, place: { jur: r.jur, loc: r.loc } })),
   );
   map(view, (v) => namespaces.set(key, v, now));
   return {
@@ -188,6 +190,14 @@ export const readNamespace = async (ctx: Ctx, place: Place, acc: names.Acc, ns: 
     touched: getOr(map(fetched, (f) => f.touched), []),
     ...sourceOf(recent.t === "some", view.t === "some", held),
   };
+};
+// Where a namespace's issues live, for a request that only needs to find them (a read). A namespace is never
+// deleted and its place never changes, so a copy of any age answers this: after the first read in an isolate,
+// locating a namespace costs nothing. Its state (archived or not) is NOT taken from here: see readNamespace.
+export const locateNamespace = async (ctx: Ctx, place: Place, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsView>> => {
+  const held = namespaces.get(inPlace(place, names.nsName(acc, ns)), now);
+  const known = held.t === "some" && (held.value.value.status === "active" || held.value.value.status === "archived");
+  return known ? { value: held.value.value, touched: [], source: "memory", age_ms: held.value.age_ms } : readNamespace(ctx, place, acc, ns, now);
 };
 export const noteNamespace = (place: Place, acc: names.Acc, ns: names.Ns, view: NsView, now: number): void =>
   namespaces.set(inPlace(place, names.nsName(acc, ns)), view, now);

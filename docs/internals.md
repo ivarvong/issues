@@ -28,7 +28,8 @@ The full design is in [`spec.md`](../spec.md). The build log, with every product
 
 A token's claims carry the account's place: a jurisdiction (`eu`, `us`, `fedramp`) and a location hint. One function, `stubOf` in [`src/rpc.ts`](../src/rpc.ts), is the only way an object is reached. It takes the place, so no call can forget it.
 
-- **The gateway** addresses objects with the place from the token.
+- **A namespace has a place**, stored in its record at create and never changed. The gateway finds it before any issue request (`inNamespace` in `src/entry/gateway.ts`) and runs the handler with that place, so the issue, its shard and the pool record are all reached there. A namespace is never deleted and its place never changes, so an isolate that has seen a namespace once never asks again to locate it.
+- **The account has a place too**, from the token: namespace records, the namespace list and revocations live there. It is the default for a namespace.
 - **An object** addresses its peers (an issue its shard, a shard the pool record, the pool record its shards) with the jurisdiction of its own id (`ctx.id.jurisdiction`). Nothing is stored, and an object cannot reach outside its own jurisdiction. This holds in alarm handlers too.
 - **The cached entrypoints** (config, list) take the place in their URL, so it is part of the cache key, and what an isolate remembers is keyed by jurisdiction.
 - **Every object line in telemetry carries `jurisdiction`**, read from the object's own id: it says where the object is, not where it was asked to be.

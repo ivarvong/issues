@@ -28,6 +28,7 @@
 // whatever was written in between. Older than the log, an op is new again: the bound is the contract.
 
 import type { Option } from "./option.ts";
+import type { Place } from "./token.ts";
 import { getOr, head, is, match, none, some } from "./option.ts";
 import { LIMITS } from "./pool.ts";
 import type { Fail, Outcome, Row } from "./types.ts";
@@ -57,7 +58,9 @@ export type IssueData = Readonly<{
   next_comment_seq: number;
 }>;
 // list_max_age: seconds a list of this namespace's issues may be served from cache. 0 by default.
-export type NsData = Readonly<{ t: "ns"; archived: boolean; list_max_age: number }>;
+// `place`: where the namespace's issues and their index shards live. Set at create, never changed: an
+// object cannot move, so changing it would leave every existing issue behind.
+export type NsData = Readonly<{ t: "ns"; archived: boolean; list_max_age: number; place: Place }>;
 export type Data = IssueData | NsData;
 
 // The outbox. `home` is the one shard that lists this entity.

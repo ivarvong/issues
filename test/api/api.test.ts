@@ -393,3 +393,27 @@ test("a place is set at mint, shown on the token, inherited, and cannot be chang
   const bad = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, jurisdiction: "mars" });
   expect([bad.status, JSON.stringify(bad.body).includes("eu, us, fedramp")]).toEqual([400, true]);
 });
+
+test("a namespace says where its issues live: set at create, shown, fixed, and its issues are reached there", async () => {
+  const token = await mint("placed-ns");
+  const ns = "/v1/namespaces/west";
+  const shown = object({ jurisdiction: (u) => some(u), location_hint: (u) => some(u) });
+  const made = await send(token, "PUT", ns, { location_hint: "weur" }, idem("n"));
+  expect([made.status, getOr(read(made, shown), { jurisdiction: "", location_hint: "" })]).toEqual([201, { jurisdiction: getOr(json("null"), ""), location_hint: "weur" }]);
+  // the same key with the same body replays; with another place it is a different request
+  expect((await send(token, "PUT", ns, { location_hint: "weur" }, idem("n"))).status).toBe(200);
+  expect((await send(token, "PUT", ns, { location_hint: "apac" }, idem("n"))).status).toBe(422);
+  // a place cannot be changed afterwards, and an unknown one is refused by name
+  expect((await send(token, "PATCH", ns, { location_hint: "apac" })).status).toBe(400);
+  expect((await send(token, "PUT", "/v1/namespaces/nowhere", { jurisdiction: "mars" }, idem("m"))).status).toBe(400);
+  // issues in it are created, indexed, listed and read back
+  const first = await send(token, "PUT", `${ns}/issues/a`, { title: "a" }, idem("a"));
+  expect([first.status, header(first, "x-indexed")]).toEqual([201, "true"]);
+  const keys = object({ items: array(object({ key: str })) });
+  expect(getOr(map(read(await get(token, `${ns}/issues`), keys), (b) => b.items.map((i) => i.key)), [])).toEqual(["a"]);
+  expect((await get(token, `${ns}/issues/a`)).status).toBe(200);
+  // a namespace made with no body lives where its account does; an issue in a namespace that does not exist says so
+  expect((await call(token, "PUT", "/v1/namespaces/plain", none, idem("p"))).status).toBe(201);
+  const missing = await get(token, "/v1/namespaces/never-made/issues/a");
+  expect([missing.status, JSON.stringify(missing.body).includes("namespace")]).toEqual([404, true]);
+});

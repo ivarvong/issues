@@ -4,6 +4,8 @@ import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
 import { int, maybe, object, str } from "../core/decode.ts";
 import type * as E from "../core/entity.ts";
+import type { Place } from "../core/token.ts";
+import { jurisdictionOf, locationOf } from "../core/token.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, map, match, nullable } from "../core/option.ts";
@@ -16,6 +18,7 @@ const DDL = [
   `CREATE TABLE IF NOT EXISTS namespace (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     updated_at INTEGER NOT NULL, archived INTEGER NOT NULL, list_max_age INTEGER NOT NULL DEFAULT 0,
+    jurisdiction TEXT NOT NULL, location_hint TEXT NOT NULL,
     revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
     last_op TEXT NOT NULL)`,
 ];
@@ -37,6 +40,8 @@ const nsRow = object({
   updated_at: int,
   archived: int,
   list_max_age: int,
+  jurisdiction: jurisdictionOf,
+  location_hint: locationOf,
   revision: int,
   shard: maybe(str),
   indexed_revision: int,
@@ -51,7 +56,7 @@ const kind: Kind = {
     map(one(sql, nsRow, "SELECT * FROM namespace"), (r) => ({
       t: "live",
       identity,
-      data: { t: "ns", archived: r.archived === 1, list_max_age: r.list_max_age },
+      data: { t: "ns", archived: r.archived === 1, list_max_age: r.list_max_age, place: { jur: r.jurisdiction, loc: r.location_hint } },
       updated_at: r.updated_at,
       last_op: r.last_op,
       sync: { revision: r.revision, indexed_revision: r.indexed_revision, home: r.shard },
@@ -60,9 +65,9 @@ const kind: Kind = {
     switch (l.data.t) {
       case "ns":
         sql.exec(
-          `INSERT OR REPLACE INTO namespace (one, updated_at, archived, list_max_age, revision, shard, indexed_revision, last_op)
-           VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
-          ...[l.updated_at, l.data.archived ? 1 : 0, l.data.list_max_age, l.sync.revision, nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
+          `INSERT OR REPLACE INTO namespace (one, updated_at, archived, list_max_age, jurisdiction, location_hint, revision, shard, indexed_revision, last_op)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...[l.updated_at, l.data.archived ? 1 : 0, l.data.list_max_age, l.data.place.jur, l.data.place.loc, l.sync.revision, nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
         );
         break;
       case "issue":
@@ -76,7 +81,9 @@ export type CreateNamespace = Readonly<{
   ns: string;
   display_name: string;
   create_token: string;
+  hash: string;
   creator: string;
+  place: Place; // where this namespace's issues and shards will live
   shards: readonly string[];
 }>;
 export type PatchNamespace = Readonly<{
@@ -100,12 +107,13 @@ export class NamespaceDO extends EntityDO {
   }
 
   create(i: CreateNamespace): Promise<EntityReply> {
-    const identity = { acc: i.acc, ns: i.ns, id: i.ns, display: i.display_name, create_token: i.create_token, create_hash: "", creator: i.creator };
-    return this.request({
+    const identity = { acc: i.acc, ns: i.ns, id: i.ns, display: i.display_name, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
+    const refusal = this.gate(this.createdWith(i.create_token, i.hash), false);
+    return refusal.t === "some" ? Promise.resolve(this.refused(refusal.value)) : this.request({
       t: "create",
       address_ok: match(kind.selfName(identity), { some: (name) => this.isSelf(name), none: () => false }),
       identity,
-      data: { t: "ns", archived: false, list_max_age: 0 },
+      data: { t: "ns", archived: false, list_max_age: 0, place: i.place },
       shards: i.shards,
     });
   }

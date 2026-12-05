@@ -1,6 +1,6 @@
 // The HTTP edge: the public JSON shapes. Options become JSON nulls here and nowhere else.
 import type { Comment, Live } from "../core/entity.ts";
-import { nullable } from "../core/option.ts";
+import { none, nullable, some } from "../core/option.ts";
 import type { Row } from "../core/types.ts";
 
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -27,6 +27,9 @@ export const namespaceJson = (l: Live): unknown => ({
   name: l.identity.display,
   state: l.data.t === "ns" && l.data.archived ? "archived" : "active",
   list_max_age_seconds: l.data.t === "ns" ? l.data.list_max_age : 0,
+  // Where this namespace's issues live. null: not set.
+  jurisdiction: nullable(l.data.t === "ns" && l.data.place.jur !== "" ? some<string>(l.data.place.jur) : none),
+  location_hint: nullable(l.data.t === "ns" && l.data.place.loc !== "" ? some<string>(l.data.place.loc) : none),
   creator: l.identity.creator,
   created_at: iso(l.identity.created_at),
   updated_at: iso(l.updated_at),

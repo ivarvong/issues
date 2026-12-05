@@ -31,7 +31,7 @@ export const key = (raw: string): Option<Key> => fold<"key">(raw, MAX_KEY);
 // Durable Object names: pure functions of the token's account and the URL's names.
 // EPOCH is part of every name. Pre-release, a change to stored shapes bumps it and starts an empty world
 // instead of migrating; the old objects stay where they were, unreachable.
-const EPOCH = "3";
+const EPOCH = "4";
 export const issueName = (a: Acc, n: Ns, k: Key): string => `issue:${EPOCH}/${a}/${n}/${k}`;
 export const nsName = (a: Acc, n: Ns): string => `ns:${EPOCH}/${a}/${n}`;
 export const accountName = (a: Acc): string => `account:${EPOCH}/${a}`;
