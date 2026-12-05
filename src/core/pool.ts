@@ -25,7 +25,10 @@ export const LIMITS = {
   byte_cap: 2 * 1024 * 1024 * 1024,
   growth_fraction: 0.8, // of the byte cap: the shard requests growth before it seals
   cache_switch_k: 8, // above it list responses move from max-age=0 to max-age=5
-  awaited_put_ms: 200, // how long a write waits for its row to be acknowledged
+  // How long a write waits for its row to be acknowledged. A create waits longer: it is the write whose
+  // absence from a list is most visible (the issue is not there at all), and its first put may open a shard.
+  awaited_put_ms: 200,
+  awaited_create_ms: 500,
   max_shards: 256, // bounds the pool record
   // Every RPC has an explicit bound. A call that exceeds it is an unknown outcome, never a hang.
   rpc_entity_ms: 5_000,

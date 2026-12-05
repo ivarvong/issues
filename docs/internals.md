@@ -6,7 +6,7 @@ How the service is built, how it is measured, and how to work on it. The API ref
 
 Each issue is its own Durable Object: a single-threaded, strongly consistent unit with its own SQLite database. That object is the source of truth for the issue, which is why one issue is always read current and why a write to one issue never waits on another.
 
-Lists come from index shards, also Durable Objects. An issue has one home shard for life. After an issue commits, it sends its row to that shard and waits up to 200 ms for the answer; that wait is what `X-Indexed` reports. A list reads every shard of the namespace in parallel, merges the pages, and is cached at the edge under a key built from the canonical query.
+Lists come from index shards, also Durable Objects. An issue has one home shard for life. After an issue commits, it sends its row to that shard and waits up to 500 ms on a create, 200 ms on any other write, for the answer; that wait is what `X-Indexed` reports. A list reads every shard of the namespace in parallel, merges the pages, and is cached at the edge under a key built from the canonical query.
 
 ![A create in production: the gateway, the issue's commit, and the put to its index shard](../evidence/img/create-one-home.png)
 

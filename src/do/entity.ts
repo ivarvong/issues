@@ -301,7 +301,7 @@ export abstract class EntityDO extends DurableObject {
     const reply = this.dispatch(m);
     const wait = reply.t === "entity" ? reply.wait : none;
     const indexed = await match(wait, {
-      some: (revision) => this.indexedWithin(revision, started + LIMITS.awaited_put_ms),
+      some: (revision) => this.indexedWithin(revision, started + (m.t === "create" ? LIMITS.awaited_create_ms : LIMITS.awaited_put_ms)),
       none: () => Promise.resolve(reply.t === "entity" && this.indexedNow(reply.live.sync.revision)),
     });
     this.watches.delete(watch);

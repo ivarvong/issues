@@ -119,7 +119,7 @@ A list is built from an index that each issue updates right after it commits. A 
 
 - `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item, and has no `X-Indexed`.
 - Issue and comment writes apply to the namespace's issue list. Namespace writes apply to `GET /v1/namespaces`.
-- `X-Indexed: false` means the index did not confirm within about 200 ms. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 3 seconds, then at doubling intervals for up to an hour. You do not need to do anything.
+- `X-Indexed: false` means the index did not confirm in time: about 500 ms for a create, 200 ms for any other write. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 3 seconds, then at doubling intervals for up to an hour. You do not need to do anything.
 - The read token is a freshness hint, not a credential. It grants nothing.
 
 ## Issues
@@ -439,7 +439,7 @@ There is no request rate limit today.
 - **A `500` is a bug.** The service is built never to answer one.
 - **A `503` means part of the service did not answer within its time bound** (5 seconds at most for a write, 10 for a list), so a request never hangs. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
 - **Objective:** 99.99% of requests answered without a server error.
-- **Typical latency** inside the service: read 15 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 200 ms for the list index). Reuse connections: a new connection adds about 120 ms.
+- **Typical latency** inside the service: read 15 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 500 ms for the list index, and normally hears back in about 70 ms). Reuse connections: a new connection adds about 120 ms.
 
 Current figures, the measurement method and the design are in [docs/internals.md](docs/internals.md).
 
