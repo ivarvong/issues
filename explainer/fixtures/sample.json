@@ -1,0 +1,13 @@
+{"run":{"id":"FIXTURE","started":"2026-12-05T19:00:00.000Z","finished":"","base":"","version":"fixture0"},
+ "paths":[{"id":"issue-create-put-201","group":"issue create","claim":"A create touches one issue object and at most one index shard. No namespace object, no config.",
+  "request":{"method":"PUT","path":"/v1/namespaces/demo/issues/fix-login","headers":{},"body":""},
+  "response":{"status":201,"headers":{},"body":""},"ray":"FIXTURE-RAY","trace_id":"FIXTURE-NOT-A-REAL-TRACE",
+  "expect":{"status":201,"touch.issue":1,"touch.shard":1,"touch.ns":0,"touch.config":0},
+  "observed":{"status":201,"touch.issue":1,"touch.shard":1,"touch.ns":0,"touch.config":0},"verified":true,"complete":true,
+  "spans":[
+   {"name":"PUT","kind":"gateway","from":"client","to":"gateway","method":"","start_ms":0,"duration_ms":84,"outcome":"ok","attrs":{}},
+   {"name":"jsrpc","kind":"do","from":"gateway","to":"IssueDO","method":"create","start_ms":5,"duration_ms":70,"outcome":"ok","attrs":{}},
+   {"name":"exec","kind":"storage","from":"IssueDO","to":"storage","method":"","start_ms":6,"duration_ms":1,"outcome":"","attrs":{}},
+   {"name":"jsrpc","kind":"do","from":"IssueDO","to":"IndexShard","method":"put","start_ms":9,"duration_ms":46,"outcome":"ok","attrs":{"shard":"idx:smoke/demo#1"}},
+   {"name":"send","kind":"other","from":"IssueDO","to":"stream","method":"send","start_ms":9,"duration_ms":310,"outcome":"ok","attrs":{}}
+  ]}]}
