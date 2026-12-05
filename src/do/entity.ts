@@ -42,7 +42,9 @@ const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
   acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
   create_token TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
 
-type Watch = { touched: Touch[]; rehomed: boolean; loads: Loads };
+// `since`: the number of shard calls sent before this request began. A request owns only the calls sent
+// after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
+type Watch = { since: number; touched: Touch[]; rehomed: boolean; loads: Loads };
 
 export abstract class EntityDO extends DurableObject {
   protected abstract kind(): Kind;
@@ -52,6 +54,7 @@ export abstract class EntityDO extends DurableObject {
   private state: Option<E.State> = none;
   private changed = Promise.withResolvers<boolean>();
   private readonly watches = new Set<Watch>();
+  private sent = 0;
 
   private current(): E.State {
     const sql = this.ctx.storage.sql;
@@ -110,13 +113,15 @@ export abstract class EntityDO extends DurableObject {
   }
 
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
+    this.sent += 1;
+    const seq = this.sent;
     const stub = this.ctx.exports.IndexShard.getByName(e.shard, within(LIMITS.rpc_shard_write_ms));
     const answer =
       e.op === "put"
         ? await bounded(stub.put({ shard: e.shard, row: e.row }), LIMITS.rpc_shard_write_ms)
         : await bounded(stub.remove({ shard: e.shard, id: e.id, revision: e.revision }), LIMITS.rpc_shard_write_ms);
     const result: E.ShardResult = match(answer, { some: (a) => a.outcome, none: () => "error" });
-    this.watches.forEach((w) => {
+    [...this.watches].filter((w) => seq > w.since).forEach((w) => {
       w.touched.push({ cls: "shard", name: e.shard, via: "direct" });
       w.rehomed = w.rehomed || (e.op === "put" && e.role === "rehome");
       w.loads = match(answer, { some: (a) => ({ ...w.loads, [e.shard]: a.load }), none: () => w.loads });
@@ -145,7 +150,7 @@ export abstract class EntityDO extends DurableObject {
   }
 
   protected async request(m: E.Msg): Promise<EntityReply> {
-    const watch: Watch = { touched: [this.self()], rehomed: false, loads: {} };
+    const watch: Watch = { since: this.sent, touched: [this.self()], rehomed: false, loads: {} };
     this.watches.add(watch);
     const started = Date.now();
     const reply = this.dispatch(m);
