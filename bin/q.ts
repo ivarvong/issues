@@ -56,6 +56,8 @@ const zero: readonly (readonly [string, readonly Filter[]])[] = [
   ["no issue path calls a namespace object directly", [f("op", "in", ISSUE_PATHS.join(",")), f("touch.ns", "gt", 0)]],
   ["a successful write touches one entity", [f("op", "in", WRITES.join(",")), f("outcome", "eq", "ok"), f("touch.entities", "neq", 1)]],
   ["a write touches at most one shard", [f("op", "in", "issue.create,issue.patch"), f("touch.shard", "gt", 1)]],
+  // A 500 is a bug, always. The only 5xx the service may answer is a bounded 503.
+  ["no 5xx other than 503", [f("status", "gte", 500), f("status", "neq", 503)]],
   ["token minting touches nothing", [f("op", "eq", "token.mint"), f("touch.total", "gt", 0)]],
 ];
 
@@ -68,6 +70,17 @@ const broken = zero.map(([claim, filters]) => {
   console.log(`${n === 0 ? "ok  " : "FAIL"} ${String(n).padStart(6)}  ${claim}`);
   return n;
 });
+
+// The SLO: 99.9% of requests are answered without a 503. Every 503 burns it.
+const SLO = 0.999;
+const answered = total(run([{ key: "status", operation: "exists", type: "number" }, { key: "op", operation: "exists", type: "string" }], [count], []));
+const unavailable = run([f("status", "eq", 503)], [count], ["op"]);
+const burned = total(unavailable);
+const availability = answered === 0 ? 1 : 1 - burned / answered;
+const budget = Math.floor(answered * (1 - SLO));
+console.log(`
+${availability >= SLO ? "ok  " : "FAIL"} availability ${(availability * 100).toFixed(3)}% (target ${SLO * 100}%): ${burned} of ${answered} requests answered 503; budget ${budget}`);
+console.log(`     503 by op: ${[...unavailable].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}`);
 
 const lag = run([has("index_lag_ms")], [
   { operator: "median", alias: "p50", key: "index_lag_ms", keyType: "number" },
@@ -97,4 +110,4 @@ events        stream sends: ${[...stream].map(([k, v]) => `${k.replace("n ", "")
 canary        ${[...canary].map(([k, v]) => `${k.replace("n ", "")}: ${v}`).join("  ")}`);
 
 console.log(failures === 0 ? "" : `\nERROR: ${failures} queries failed to decode; nothing above is trustworthy`);
-process.exitCode = broken.some((n) => n > 0) || failures > 0 ? 1 : 0;
+process.exitCode = broken.some((n) => n > 0) || failures > 0 || availability < SLO ? 1 : 0;

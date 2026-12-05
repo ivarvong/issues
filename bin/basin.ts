@@ -1,4 +1,4 @@
-// Basin SQL over REST, for the event table issues.revisions (stream issues_revisions, bucket issues-events).
+// Basin SQL over REST, for the event table issues.events (stream issues_events, bucket issues-events).
 //   node bin/basin.ts "<SELECT ...>"     prints rows as JSON
 //   node bin/basin.ts                    current state per namespace (highest revision per key)
 // There is no Worker binding and no cf command for Basin SQL. The token is an R2 account token read from
@@ -10,7 +10,7 @@ import { getOr, option } from "../src/core/option.ts";
 const ACCOUNT = "5ad2236b39de4c8bd8f6270ea63f3ea9";
 const BUCKET = "issues-events";
 const DEFAULT = `SELECT ns, count(*) AS issues, sum(CASE WHEN state = 'open' THEN 1 ELSE 0 END) AS open
-FROM (SELECT ns, key, state, row_number() OVER (PARTITION BY acc, ns, key ORDER BY revision DESC) AS n FROM issues.revisions WHERE kind = 'issue')
+FROM (SELECT ns, key, state, row_number() OVER (PARTITION BY acc, ns, key ORDER BY revision DESC) AS n FROM issues.events WHERE kind = 'issue')
 WHERE n = 1 GROUP BY ns ORDER BY issues DESC LIMIT 20`;
 
 const token = readFileSync(getOr(option(process.env["BASIN_TOKEN_FILE"]), `${homedir()}/.config/ephem/r2-admin-token`), "utf8").trim();

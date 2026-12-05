@@ -813,7 +813,14 @@ export const handle = (ctx: Ctx, env: Cloudflare.Env, request: Request): Promise
 
 export default class Gateway extends WorkerEntrypoint {
   override async fetch(request: Request): Promise<Response> {
-    const { answer, attrs } = await handle(this.ctx, this.env, request);
+    // A 500 is a bug, never an expected answer. If anything throws, say so in telemetry (the error's class
+    // only: its text may hold request content) and answer in the service's own error shape.
+    const { answer, attrs } = await handle(this.ctx, this.env, request).catch(
+      (e: unknown): Handled => ({
+        answer: refuse(500, "internal", "an internal error; this is a bug and has been recorded"),
+        attrs: { op: "none", "error.unhandled": e instanceof Error ? e.name : "unknown" },
+      }),
+    );
     annotate("gateway", { ...attrs, ...answer.attrs, outcome: answer.outcome, status: answer.status, ...touchCounts(answer.touched) });
     return new Response(nullable(answer.body), {
       status: answer.status,

@@ -21,7 +21,7 @@ curl          "$B/v1/namespaces/backend/issues?state=all" -H "$H"
 
 Every request and response in this document was captured from production on 2026-12-05 by [`bin/examples.ts`](bin/examples.ts), which you can run yourself.
 
-**Contents:** [What you can rely on](#what-you-can-rely-on) · [Authentication](#authentication) · [Endpoints](#endpoints) · [Issues](#issues) · [Comments](#comments) · [Lists](#lists) · [Namespaces](#namespaces) · [Tokens](#tokens) · [Errors](#errors) · [Limits](#limits) · [Performance](#performance) · [For agents](#for-agents) · [Known limits](#known-limits) · [How it works](#how-it-works) · [Developing](#developing)
+**Contents:** [What you can rely on](#what-you-can-rely-on) · [Authentication](#authentication) · [Endpoints](#endpoints) · [Issues](#issues) · [Comments](#comments) · [Lists](#lists) · [Namespaces](#namespaces) · [Tokens](#tokens) · [Errors](#errors) · [Limits](#limits) · [Reliability](#reliability) · [Performance](#performance) · [For agents](#for-agents) · [Known limits](#known-limits) · [How it works](#how-it-works) · [Developing](#developing)
 
 ## What you can rely on
 
@@ -102,6 +102,7 @@ X-Read-Token: <32 hex>
 - A new issue is always `open` at `revision` 1. `state` is not a create field.
 - The namespace must exist (`404`) and not be archived (`409 archived`).
 - A character is a Unicode code point: an emoji counts as one.
+- An issue's `namespace` is the namespace's name in lower case; `key` keeps the casing you created it with.
 
 Creating the same issue again:
 
@@ -155,7 +156,7 @@ Use a fresh `Idempotency-Key` for each logical write, and re-send the same key w
 |---|---|---|
 | Create an issue or namespace | `200`, the thing as first created | for ever |
 | Add a comment | `200`, the same comment | for ever |
-| Patch | `200`, the issue as it is now; nothing changes | while the key is among the issue's 64 most recent writes |
+| Patch | `200`, the issue as it is now; nothing changes | while the key is among the issue's 64 most recent writes, keyed or not |
 
 A replayed patch changes nothing even when other writes landed in between:
 
@@ -255,7 +256,26 @@ A list is built from an index that each issue updates right after it commits. Tw
 
 `X-Indexed` appears on writes that change something a list shows. A write that does not (a body-only patch, a change to `list_max_age_seconds`) has no `X-Indexed` header.
 
-When `X-Indexed` is `false`, the index did not confirm within about 200 ms. The index never refuses a write, so this is slowness, not rejection. The issue sends its row again the next time anything touches it: one `GET` of the issue is enough. It is most likely on the very first writes to a new namespace.
+When `X-Indexed` is `false`, the index did not confirm within about 200 ms. The index never refuses a write, so this is slowness, not rejection, and the write is normally still on its way: it lands without any action from you. If the index call is lost altogether, the issue sends its row again the next time anything touches it; one `GET` of the issue is enough.
+
+### Read-your-writes, measured
+
+A customer measured this independently on 2026-12-05: 4,999 creates at about 14 per second, each followed at once by a list of the namespace, across 20 new namespaces and several established ones. Half of the lists carried `X-Read-Token`. The service's own traces for that run agree with their figures.
+
+| | Result |
+|---|---|
+| Creates answered `X-Indexed: true` | 99.74% |
+| Lists sent with `X-Read-Token` that missed the new issue | 0 of 2,499 |
+| Lists sent without it that missed the new issue | 3 of 2,500 (visible after 0.3 s, 0.8 s and 5.4 s, with no action by the client) |
+| Creates answered `503` | 1 (the retry with the same `Idempotency-Key` succeeded) |
+
+The service's traces show 14 creates in that run that answered `X-Indexed: false` (the customer counted 13):
+
+- 8 were the first write to a new namespace, whose index was starting.
+- 13 of the index writes completed within 0.4 seconds of the response, most of them before the response had reached the client.
+- 1 completed 4.7 seconds after the request: the index object stalled, the issue's 2-second bound on that call expired, and the write finished late. The next touch of that issue confirmed it.
+
+In short: read `X-Indexed`, send `X-Read-Token`, and a list that follows a write includes it. A client that does neither sees its own write about 999 times in 1,000, and the rest within seconds.
 
 ## Namespaces
 
@@ -374,6 +394,7 @@ the Idempotency-Key header must be 1 to 128 characters
 | 409 | `conflict` | The key exists and was created with another `Idempotency-Key` | `GET` it: it is already there |
 | 409 | `archived` | The namespace is archived | |
 | 412 | `precondition_failed` | `If-Match` is not the current revision | Read again, then retry |
+| 500 | `internal` | A bug in the service. It is recorded | Report it |
 | 503 | `unavailable`, `list_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry with backoff and the same `Idempotency-Key` |
 
 ## Limits
@@ -389,11 +410,19 @@ the Idempotency-Key header must be 1 to 128 characters
 | `assignee`, `creator`, `author` | 128 characters |
 | `per_page` | 100 |
 | Token lifetime | 90 days |
-| Patch replay memory | an issue's 64 most recent keyed writes |
+| Patch replay memory | an issue's 64 most recent writes |
 
 Field lengths are counted in Unicode code points. There is no request rate limit today.
 
 Every response carries `Cache-Control: private, no-cache` (`no-store` when it holds a token): a client may keep a copy and must revalidate it with the `ETag`.
+
+## Reliability
+
+- **A `500` is a bug.** The service is built never to answer one. Each is recorded and fixed. Last 24 hours: 0.
+- **A `503` means a part of the service did not answer within its time bound.** Every internal call has one (5 seconds at most for a write, 10 for a list), so a request never hangs. A `503` on a write does not tell you whether the write happened: retry it with the same `Idempotency-Key` and the answer is exact.
+- **Objective: 99.9% of requests answered without a `503`.** Every `503` counts against it. Last 24 hours, load tests included: 46 of 141,649 requests (99.968%).
+
+[`bin/q.ts`](bin/q.ts) computes these from production traces, together with the design's invariants (a read touches no index shard, a write touches one issue and at most one shard, and so on). It exits non-zero when any of them fails.
 
 ## Performance
 
@@ -421,13 +450,13 @@ A create waits up to about 200 ms for the list index to confirm, which is most o
 
 ## Known limits
 
-Honest edges of the service as it stands. Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
+This is pre-release software: the API can change without notice. Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
 
 - **Revocation is not instant** (up to 60 seconds) and does not reach tokens minted from the revoked one.
-- **A patch retried after 64 later keyed writes** to the same issue is applied as a new change.
+- **A patch retried after 64 later writes** to the same issue is applied as a new change.
 - **`counts.total` is an estimate** and ignores filters.
 - **`labels` filters on one label.** There is no filter for unassigned issues and no text search.
-- **A write the index never confirmed stays unlisted until the issue is next touched** ([#4](https://github.com/ivarvong/issues/issues/4)). `bin/repair.ts` finds and fixes these; it is not yet on a schedule.
+- **A write whose index call is lost stays unlisted until the issue is next touched** ([#4](https://github.com/ivarvong/issues/issues/4)). `bin/repair.ts` finds and fixes these; it is not yet on a schedule.
 - **A namespace's index holds 256 shards of 2 GiB** ([#3](https://github.com/ivarvong/issues/issues/3)).
 
 ## How it works
@@ -467,7 +496,7 @@ bin/ship.sh            # every gate, then deploy, then smoke-test production
 | [`bin/examples.ts`](bin/examples.ts) | Runs this document's examples against the live service and prints the exchanges |
 | [`bin/smoke.ts`](bin/smoke.ts) | End-to-end check of a deployment |
 | [`bin/trace.ts`](bin/trace.ts) | Renders a production trace to a picture |
-| [`bin/q.ts`](bin/q.ts) | Latency and outcome summaries from telemetry |
+| [`bin/q.ts`](bin/q.ts) | Checks the invariants and the availability objective against production traces |
 | [`bin/audit.ts`](bin/audit.ts), [`bin/repair.ts`](bin/repair.ts) | Compare the index with the issues, and re-list anything missing |
 
 Telemetry is Workers Observability traces plus one wide event per write to a Cloudflare Pipeline. Neither carries tokens, titles or bodies.
