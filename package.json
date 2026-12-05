@@ -13,6 +13,7 @@
     "check": "npm run typecheck && npm run lint && npm run test",
     "dev": "cf dev --port 8787",
     "smoke": "node --env-file=.env bin/smoke.ts",
+    "paths": "node --env-file=.env bin/paths.ts",
     "ship": "bin/ship.sh"
   },
   "devDependencies": {

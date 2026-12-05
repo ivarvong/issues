@@ -63,7 +63,9 @@ const claimsOf = async (env: Cloudflare.Env, token: string, hash: string, now: n
 };
 
 export const authenticate = async (ctx: ExecutionContext, env: Cloudflare.Env, header: Option<string>, now: number): Promise<Authn> => {
-  const token = andThen(header, (h) => (h.startsWith("Bearer ") ? some(h.slice(7).trim()) : none));
+  // RFC 6750: the credential arrives in the Authorization header with the Bearer scheme, and nowhere else
+  // (no query parameter, no body field, no cookie, no custom header). The scheme name is case-insensitive.
+  const token = andThen(header, (h) => (/^bearer /i.test(h) ? some(h.slice(7).trim()) : none));
   const hash = token.t === "some" ? await sha256Hex(token.value) : "";
   const magic = token.t === "some" && isMagic(env, hash);
   const claims = token.t === "some" && !magic ? await claimsOf(env, token.value, hash, now) : none;

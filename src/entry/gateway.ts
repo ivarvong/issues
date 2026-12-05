@@ -496,13 +496,13 @@ const mintToken = async (env: Cloudflare.Env, request: Request, principal: Princ
     : minted.value.t === "err"
       ? minted.value.error === "invalid"
         ? refuse(400, "invalid_request", "invalid scope, actions, account or lifetime")
-        : refuse(403, "forbidden", "a token cannot mint more than it holds")
+        : insufficient("a token cannot mint more than it holds")
       : token.t === "none"
         ? refuse(503, "unavailable", "signing key unavailable")
         : jsonOk(
             201,
             { token: token.value, tid: minted.value.value.tid, acc: minted.value.value.acc, scope: minted.value.value.scope, act: minted.value.value.act, exp: minted.value.value.exp },
-            {},
+            { "cache-control": "no-store" }, // a response that carries a credential is never stored
             "ok",
             [],
             { "minted.tid": minted.value.value.tid, "minted.acc": minted.value.value.acc, "minted.scope": minted.value.value.scope },
@@ -655,6 +655,12 @@ const audit = async (c: Call, ns: Ns): Promise<Answer> => {
       : { status: 200, body: some(JSON.stringify(body)), headers: { "content-type": "application/json" }, outcome: "ok", touched: [], attrs: {} };
 };
 
+// RFC 6750 section 3: a refused request says how to authenticate. 401 names the Bearer scheme (with
+// error="invalid_token" when a credential was sent and not accepted); 403 says error="insufficient_scope".
+const REALM = 'Bearer realm="issues"';
+const challenge = (a: Answer, value: string): Answer => ({ ...a, headers: { ...a.headers, "www-authenticate": value } });
+const insufficient = (message: string): Answer => challenge(refuse(403, "forbidden", message), `${REALM}, error="insufficient_scope"`);
+
 type Known = Exclude<Route, { t: "invalid_name" | "unknown" }>;
 
 const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Known, ok: Extract<Authn, { t: "ok" }>, now: number): Promise<Handled> => {
@@ -666,12 +672,12 @@ const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Kn
       // A magic token mints. It has no account, so it does nothing else.
       return r.t === "token_mint"
         ? { answer: await mintToken(env, request, principal, now), attrs: base }
-        : { answer: refuse(403, "forbidden", "a magic token only mints tokens"), attrs: base };
+        : { answer: insufficient("a magic token only mints tokens"), attrs: base };
     case "token": {
       const attrs: Attrs = { ...base, acc: principal.acc, "token.tid": principal.claims.tid, ...(n.resource.t === "account" ? {} : { ns: n.resource.ns }) };
       const c: Call = { ctx, env, request, url: new URL(request.url), now, acc: principal.acc, tid: principal.claims.tid, touched: ok.touched };
       return !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
-        ? { answer: refuse(403, "forbidden", "the token does not allow this"), attrs }
+        ? { answer: insufficient("the token does not allow this"), attrs }
         : r.t === "token_mint"
           ? { answer: await mintToken(env, request, principal, now), attrs }
           : { answer: withAuth(await serve(c, r), c.touched), attrs };
@@ -683,7 +689,16 @@ const authenticated = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r:
   const authn = await authenticate(ctx, env, option(request.headers.get("authorization")), now);
   switch (authn.t) {
     case "denied":
-      return { answer: refuse(authn.status, authn.code, "the token was not accepted", authn.touched), attrs: { op: need(r).op } };
+      return {
+        answer:
+          authn.status === 401
+            ? challenge(
+                refuse(401, authn.code, "send a valid token as Authorization: Bearer <token>", authn.touched),
+                request.headers.has("authorization") ? `${REALM}, error="invalid_token"` : REALM,
+              )
+            : refuse(authn.status, authn.code, "the token could not be checked", authn.touched),
+        attrs: { op: need(r).op },
+      };
     case "ok":
       return authorized(ctx, env, request, r, authn, now);
   }
