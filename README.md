@@ -26,8 +26,8 @@ This is pre-release software: the API can change without notice. The examples be
 ## What you can rely on
 
 1. **You choose the key, and the key is the identity.** `PUT .../issues/{key}` creates the issue with that key. There are no sequence numbers. Without a natural key, `POST .../issues` generates a UUID.
-2. **Every write is safe to retry.** Send an `Idempotency-Key` header and re-send it on a retry: the write happens once.
-3. **One issue is always read current.** A `GET` of an issue returns the latest committed revision. Lists are derived and can trail a write for a moment; you can ask for a list that includes your own write.
+2. **Every write is safe to retry.** Send an `Idempotency-Key` header and re-send it on a retry: the write happens once. A key re-used for a different request is refused, never guessed at.
+3. **One issue is always read current.** A `GET` of an issue returns the latest committed revision. Lists are derived and can trail a write for a moment; you can ask for a list that includes your own write, and every write reaches the lists without your help.
 4. **Nothing is silently ignored.** An unknown field, an unknown query parameter, an invalid value, or a body where none belongs is a `400` that names the problem.
 5. **Nothing is deleted.** Issues are closed and namespaces are archived. Only comments can be removed.
 6. **Overload slows lists, never writes.** A write commits in the issue itself. If the list index is slow, the write still succeeds and tells you it is not listed yet.
@@ -88,10 +88,10 @@ Use a fresh key (1 to 128 characters, a UUID is ideal) for each logical write, a
 |---|---|---|
 | Create an issue or namespace | `200` and the thing as it is now. Nothing is created or changed | for ever |
 | Add a comment | `200` and that comment as it is now. If the comment has since been removed: `409`, and nothing is added | for ever |
-| Patch an issue or namespace | `200` and the thing as it is now. Nothing changes | for the 64 writes that follow it on that issue or namespace |
+| Patch an issue or namespace | `200` and the thing as it is now. Nothing changes | for 24 hours (and at most its 1,024 most recent patches) |
 
 - A key belongs to the thing it was sent to. The same key on two issues is two writes.
-- A retry is recognised by its key alone. The retried body is not compared with the first, and is not applied.
+- A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request.
 - A retry of a write that succeeded is answered the same way after the namespace is archived.
 - A replayed patch changes nothing even when other writes landed in between:
 
@@ -117,9 +117,9 @@ A list is built from an index that each issue updates right after it commits. A 
 
 **If `X-Indexed` was `true` and you send the read token, the list includes that write.**
 
-- `X-Indexed` is on every write that changes something a list shows: creates, patches to listed fields, adding or removing a comment, and archiving. A write that changes nothing listed (a body-only patch, a comment edit, `list_max_age_seconds`) has no `X-Indexed`.
+- `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item, and has no `X-Indexed`.
 - Issue and comment writes apply to the namespace's issue list. Namespace writes apply to `GET /v1/namespaces`.
-- `X-Indexed: false` means the index did not confirm within about 200 ms. The index never refuses a write, so this is slowness, and the write is normally still on its way: in a customer's run of 4,999 creates, 13 answered `false` and every one was listed within seconds with no action by the client. If the index call is lost altogether, the issue sends its row again the next time anything touches it, so one `GET` of the issue is enough.
+- `X-Indexed: false` means the index did not confirm within about 200 ms. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 3 seconds, then at doubling intervals for up to an hour. You do not need to do anything.
 - The read token is a freshness hint, not a credential. It grants nothing.
 
 ## Issues
@@ -286,7 +286,7 @@ X-Read-Token: <32 hex>
 | `list_max_age_seconds` | 0 to 300, default 0 | Lists of this namespace's issues may be served from cache for this long |
 
 - **List freshness is yours to choose.** At 0, every list is revalidated against the index. At N, a list can be up to N seconds old, and up to 2 × N while a fresh copy is being fetched: at 30, at most 60 seconds. A list sent with `X-Read-Token` is always computed fresh, whatever the setting.
-- Both settings take up to about 60 seconds to apply everywhere. A new namespace is usable at once from the connection that created it, and within about 5 seconds everywhere.
+- Both settings apply everywhere within about 10 seconds. A new namespace is usable at once from the connection that created it, and within about 5 seconds everywhere.
 - If the service cannot read a namespace's settings, it serves that namespace's lists with a 60-second lifetime until it can.
 
 `GET /v1/namespaces` lists them:
@@ -302,7 +302,7 @@ Link: <https://issues.ivar.workers.dev/v1/namespaces?per_page=1&after=67e7e14c.W
  "counts":{}}
 ```
 
-It takes `state` (`active`, `archived`, `all`; default `all`), `creator`, `since`, `sort`, `direction`, `per_page` and `after`, with the same meaning and paging as an issue list. An item does not carry `list_max_age_seconds`, and a change to that setting alone does not show in an item's `revision` or `updated_at`: read the namespace for those.
+It takes `state` (`active`, `archived`, `all`; default `all`), `creator`, `since`, `sort`, `direction`, `per_page` and `after`, with the same meaning and paging as an issue list. An item does not carry `list_max_age_seconds`: read the namespace for that.
 
 ## Tokens
 
@@ -360,8 +360,8 @@ POST /v1/tokens/revoke   {"before":1796490000}                      every token 
 ```
 
 - The answer is the account's revocation state after the call: the `before` mark in force, and how many single tokens are revoked. It does not say whether the `tid` named a real token.
-- **A revocation takes up to 60 seconds to reach every part of the service.** Within that minute the token may be refused on one request and accepted on the next. Count a token as dead 60 seconds after the call.
-- **Revoking a token does not revoke the tokens minted from it.** To cut off a whole family, use `before`.
+- **A revocation is in force everywhere within about 10 seconds.** Until then the token may be refused on one request and accepted on the next.
+- **Revoking a token revokes every token minted from it,** and from those, at any depth. A token can be at most 8 generations from an operator-minted one.
 
 ## Errors
 
@@ -394,6 +394,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 405 | `method_not_allowed` | The path exists, under the methods in `Allow` | |
 | 409 | `conflict` | The key exists and was created with another `Idempotency-Key`; or a comment add is retried after its comment was removed | It already happened: `GET` it |
 | 409 | `archived` | The namespace is archived | |
+| 422 | `key_reused` | This `Idempotency-Key` was already used here with a different body | Use a new key for a new write |
 | 412 | `precondition_failed` | `If-Match` is not the current revision | Read again, then retry |
 | 500 | `internal` | A bug in the service. It is recorded | Report it |
 | 503 | `unavailable`, `list_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry with backoff and the same `Idempotency-Key` |
@@ -411,7 +412,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | `assignee`, `creator`, `author` | 128 characters |
 | `per_page` | 100 |
 | Token lifetime | 90 days |
-| Patch replay memory | the 64 writes that follow a patch |
+| Patch replay memory | 24 hours, at most 1,024 patches per issue |
 
 There is no request rate limit today.
 
@@ -440,13 +441,10 @@ Current figures, the measurement method and the design are in [docs/internals.md
 
 Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
 
-- **Revocation is not instant** (up to 60 seconds) and does not reach tokens minted from the revoked one.
-- **A patch retried after 64 later writes** to the same issue is applied as a new change.
-- **A retry with a different body is not detected.** It is answered as a replay and the new body is not applied.
-- **A body-only patch does not update the issue's list item.** Its `revision` and `updated_at` in lists, and `since` and `sort=updated`, catch up on the issue's next listed change.
+- **Revocation and archiving are not instant:** up to about 10 seconds.
+- **A patch retried more than 24 hours later** is applied as a new change.
 - **`counts.total` is an estimate** and ignores filters.
 - **`labels` filters on one label.** There is no filter for unassigned issues and no text search.
-- **A write whose index call is lost stays unlisted until the issue is next touched** ([#4](https://github.com/ivarvong/issues/issues/4)).
 - **A namespace's list index holds 512 GiB** ([#3](https://github.com/ivarvong/issues/issues/3)). At the roughly 0.5 KB per issue measured so far, that is on the order of a billion issues.
 
 ---

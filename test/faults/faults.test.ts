@@ -1,0 +1,176 @@
+// Fault injection. Every call that leaves an object goes through `door.pass` (src/rpc.ts), named by what
+// it is. Each test here runs the same requests three ways:
+//   control   no fault: the normal answer (the positive control)
+//   fault     one named call fails: the degraded answer the design promises, and nothing worse
+//   recovery  the fault is gone: the system heals by itself (a retry timer, or the client's retry)
+// A fault is one of two things, because they are different failures:
+//   drop        the call is never sent        (the callee did nothing)
+//   lose_reply  the call runs, its answer is lost (the callee did everything; the caller cannot know)
+import { evictDurableObject, runDurableObjectAlarm } from "cloudflare:test";
+import { exports } from "cloudflare:workers";
+import { afterEach, expect, test, vi } from "vitest";
+import { array, object, str } from "../../src/core/decode.ts";
+import * as names from "../../src/core/names.ts";
+import type { Option } from "../../src/core/option.ts";
+import { andThen, getOr, map, match } from "../../src/core/option.ts";
+import type { Site } from "../../src/rpc.ts";
+import { door } from "../../src/rpc.ts";
+import { errorCode, get, header, idem, mint, read, send, world } from "../support/client.ts";
+import type { Got } from "../support/client.ts";
+
+type Kind = "drop" | "lose_reply";
+const pass = door.pass;
+const inject = (site: Site, kind: Kind): void => {
+  vi.spyOn(door, "pass").mockImplementation((at, work) =>
+    at !== site ? pass(at, work) : kind === "drop" ? Promise.reject(new Error("injected: dropped")) : work().then(() => Promise.reject(new Error("injected: reply lost"))),
+  );
+};
+const heal = (): void => {
+  vi.restoreAllMocks();
+};
+afterEach(heal);
+
+const keys = (got: Got): readonly string[] => getOr(map(read(got, object({ items: array(object({ key: str })) })), (b) => b.items.map((i) => i.key)), []);
+const fresh = (write: Got): Readonly<Record<string, string>> => ({ "x-read-token": header(write, "x-read-token") });
+const listed = async (w: Readonly<{ token: string; ns: string }>, after: Got): Promise<readonly string[]> => keys(await get(w.token, `${w.ns}/issues?state=all`, fresh(after)));
+// Fire the issue's retry timer now, as the runtime would when it comes due. true: a timer was armed.
+const stubOf = (ns: string, key: string): Option<DurableObjectStub> =>
+  andThen(names.acc("acme"), (a) => andThen(names.ns(ns), (n) => map(names.key(key), (k) => exports.IssueDO.getByName(names.issueName(a, n, k)))));
+const alarm = (ns: string, key: string): Promise<boolean> =>
+  match(stubOf(ns, key), { some: (stub) => runDurableObjectAlarm(stub), none: () => Promise.resolve(false) });
+const settle = (): Promise<void> => new Promise((done) => setTimeout(done, 50));
+
+test("control: with no fault a create is indexed, listed, and its timer is cancelled", async () => {
+  const w = await world("f-control");
+  const made = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  expect([made.status, header(made, "x-indexed")]).toEqual([201, "true"]);
+  expect(await listed(w, made)).toEqual(["a"]);
+  expect(await alarm(w.name, "a")).toBe(false);
+});
+
+test("index write dropped: the write succeeds unlisted, and the retry timer lists it with no client", async () => {
+  const w = await world("f-put-drop");
+  inject("shard.put", "drop");
+  const made = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  // fault: committed and readable, honestly reported as not listed, and in fact not listed
+  expect([made.status, header(made, "x-indexed")]).toEqual([201, "false"]);
+  expect((await get(w.token, `${w.ns}/issues/a`)).status).toBe(200);
+  expect(await listed(w, made)).toEqual([]);
+  // the fault persists: the timer fires, the put fails again, and the timer is armed again
+  expect(await alarm(w.name, "a")).toBe(true);
+  await settle();
+  expect(await listed(w, made)).toEqual([]);
+  // recovery: the next firing gets through
+  heal();
+  expect(await alarm(w.name, "a")).toBe(true);
+  await settle();
+  expect(await listed(w, made)).toEqual(["a"]);
+  expect(await alarm(w.name, "a")).toBe(false);
+});
+
+test("the issue's object is evicted with its index write unconfirmed: the timer is durable and still lists it", async () => {
+  const w = await world("f-evict");
+  inject("shard.put", "drop");
+  const made = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  expect(header(made, "x-indexed")).toBe("false");
+  heal();
+  // everything the object held in memory is gone; what it stored, and its timer, are not
+  await match(stubOf(w.name, "a"), { some: (stub) => evictDurableObject(stub), none: () => Promise.resolve() });
+  expect(await listed(w, made)).toEqual([]);
+  expect(await alarm(w.name, "a")).toBe(true);
+  await settle();
+  expect(await listed(w, made)).toEqual(["a"]);
+});
+
+test("index answer lost: the row is listed although the issue could not know, and the timer settles it", async () => {
+  const w = await world("f-put-lost");
+  inject("shard.put", "lose_reply");
+  const made = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  expect([made.status, header(made, "x-indexed")]).toEqual([201, "false"]);
+  expect(await listed(w, made)).toEqual(["a"]);
+  heal();
+  // recovery: the retry is answered "already have it", which the issue takes as confirmed
+  expect(await alarm(w.name, "a")).toBe(true);
+  await settle();
+  expect(await alarm(w.name, "a")).toBe(false);
+  expect(header(await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p")), "x-indexed")).toBe("true");
+});
+
+test("a body-only edit that cannot reach the index is retried like any other change", async () => {
+  const w = await world("f-body");
+  const made = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  inject("shard.put", "drop");
+  const edited = await send(w.token, "PATCH", `${w.ns}/issues/a`, { body: "new" }, idem("p"));
+  expect([edited.status, header(edited, "x-indexed")]).toEqual([200, "false"]);
+  heal();
+  expect(await alarm(w.name, "a")).toBe(true);
+  await settle();
+  const revision = object({ items: array(object({ revision: (u) => (Number.isInteger(u) ? { t: "some", value: Number(u) } : { t: "none" }) })) });
+  expect(getOr(map(read(await get(w.token, `${w.ns}/issues?state=all`, fresh(made)), revision), (b) => b.items.map((i) => i.revision)), [])).toEqual([2]);
+});
+
+test("issue unreachable: 503 and nothing happened; the same key then creates it", async () => {
+  const w = await world("f-entity-drop");
+  inject("entity", "drop");
+  const failed = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  expect([failed.status, errorCode(failed)]).toEqual([503, "unavailable"]);
+  heal();
+  expect((await get(w.token, `${w.ns}/issues/a`)).status).toBe(404);
+  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"))).status).toBe(201);
+});
+
+test("issue's answer lost: 503 although it happened; the same key returns it, once", async () => {
+  const w = await world("f-entity-lost");
+  inject("entity", "lose_reply");
+  const failed = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  expect(failed.status).toBe(503);
+  heal();
+  const retried = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  expect([retried.status, header(retried, "etag")]).toEqual([200, '"1"']);
+  // the same for a patch: applied once, however many times it is sent
+  inject("entity", "lose_reply");
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"))).status).toBe(503);
+  heal();
+  const patched = await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"));
+  expect([patched.status, header(patched, "etag")]).toEqual([200, '"2"']);
+  // and for a comment
+  inject("entity", "lose_reply");
+  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "c" }, idem("c"))).status).toBe(503);
+  heal();
+  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "c" }, idem("c"))).status).toBe(200);
+  expect(getOr(map(read(await get(w.token, `${w.ns}/issues/a/comments`), object({ items: array(object({ body: str })) })), (b) => b.items.length), 0)).toBe(1);
+});
+
+test("a shard unreadable: the list is refused whole, never partial", async () => {
+  const w = await world("f-read");
+  const made = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  inject("shard.read", "drop");
+  const refused = await get(w.token, `${w.ns}/issues?state=all`, fresh(made));
+  expect([refused.status, errorCode(refused)]).toEqual([503, "list_unavailable"]);
+  heal();
+  expect(await listed(w, await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p")))).toEqual(["a"]);
+});
+
+test("config unreadable: an unknown namespace takes no writes and an unknown account is refused (fail closed)", async () => {
+  const w = await world("f-config");
+  const stranger = await mint("f-config-stranger");
+  inject("config", "drop");
+  // a namespace this isolate has never read: its state is unknown, so the write is refused, not guessed
+  const unknown = await send(w.token, "PUT", "/v1/namespaces/f-config-never/issues/a", { title: "a" }, idem("a"));
+  expect([unknown.status, errorCode(unknown)]).toEqual([503, "unavailable"]);
+  // an account whose revocations were never read: the token cannot be checked, so it is refused
+  const denied = await get(stranger, "/v1/namespaces/x");
+  expect([denied.status, errorCode(denied)]).toEqual([503, "revocations_unavailable"]);
+  // a namespace read moments ago keeps working from memory
+  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"))).status).toBe(201);
+  heal();
+  expect((await get(stranger, "/v1/namespaces/x")).status).toBe(404);
+});
+
+test("event stream down: writes are unaffected", async () => {
+  const w = await world("f-stream");
+  inject("stream.send", "drop");
+  const made = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  expect([made.status, header(made, "x-indexed")]).toEqual([201, "true"]);
+  expect(await listed(w, made)).toEqual(["a"]);
+});

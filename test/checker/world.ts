@@ -53,7 +53,8 @@ export type Scenario = Readonly<{
 
 type Budget = Readonly<{ lose: number; crash: number; lists: number }>;
 
-type Cell = Readonly<{ state: E.State; durable: E.Entity }>;
+// `alarm`: the retry timer is armed. Durable: it survives a crash.
+type Cell = Readonly<{ state: E.State; durable: E.Entity; alarm: boolean }>;
 type ShardModel = Readonly<{ shard: S.Shard; rows: Readonly<Record<string, Row>> }>;
 
 type Wire =
@@ -99,7 +100,7 @@ const freshWorld = (sc: Scenario): World => ({
 });
 
 const cellOf = (w: World, id: string): Cell =>
-  getOr(lookup(w.entities, id), { state: E.recover(E.absent), durable: E.absent });
+  getOr(lookup(w.entities, id), { state: E.recover(E.absent), durable: E.absent, alarm: false });
 const shardOf = (w: World, name: string): ShardModel =>
   getOr(lookup(w.shards, name), { shard: S.initial(9), rows: {} });
 // Records are kept in key order so equal worlds serialize equally, whatever order they were built in.
@@ -114,9 +115,11 @@ const flag = (w: World, bad: boolean, message: string): World =>
 type Told = Readonly<{ world: World; reply: E.Reply }>;
 
 const tell = (w: World, core: Core, id: string, msg: E.Msg): Told => {
-  const cell = cellOf(w, id);
+  // A firing timer is spent: it stays unarmed unless this step arms it again.
+  const cell: Cell = { ...cellOf(w, id), ...(msg.t === "alarm" ? { alarm: false } : {}) };
   const step = core.entityStep(cell.state, msg, { now: w.clock });
   const durable = step.effects.reduce<E.Entity>((d, e) => (e.t === "store" ? e.live : d), cell.durable);
+  const alarm = step.effects.reduce<boolean>((a, e) => (e.t === "retry_at" ? true : e.t === "retry_cancel" ? false : a), cell.alarm);
   const firstCall = step.effects.findIndex((e) => e.t === "call_shard");
   const lastStore = step.effects.findLastIndex((e) => e.t === "store" || e.t === "store_identity");
   const calls: readonly Wire[] = step.effects.flatMap((e): readonly Wire[] =>
@@ -124,7 +127,7 @@ const tell = (w: World, core: Core, id: string, msg: E.Msg): Told => {
   );
   const next: World = {
     ...w,
-    entities: sorted({ ...w.entities, [id]: { state: step.state, durable } }),
+    entities: sorted({ ...w.entities, [id]: { state: step.state, durable, alarm } }),
     wire: [...w.wire, ...calls],
   };
   const identityChanged =
@@ -156,16 +159,16 @@ const msgOf = (w: World, op: Op, shards: readonly string[]): E.Msg => {
       return {
         t: "create",
         address_ok: true,
-        identity: { acc: "acme", ns: "main", id: op.id, display: op.id.toUpperCase(), create_token: op.token, creator: "u" },
+        identity: { acc: "acme", ns: "main", id: op.id, display: op.id.toUpperCase(), create_token: op.token, create_hash: "", creator: "u" },
         data: { t: "issue", title: "t", body: "", state: "open", labels: [], assignee: none, comment_count: 0, next_comment_seq: 1 },
         shards,
       };
     case "retitle":
-      return { t: "patch", op: `op${w.clock}`, seen: false, if_revision: none, change: { ...unchanged, title: some(op.title) }, shards };
+      return { t: "patch", op: `op${w.clock}`, hash: "", seen: false, if_revision: none, change: { ...unchanged, title: some(op.title) }, shards };
     case "rebody":
-      return { t: "patch", op: `op${w.clock}`, seen: false, if_revision: none, change: { ...unchanged, body: some(`b${w.clock}`) }, shards };
+      return { t: "patch", op: `op${w.clock}`, hash: "", seen: false, if_revision: none, change: { ...unchanged, body: some(`b${w.clock}`) }, shards };
     case "comment":
-      return { t: "comment_add", op: `op${w.clock}`, author: "u", body: "c", replay: none };
+      return { t: "comment_add", op: `op${w.clock}`, hash: "", author: "u", body: "c", replay: none };
   }
 };
 
@@ -448,6 +451,12 @@ export const events = (w: World, core: Core, sc: Scenario): readonly Event[] => 
         ]
       : [],
   ),
+  // A retry timer fires on an entity that is behind and idle.
+  ...Object.entries(w.entities).flatMap(([id, cell]): readonly Event[] =>
+    cell.alarm && cell.state.activity.t === "idle" && cell.durable.t === "live" && cell.durable.sync.indexed_revision < cell.durable.sync.revision
+      ? [{ label: `alarm ${id}`, world: tell(w, core, id, { t: "alarm" }).world }]
+      : [],
+  ),
   // A lister starts, holding either pool record.
   ...(w.budget.lists > 0
     ? distinct(sc.list_views, (v) => recordOf(w, v)).map((view): Event => {
@@ -523,8 +532,9 @@ const drain = (w: World, core: Core, sc: Scenario, fuel: number): World =>
   w.wire.length === 0 || fuel === 0 ? w : drain(deliver(w, core, sc, 0), core, sc, fuel - 1);
 
 const nudge = (w: World, core: Core, sc: Scenario): World => {
-  const poked = Object.keys(w.entities).reduce<World>(
-    (acc, id) => tell(acc, core, id, { t: "get" }).world,
+  // No client returns: the only thing that moves an entity now is its own retry timer.
+  const poked = Object.entries(w.entities).reduce<World>(
+    (acc, [id, cell]) => (cell.alarm ? tell(acc, core, id, { t: "alarm" }).world : acc),
     { ...w, wire: [...w.wire, { t: "config", msg: { t: "get" } }] },
   );
   return drain(poked, core, sc, 500);

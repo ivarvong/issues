@@ -20,7 +20,7 @@ Build an issue tracker API on Cloudflare Workers and Durable Objects in which ev
 - Deleting issues or namespaces. Issues close. Namespaces archive.
 - Sequential issue numbers, cross-namespace lists, search, labels as entities.
 - Cold storage and compaction. The rules for it are recorded so nothing built now blocks it.
-- Durable Object alarms, Queues, KV, D1 and any non-Cloudflare service.
+- Queues, KV, D1 and any non-Cloudflare service.
 
 ### Phases
 
@@ -86,7 +86,7 @@ Every change must keep these. If a task seems to require breaking one, stop and 
 8. **Nothing moves when a pool grows.**
 9. **Lists read every writable shard.** A shard accepts new rows only after every existing shard has acknowledged the pool version that lists it.
 10. **Stale is stated.** Every cached response has a written staleness bound, and its headers are derived from that bound.
-11. **No alarms.** Repair is driven by later requests and by cron-triggered Workers.
+11. **One alarm, for one purpose.** An entity arms a Durable Object alarm when a row leaves for its shard and cancels it when the shard confirms. If the confirmation never comes, the alarm sends the row again, at waits that double with the age of the change, for at most an hour. Nothing else uses alarms. (Until 2026-12-05 this rule was "no alarms", and a lost put stayed unlisted until a request happened to touch the entity. Only the entity knows its row was never confirmed, so only the entity can repair it.)
 12. **Immutable or mutable, never both.** R2 objects and `newUniqueId` objects are write-once and may be cached forever. Anything that changes lives in an `idFromName` object.
 13. **The ledger is the contract.** An operation may touch only what the touch ledger allows, and tests enforce it.
 14. **Cloudflare only.** Workers, Durable Objects, Workers Cache, R2 and Workers Observability.
@@ -118,7 +118,7 @@ Each of these looks reasonable and breaks a rule. Do not introduce any of them, 
 | Send index writes from the Worker in `waitUntil` | Nothing durable records that the write is owed | The entity tracks `indexed_revision` and retries |
 | Decide which write wins by timestamp | Clocks differ between objects | Compare revisions |
 | Keep several versions of a row across shards and deduplicate on read | Filters, paging and counts each see only one version and return wrong results | One home shard. Duplicates exist only during a re-home |
-| Use alarms, or timers that must fire for correctness | Ruled out, and it hides work from the request that caused it | Repair on the next request to the object |
+| Use alarms for anything but the index retry | It hides work from the request that caused it | The one exception is rule 11 |
 | Put decision logic in a Durable Object class, or read the clock or random numbers in `core` | The checker cannot explore it and tests cannot replay it | Pure transition functions with `now` and random values passed in |
 
 ### Pools and lists
@@ -798,7 +798,7 @@ wrangler.jsonc
 - **Storage:** SQLite through `ctx.storage.sql`, with schemas created on the first successful create, never in the constructor and never on a read. Use `new_sqlite_classes` migrations.
 - **RPC only** between Workers and Durable Objects. No `fetch` to a Durable Object.
 - **Every method returns `outcome` and `touched`.** No free-text errors across a boundary.
-- **No alarms**, no `setTimeout` used for correctness, and no work that must outlive its request to be correct.
+- No alarm other than the entity's index retry (rule 11), no `setTimeout` used for correctness.
 - **Tests:** Vitest with `@cloudflare/vitest-pool-workers` for `ledger` and `api`. Plain Vitest for `core` and `checker`.
 
 ### Wrangler configuration

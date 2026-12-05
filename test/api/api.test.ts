@@ -2,10 +2,9 @@
 import { expect, test } from "vitest";
 import { array, int, json, object, str } from "../../src/core/decode.ts";
 import { getOr, map, none, some } from "../../src/core/option.ts";
-import { call, errorCode, get, header, mint, narrow, read, send, world } from "../support/client.ts";
+import { call, errorCode, get, header, idem, mint, narrow, read, send, world } from "../support/client.ts";
 
 const issue = object({ key: str, title: str, body: str, state: str, revision: int, comment_count: int });
-const idem = (key: string): Readonly<Record<string, string>> => ({ "idempotency-key": key });
 
 test("namespace create is idempotent per key; issues need an existing namespace", async () => {
   const w = await world("api-ns");
@@ -169,11 +168,11 @@ test("an unknown parameter or field is refused by name; a bad field names itself
   expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, getOr(json('{"body":null}'), {}))).status).toBe(400);
   expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { title: "t" }, { "idempotency-key": "k".repeat(129) })).status).toBe(400);
   expect((await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { title: "t" }, { "if-match": "*" })).status).toBe(200);
-  // null clears the assignee; a body-only patch changes nothing listed, so it carries no X-Indexed.
+  // null clears the assignee; a body-only patch sends its row like any other change.
   await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { assignee: "sam" });
   const cleared = await send(w.token, "PATCH", `${w.ns}/issues/emoji`, getOr(json('{"assignee":null}'), {}));
   expect(JSON.stringify(cleared.body).includes('"assignee":null')).toBe(true);
-  expect(header(await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { body: "b" }), "x-indexed")).toBe("");
+  expect(header(await send(w.token, "PATCH", `${w.ns}/issues/emoji`, { body: "b" }), "x-indexed")).toBe("true");
 });
 
 test("equal list ETags mean equal bodies; a cursor belongs to its query", async () => {
@@ -274,4 +273,43 @@ test("bodies where none belong, array bodies and namespace-list filters are refu
   expect(message(await get(w.token, `${w.ns}/issues/nope`))).toBe("no such issue in this namespace");
   expect(message(await get(w.token, "/v1/namespaces/api-shape-none/issues"))).toBe("no such namespace");
   expect(message(await get(w.token, `${w.ns}?x=1`)).includes("takes no parameters")).toBe(true);
+});
+
+// ---- correctness changes of 2026-12-05 (evening) ----
+
+test("an Idempotency-Key used again with a different request is refused, not replayed", async () => {
+  const w = await world("api-reuse");
+  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("k"))).status).toBe(201);
+  expect((await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("k"))).status).toBe(200);
+  const create = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "other" }, idem("k"));
+  expect([create.status, errorCode(create)]).toEqual([422, "key_reused"]);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "b" }, idem("p"))).status).toBe(200);
+  expect((await send(w.token, "PATCH", `${w.ns}/issues/a`, { title: "c" }, idem("p"))).status).toBe(422);
+  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "x" }, idem("c"))).status).toBe(201);
+  expect((await send(w.token, "POST", `${w.ns}/issues/a/comments`, { body: "y" }, idem("c"))).status).toBe(422);
+  // nothing was applied by the refused requests
+  expect(JSON.stringify((await get(w.token, `${w.ns}/issues/a`)).body).includes('"title":"b"')).toBe(true);
+});
+
+test("a body-only edit shows in lists: revision, updated_at and since", async () => {
+  const w = await world("api-bodylist");
+  await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  const edited = await send(w.token, "PATCH", `${w.ns}/issues/a`, { body: "new" }, idem("p"));
+  const item = object({ items: array(object({ revision: int, updated_at: str })) });
+  const row = getOr(map(read(await get(w.token, `${w.ns}/issues`, { "x-read-token": header(edited, "x-read-token") }), item), (b) => b.items), []);
+  expect(row.map((r) => r.revision)).toEqual([2]);
+  expect(JSON.stringify(edited.body).includes(getOr(map(some(row), (r) => r.map((x) => x.updated_at).join("")), "-"))).toBe(true);
+});
+
+test("revoking a token revokes every token minted from it", async () => {
+  const w = await world("api-cascade");
+  const parent = object({ token: str, tid: str, exp: int });
+  const made = getOr(read(await send(w.token, "POST", "/v1/tokens", { scope: "*", act: ["read", "mint"], ttl_seconds: 300 }), parent), { token: "", tid: "", exp: 0 });
+  const child = await narrow(made.token, "api-cascade", ["read", "mint"]);
+  const grandchild = await narrow(child, "api-cascade", ["read"]);
+  expect((await get(grandchild, w.ns)).status).toBe(200);
+  expect((await send(w.token, "POST", "/v1/tokens/revoke", { tid: made.tid, exp: made.exp })).status).toBe(200);
+  expect([(await get(made.token, w.ns)).status, (await get(child, w.ns)).status, (await get(grandchild, w.ns)).status]).toEqual([401, 401, 401]);
+  expect((await get(w.token, w.ns)).status).toBe(200);
 });

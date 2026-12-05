@@ -1,7 +1,7 @@
 // Stateless signed bearer tokens: parse, check, authorize, mint. The MAC itself is computed by the shell
 // (it needs WebCrypto); everything decided about a token is decided here.
 //
-//   iss_v1.{kid}.{claims}.{mac}    mac = HMAC-SHA256 over "iss_v1.{kid}.{claims}"
+//   iss_v2.{kid}.{claims}.{mac}    mac = HMAC-SHA256 over "iss_v2.{kid}.{claims}"
 
 import { array, b64url, int, json, object, oneOf, str, unb64url } from "./decode.ts";
 import type { Decoder } from "./decode.ts";
@@ -16,6 +16,7 @@ export type Action = (typeof ACTIONS)[number];
 
 export type Claims = Readonly<{
   tid: string; // token id, a v4 UUID
+  anc: readonly string[]; // the ids of the tokens it descends from, oldest first: revoking any of them revokes it
   acc: string;
   scope: string; // "*", "{ns}" or "{ns}/{key}", normalized
   act: readonly Action[];
@@ -24,7 +25,8 @@ export type Claims = Readonly<{
 }>;
 
 export const MAX_TTL_S = 90 * 24 * 60 * 60;
-export const PREFIX = "iss_v1";
+export const MAX_DEPTH = 8; // how many generations a token can be minted from another
+export const PREFIX = "iss_v2";
 
 const validScope = (scope: string): boolean => {
   const parts = scope.split("/");
@@ -36,11 +38,11 @@ const validScope = (scope: string): boolean => {
   );
 };
 
-const claimsShape: Decoder<Claims> = object({ tid: str, acc: str, scope: str, act: array(oneOf(ACTIONS)), iat: int, exp: int });
+const claimsShape: Decoder<Claims> = object({ tid: str, anc: array(str), acc: str, scope: str, act: array(oneOf(ACTIONS)), iat: int, exp: int });
 
 export const decodeClaims = (u: unknown): Option<Claims> =>
   andThen(claimsShape(u), (c) =>
-    isSome(names.acc(c.acc)) && c.acc === c.acc.toLowerCase() && validScope(c.scope) && c.exp > c.iat && c.exp - c.iat <= MAX_TTL_S
+    isSome(names.acc(c.acc)) && c.acc === c.acc.toLowerCase() && validScope(c.scope) && c.anc.length <= MAX_DEPTH && c.exp > c.iat && c.exp - c.iat <= MAX_TTL_S
       ? some(c)
       : none,
   );
@@ -69,7 +71,7 @@ export const noRevocations: Revocations = { revoked_before: 0, revoked: [] };
 
 export type Validity = "valid" | "expired" | "revoked";
 export const validity = (c: Claims, now_s: number, r: Revocations): Validity =>
-  c.exp <= now_s ? "expired" : r.revoked.includes(c.tid) || c.iat < r.revoked_before ? "revoked" : "valid";
+  c.exp <= now_s ? "expired" : [c.tid, ...c.anc].some((t) => r.revoked.includes(t)) || c.iat < r.revoked_before ? "revoked" : "valid";
 
 // ---- authorization -------------------------------------------------------------------------------
 
@@ -87,18 +89,18 @@ export type MintRequest = Readonly<{ acc: Option<string>; scope: string; act: re
 export type MintError = "invalid" | "forbidden";
 export type MintEnv = Readonly<{ now_s: number; tid: string }>;
 
-const drafted = (acc: string, r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
-  const claims: Claims = { tid: env.tid, acc, scope: r.scope, act: r.act, iat: env.now_s, exp: env.now_s + r.ttl_seconds };
+const drafted = (acc: string, anc: readonly string[], r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
+  const claims: Claims = { tid: env.tid, anc, acc, scope: r.scope, act: r.act, iat: env.now_s, exp: env.now_s + r.ttl_seconds };
   return isSome(decodeClaims(claims)) && r.act.length > 0 ? ok(claims) : err("invalid");
 };
 
 export const mint = (minter: Minter, r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
   switch (minter.t) {
     case "magic":
-      return r.acc.t === "some" ? drafted(r.acc.value, r, env) : err("invalid");
+      return r.acc.t === "some" ? drafted(r.acc.value, [], r, env) : err("invalid");
     case "token": {
       const m = minter.claims;
-      const draft = drafted(m.acc, r, env);
+      const draft = drafted(m.acc, [...m.anc, m.tid], r, env);
       const allowed =
         m.act.includes("mint") &&
         (r.acc.t === "none" || r.acc.value === m.acc) &&

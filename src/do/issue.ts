@@ -20,18 +20,19 @@ const DDL = [
     revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
     last_op TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS comment (
-    seq INTEGER PRIMARY KEY, op TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+    seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)",
 ];
 
 const identityRow: Decoder<E.Identity> = (u) =>
-  map(object({ acc: str, ns: str, key: str, display_key: str, create_token: str, creator: str, created_at: int })(u), (r) => ({
+  map(object({ acc: str, ns: str, key: str, display_key: str, create_token: str, create_hash: str, creator: str, created_at: int })(u), (r) => ({
     acc: r.acc,
     ns: r.ns,
     id: r.key,
     display: r.display_key,
     create_token: r.create_token,
+    create_hash: r.create_hash,
     creator: r.creator,
     created_at: r.created_at,
   }));
@@ -51,7 +52,7 @@ const issueRow = object({
   last_op: str,
 });
 
-const commentRow: Decoder<E.Comment> = object({ seq: int, op: str, author: str, body: str, created_at: int, updated_at: int });
+const commentRow: Decoder<E.Comment> = object({ seq: int, op: str, hash: str, author: str, body: str, created_at: int, updated_at: int });
 
 const kind: Kind = {
   cls: "issue",
@@ -100,6 +101,7 @@ export type CreateIssue = Readonly<{
   key: string;
   display_key: string;
   create_token: string;
+  hash: string; // of the request: the same key with another request is refused
   creator: string;
   title: string;
   body: string;
@@ -108,7 +110,7 @@ export type CreateIssue = Readonly<{
   shards: readonly string[];
   archived: boolean; // the namespace takes no new writes; a replay is still answered
 }>;
-export type PatchIssue = Readonly<{ op: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[]; archived: boolean }>;
+export type PatchIssue = Readonly<{ op: string; hash: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[]; archived: boolean }>;
 
 export class IssueDO extends EntityDO {
   protected kind(): Kind {
@@ -126,9 +128,10 @@ export class IssueDO extends EntityDO {
   }
 
   create(i: CreateIssue): Promise<EntityReply> {
-    const identity = { acc: i.acc, ns: i.ns, id: i.key, display: i.display_key, create_token: i.create_token, creator: i.creator };
-    return i.archived && !this.createdWith(i.create_token)
-      ? Promise.resolve(this.refused("archived"))
+    const identity = { acc: i.acc, ns: i.ns, id: i.key, display: i.display_key, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
+    const refusal = this.gate(this.createdWith(i.create_token, i.hash), i.archived);
+    return refusal.t === "some"
+      ? Promise.resolve(this.refused(refusal.value))
       : this.request({
       t: "create",
       // The object recomputes its own name from the fields it is asked to store, and refuses a mismatch.
@@ -144,15 +147,16 @@ export class IssueDO extends EntityDO {
   }
 
   patch(i: PatchIssue): Promise<EntityReply> {
-    const seen = this.seen(i.op);
-    return i.archived && !seen
-      ? Promise.resolve(this.refused("archived"))
-      : this.request({ t: "patch", op: i.op, seen, if_revision: i.if_revision, change: i.change, shards: i.shards });
+    const seen = this.seen(i.op, i.hash);
+    const refusal = this.gate(seen, i.archived);
+    return refusal.t === "some"
+      ? Promise.resolve(this.refused(refusal.value))
+      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: i.change, shards: i.shards });
   }
 
-  addComment(i: Readonly<{ op: string; author: string; body: string; archived: boolean }>): Promise<CommentReply> {
+  addComment(i: Readonly<{ op: string; hash: string; author: string; body: string; archived: boolean }>): Promise<CommentReply> {
     const replay = this.exists() ? one(this.ctx.storage.sql, commentRow, "SELECT * FROM comment WHERE op = ?", i.op) : none;
-    return this.commentRequest({ t: "comment_add", op: i.op, author: i.author, body: i.body, replay }, i.archived);
+    return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, i.archived);
   }
 
   editComment(i: Readonly<{ op: string; seq: number; body: string; archived: boolean }>): Promise<CommentReply> {

@@ -19,5 +19,5 @@ export default defineConfig({
       },
     })),
   ],
-  test: { include: ["test/api/**/*.test.ts", "test/ledger/**/*.test.ts"], testTimeout: 30_000 },
+  test: { include: ["test/api/**/*.test.ts", "test/ledger/**/*.test.ts", "test/faults/**/*.test.ts"], testTimeout: 30_000 },
 });

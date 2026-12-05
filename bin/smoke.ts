@@ -37,7 +37,9 @@ await call(token, "PUT", ns, none, { "idempotency-key": run }, 201);
 await call(token, "PUT", ns, none, { "idempotency-key": run }, 200);
 await call(token, "PUT", ns, none, { "idempotency-key": "another" }, 409);
 const created = await call(token, "PUT", `${ns}/issues/Fix-Login`, some({ title: "Fix login", labels: ["bug"], body: "It is broken." }), { "idempotency-key": run }, 201);
-await call(token, "PUT", `${ns}/issues/fix-login`, some({ title: "Fix login" }), { "idempotency-key": run }, 200);
+await call(token, "PUT", `${ns}/issues/fix-login`, some({ title: "Fix login", labels: ["bug"], body: "It is broken." }), { "idempotency-key": run }, 200);
+// The same key with a different body is not a retry: refused, nothing applied.
+await call(token, "PUT", `${ns}/issues/fix-login`, some({ title: "Something else" }), { "idempotency-key": run }, 422);
 await call(token, "PUT", `${ns}/issues/FIX-LOGIN`, some({ title: "Fix login" }), { "idempotency-key": "another" }, 409);
 await call(token, "PUT", `${ns}/issues/bad:name`, some({ title: "x" }), { "idempotency-key": run }, 400);
 const got = await call(token, "GET", `${ns}/issues/FIX-login`, none, {}, 200);

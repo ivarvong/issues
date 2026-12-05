@@ -56,6 +56,18 @@ const mutations: readonly Mutation[] = [
     fails: /single home/,
   },
   {
+    rule: "retry: the entity never arms its timer, so a lost put is never sent again",
+    scenario: sync,
+    core: {
+      ...realCore,
+      entityStep: (s, m, env) => {
+        const st = E.step(s, m, env);
+        return { ...st, effects: st.effects.filter((e) => e.t !== "retry_at") };
+      },
+    },
+    fails: /did not converge/,
+  },
+  {
     rule: "listable before writable (rule 9): a new shard opens for writes in one step",
     scenario: growth,
     core: {

@@ -4,7 +4,7 @@
 import { expect, test } from "vitest";
 import { getOr, map, none } from "../../src/core/option.ts";
 import type { Touched } from "../../src/core/types.ts";
-import { call, get, header, send, world } from "../support/client.ts";
+import { call, get, header, idem, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -16,7 +16,6 @@ const count = (touched: Touched): Counts => {
 // A response with no readable X-Touched header counts as -1 everywhere, so it can satisfy no row.
 const MISSING: Counts = { issue: -1, ns: -1, shard: -1, config: -1 };
 const direct = (got: Got): Counts => getOr(map(got.touched, count), MISSING);
-const idem = (key: string): Readonly<Record<string, string>> => ({ "idempotency-key": key });
 
 test("minting a token touches nothing, by any route", async () => {
   const minted = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { acc: "acme", scope: "*", act: ["read"], ttl_seconds: 60 });
@@ -54,18 +53,16 @@ test("creating an issue touches one issue object and at most one shard", async (
   });
 });
 
-test("patching listed fields touches one issue object and at most one shard; a body-only patch touches no shard", async () => {
+test("a patch touches one issue object and at most one shard, whatever it changes", async () => {
   const w = await world("ledger-patch");
   await send(w.token, "PUT", `${w.ns}/issues/one`, { title: "One" }, idem("a"));
-  const listed = await Promise.all([{ title: "One, renamed" }, { state: "closed" }, { state: "open", labels: ["bug"] }].map((change) => send(w.token, "PATCH", `${w.ns}/issues/one`, change)));
+  const listed = await Promise.all([{ title: "One, renamed" }, { state: "closed" }, { state: "open", labels: ["bug"] }, { body: "Body only." }].map((change) => send(w.token, "PATCH", `${w.ns}/issues/one`, change)));
   listed.forEach((got) => {
     const c = direct(got);
     expect([got.status, { ...c, shard: 0 }]).toEqual([200, { issue: 1, ns: 0, shard: 0, config: 0 }]);
     expect(c.shard).toBeGreaterThanOrEqual(0);
     expect(c.shard).toBeLessThanOrEqual(1);
   });
-  const body = await send(w.token, "PATCH", `${w.ns}/issues/one`, { body: "Body only." });
-  expect([body.status, direct(body)]).toEqual([200, { issue: 1, ns: 0, shard: 0, config: 0 }]);
 });
 
 test("comments: add and remove touch one issue object and at most one shard, an edit touches no shard", async () => {

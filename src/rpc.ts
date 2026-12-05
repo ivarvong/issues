@@ -24,6 +24,16 @@ export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T
   return result;
 };
 
+// ---- the door ----------------------------------------------------------------------------------------
+// Every call that leaves an object goes through `door.pass`, named by what it is. In production the door
+// does nothing. Tests replace `door.pass` (vi.spyOn) to make a named call fail, lose its answer, or stall:
+// that is how every trouble branch gets a positive and a negative control.
+export type Site = "shard.put" | "shard.read" | "entity" | "config" | "stream.send";
+export const door = { pass: <T>(_site: Site, work: () => Promise<T>): Promise<T> => work() };
+// A named call with its bound. `work` is started inside the door, so a fault can stop it from being sent.
+export const call = <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Option<T>> =>
+  bounded(door.pass(site, () => Promise.resolve().then(work)), ms);
+
 // Stub options: the runtime may retry a retryable method, but starts no retry after our bound has passed.
 export const within = (ms: number): DurableObjectNamespaceGetDurableObjectOptions => ({
   retry: { maxRetries: 2, timeoutMs: Math.min(60_000, Math.max(500, ms)) },

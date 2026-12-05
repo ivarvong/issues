@@ -29,6 +29,7 @@
 
 import type { Option } from "./option.ts";
 import { getOr, head, is, match, none, some } from "./option.ts";
+import { LIMITS } from "./pool.ts";
 import type { Fail, Outcome, Row } from "./types.ts";
 
 // ---- data --------------------------------------------------------------------------------------------
@@ -39,6 +40,7 @@ export type Identity = Readonly<{
   id: string; // normalized issue key, or the normalized namespace name for a namespace
   display: string; // casing as given at create, display only
   create_token: string;
+  create_hash: string; // of the create request: the same token with another request is refused
   creator: string;
   created_at: number;
 }>;
@@ -83,6 +85,7 @@ export const recover = (entity: Entity): State => ({ entity, activity: idle, can
 export type Comment = Readonly<{
   seq: number;
   op: string; // the request that added it: makes a retried add return the same comment
+  hash: string; // of that request
   author: string;
   body: string;
   created_at: number;
@@ -111,8 +114,9 @@ export type Msg =
       shards: readonly string[];
     }>
   | Readonly<{ t: "get" }>
-  | Readonly<{ t: "patch"; op: string; seen: boolean; if_revision: Option<number>; change: Change; shards: readonly string[] }>
-  | Readonly<{ t: "comment_add"; op: string; author: string; body: string; replay: Option<Comment> }>
+  | Readonly<{ t: "alarm" }> // the retry timer fired
+  | Readonly<{ t: "patch"; op: string; hash: string; seen: boolean; if_revision: Option<number>; change: Change; shards: readonly string[] }>
+  | Readonly<{ t: "comment_add"; op: string; hash: string; author: string; body: string; replay: Option<Comment> }>
   | Readonly<{ t: "comment_edit"; op: string; body: string; existing: Option<Comment> }>
   | Readonly<{ t: "comment_remove"; op: string; existing: Option<Comment> }>
   | Readonly<{ t: "shard_reply"; shard: string; revision: number; result: ShardResult }>;
@@ -120,10 +124,15 @@ export type Msg =
 export type Effect =
   | Readonly<{ t: "store_identity"; identity: Identity }>
   | Readonly<{ t: "store"; live: Live }>
-  | Readonly<{ t: "store_op"; op: string }>
+  | Readonly<{ t: "store_op"; op: string; hash: string }>
   | Readonly<{ t: "store_comment"; comment: Comment }>
   | Readonly<{ t: "delete_comment"; seq: number }>
-  | Readonly<{ t: "call_shard"; shard: string; row: Row }>;
+  | Readonly<{ t: "call_shard"; shard: string; row: Row }>
+  // The retry timer (a Durable Object alarm). Armed whenever a put leaves, cancelled when the index has
+  // caught up. If the put's answer never comes (lost, timed out, or this object was evicted), the timer
+  // fires and the put is sent again. The only state it needs is already stored: revision > indexed_revision.
+  | Readonly<{ t: "retry_at"; at: number }>
+  | Readonly<{ t: "retry_cancel" }>;
 
 export type Reply =
   | Readonly<{ t: "none" }>
@@ -177,29 +186,41 @@ type Out = Readonly<{ state: State; effects: readonly Effect[] }>;
 
 const store = (live: Live): Effect => ({ t: "store", live });
 
-const putTo = (s: State, l: Live, shard: string, effects: readonly Effect[]): Out => ({
+// Bounded retries with no counter: the wait before the next attempt is the age of the unlisted change
+// (so waits double: 1 s, 2 s, 4 s, ...), and past the horizon no timer is armed at all. After that the row
+// is sent only when something touches the entity.
+export const retryAt = (l: Live, now: number): Option<number> => {
+  const age = Math.max(0, now - l.updated_at);
+  return age > LIMITS.retry_horizon_ms ? none : some(now + LIMITS.rpc_shard_write_ms + Math.max(LIMITS.retry_first_ms, age));
+};
+
+const putTo = (s: State, l: Live, shard: string, effects: readonly Effect[], env: Env): Out => ({
   state: { ...s, entity: l, activity: { t: "putting", shard, revision: l.sync.revision } },
-  effects: [...effects, { t: "call_shard", shard, row: toRow(l) }],
+  effects: [
+    ...effects,
+    { t: "call_shard", shard, row: toRow(l) },
+    ...match(retryAt(l, env.now), { some: (at): readonly Effect[] => [{ t: "retry_at", at }], none: () => [] }),
+  ],
 });
 
 // Behind and idle: send the row home. With no home yet, take the first candidate and record it first.
-const driveLive = (s: State, l: Live, effects: readonly Effect[]): Out =>
+const driveLive = (s: State, l: Live, effects: readonly Effect[], env: Env): Out =>
   l.sync.indexed_revision >= l.sync.revision
     ? { state: s, effects }
     : match(l.sync.home, {
-        some: (home) => putTo(s, l, home, effects),
+        some: (home) => putTo(s, l, home, effects, env),
         none: () =>
           match(head(s.candidates), {
             none: (): Out => ({ state: s, effects }),
             some: (shard) => {
               const homed: Live = { ...l, sync: { ...l.sync, home: some(shard) } };
-              return putTo(s, homed, shard, [...effects, store(homed)]);
+              return putTo(s, homed, shard, [...effects, store(homed)], env);
             },
           }),
       });
 
-const drive = (s: State, effects: readonly Effect[]): Out =>
-  s.entity.t === "live" && s.activity.t === "idle" ? driveLive(s, s.entity, effects) : { state: s, effects };
+const drive = (s: State, effects: readonly Effect[], env: Env): Out =>
+  s.entity.t === "live" && s.activity.t === "idle" ? driveLive(s, s.entity, effects, env) : { state: s, effects };
 
 const acked = (r: ShardResult): boolean => {
   switch (r) {
@@ -211,6 +232,7 @@ const acked = (r: ShardResult): boolean => {
     case "not_found":
     case "precondition_failed":
     case "archived":
+    case "key_reused":
       return false;
   }
 };
@@ -218,15 +240,17 @@ const acked = (r: ShardResult): boolean => {
 type ShardReply = Extract<Msg, { t: "shard_reply" }>;
 
 // A reply to a call this incarnation did not make (sent before a crash) is ignored.
-const onShardReply = (s: State, m: ShardReply): Out => {
+const onShardReply = (s: State, m: ShardReply, env: Env): Out => {
   const a = s.activity;
   const mine = s.entity.t === "live" && a.t === "putting" && a.shard === m.shard && a.revision === m.revision ? some(s.entity) : none;
   return match(mine, {
     none: (): Out => ({ state: s, effects: [] }),
     some: (l) => {
       const next: Live = { ...l, sync: { ...l.sync, indexed_revision: Math.max(l.sync.indexed_revision, m.revision) } };
+      const caughtUp = next.sync.indexed_revision >= next.sync.revision;
+      // Not acknowledged: stay behind and idle. The timer armed when the put left will send it again.
       return acked(m.result)
-        ? drive({ ...s, entity: next, activity: idle }, [store(next)])
+        ? drive({ ...s, entity: next, activity: idle }, [store(next), ...(caughtUp ? [{ t: "retry_cancel" } as const] : [])], env)
         : { state: { ...s, activity: idle }, effects: [] };
     },
   });
@@ -235,14 +259,14 @@ const onShardReply = (s: State, m: ShardReply): Out => {
 // ---- requests ----------------------------------------------------------------------------------------
 
 const replying = (out: Out, reply: Reply): Step => ({ ...out, reply });
-const failing = (s: State, outcome: Fail): Step => replying(drive(s, []), { t: "fail", outcome });
-const showing = (s: State, live: Live, wait: Option<number>): Step =>
-  replying(drive(s, []), { t: "entity", created: false, live, wait });
+const failing = (s: State, outcome: Fail, env: Env): Step => replying(drive(s, [], env), { t: "fail", outcome });
+const showing = (s: State, live: Live, wait: Option<number>, env: Env): Step =>
+  replying(drive(s, [], env), { t: "entity", created: false, live, wait });
 
 const sameLabels = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && a.every((x, i) => x === b[i]);
 
-type Applied = Readonly<{ t: "mismatch" }> | Readonly<{ t: "same" }> | Readonly<{ t: "changed"; data: Data; listed: boolean }>;
+type Applied = Readonly<{ t: "mismatch" }> | Readonly<{ t: "same" }> | Readonly<{ t: "changed"; data: Data }>;
 
 const applyIssue = (d: IssueData, c: IssueChange): Applied => {
   const data: IssueData = {
@@ -253,13 +277,14 @@ const applyIssue = (d: IssueData, c: IssueChange): Applied => {
     labels: getOr(c.labels, d.labels),
     assignee: getOr(c.assignee, d.assignee),
   };
-  const listed =
+  const changed =
     data.title !== d.title ||
+    data.body !== d.body ||
     data.state !== d.state ||
     getOr(data.assignee, "") !== getOr(d.assignee, "") ||
     data.assignee.t !== d.assignee.t ||
     !sameLabels(data.labels, d.labels);
-  return listed || data.body !== d.body ? { t: "changed", data, listed } : { t: "same" };
+  return changed ? { t: "changed", data } : { t: "same" };
 };
 
 const applyNs = (d: NsData, c: NsChange): Applied => {
@@ -267,7 +292,7 @@ const applyNs = (d: NsData, c: NsChange): Applied => {
   const list_max_age = getOr(c.list_max_age, d.list_max_age);
   return archived === d.archived && list_max_age === d.list_max_age
     ? { t: "same" }
-    : { t: "changed", data: { ...d, archived, list_max_age }, listed: archived !== d.archived };
+    : { t: "changed", data: { ...d, archived, list_max_age } };
 };
 
 const apply = (d: Data, c: Change): Applied => {
@@ -303,13 +328,13 @@ const create = (s0: State, m: Create, env: Env): Step => {
     case "live":
       // A second create never alters identity: the same token is idempotent, another token conflicts.
       return !m.address_ok || s.entity.identity.create_token !== m.identity.create_token
-        ? failing(m.address_ok ? s : s0, "conflict")
-        : replying(drive(s, []), { t: "entity", created: false, live: s.entity, wait: some(s.entity.sync.revision) });
+        ? failing(m.address_ok ? s : s0, "conflict", env)
+        : replying(drive(s, [], env), { t: "entity", created: false, live: s.entity, wait: some(s.entity.sync.revision) });
     case "absent": {
       const live = born(m, env);
       // Entity first, index second: identity and state are stored before any shard call is emitted.
       return m.address_ok
-        ? replying(drive({ ...s, entity: live }, [{ t: "store_identity", identity: live.identity }, store(live)]), {
+        ? replying(drive({ ...s, entity: live }, [{ t: "store_identity", identity: live.identity }, store(live)], env), {
             t: "entity",
             created: true,
             live,
@@ -324,29 +349,25 @@ type Patch = Extract<Msg, { t: "patch" }>;
 const patchLive = (s: State, l: Live, m: Patch, env: Env): Step => {
   const a: Applied = apply(l.data, m.change);
   const replayed = m.seen || l.last_op === m.op;
-  const noted: Effect = { t: "store_op", op: m.op };
   const stale = !replayed && m.if_revision.t === "some" && m.if_revision.value !== l.sync.revision;
   switch (a.t) {
     case "mismatch":
-      return failing(s, "conflict");
+      return failing(s, "conflict", env);
     case "same":
-      return stale ? failing(s, "precondition_failed") : showing(s, l, some(l.sync.revision));
+      return stale ? failing(s, "precondition_failed", env) : showing(s, l, some(l.sync.revision), env);
     case "changed": {
+      // Every change sends the row: a list item always carries the entity's revision and updated_at.
       const live = bump(l, a.data, m.op, env.now);
-      const stored: State = { ...s, entity: live };
       return replayed
-        ? showing(s, l, some(l.sync.revision))
+        ? showing(s, l, some(l.sync.revision), env)
         : stale
-          ? failing(s, "precondition_failed")
-          : a.listed
-            ? replying(drive(stored, [store(live), noted]), {
-                t: "entity",
-                created: false,
-                live,
-                wait: some(live.sync.revision),
-              })
-            : // A body-only patch changes nothing listed: commit and return. A later request syncs the revision.
-              { state: stored, effects: [store(live), noted], reply: { t: "entity", created: false, live, wait: none } };
+          ? failing(s, "precondition_failed", env)
+          : replying(drive({ ...s, entity: live }, [store(live), { t: "store_op", op: m.op, hash: m.hash }], env), {
+              t: "entity",
+              created: false,
+              live,
+              wait: some(live.sync.revision),
+            });
     }
   }
 };
@@ -354,11 +375,12 @@ const patchLive = (s: State, l: Live, m: Patch, env: Env): Step => {
 type CommentAdd = Extract<Msg, { t: "comment_add" }>;
 const commentAdd = (s: State, l: Live, d: IssueData, m: CommentAdd, env: Env): Step =>
   match(m.replay, {
-    some: (comment) => replying(drive(s, []), { t: "comment", comment }),
+    some: (comment) => replying(drive(s, [], env), { t: "comment", comment }),
     none: () => {
       const comment: Comment = {
         seq: d.next_comment_seq,
         op: m.op,
+        hash: m.hash,
         author: m.author,
         body: m.body,
         created_at: env.now,
@@ -370,7 +392,7 @@ const commentAdd = (s: State, l: Live, d: IssueData, m: CommentAdd, env: Env): S
         m.op,
         env.now,
       );
-      return replying(drive({ ...s, entity: live }, [store(live), { t: "store_comment", comment }]), {
+      return replying(drive({ ...s, entity: live }, [store(live), { t: "store_comment", comment }], env), {
         t: "comment",
         comment,
       });
@@ -382,32 +404,34 @@ const commentRemove = (s: State, l: Live, d: IssueData, m: CommentRemove, env: E
   match(m.existing, {
     some: (c) => {
       const live = bump(l, { ...d, comment_count: d.comment_count - 1 }, m.op, env.now);
-      return replying(drive({ ...s, entity: live }, [store(live), { t: "delete_comment", seq: c.seq }]), {
+      return replying(drive({ ...s, entity: live }, [store(live), { t: "delete_comment", seq: c.seq }], env), {
         t: "removed",
       });
     },
-    none: () => (l.last_op === m.op ? replying(drive(s, []), { t: "removed" }) : failing(s, "not_found")),
+    none: () => (l.last_op === m.op ? replying(drive(s, [], env), { t: "removed" }) : failing(s, "not_found", env)),
   });
 
 // Requests to a live issue. Comments belong to issues only.
 const onLive = (s: State, l: Live, m: Exclude<Msg, Create | ShardReply>, env: Env): Step => {
   switch (m.t) {
     case "get":
-      return showing(s, l, none);
+      return showing(s, l, none, env);
+    case "alarm":
+      return replying(drive(s, [], env), { t: "none" });
     case "patch":
       return patchLive({ ...s, candidates: m.shards }, l, m, env);
     case "comment_add":
-      return l.data.t === "issue" ? commentAdd(s, l, l.data, m, env) : failing(s, "conflict");
+      return l.data.t === "issue" ? commentAdd(s, l, l.data, m, env) : failing(s, "conflict", env);
     case "comment_remove":
-      return l.data.t === "issue" ? commentRemove(s, l, l.data, m, env) : failing(s, "conflict");
+      return l.data.t === "issue" ? commentRemove(s, l, l.data, m, env) : failing(s, "conflict", env);
     case "comment_edit":
       // Nothing listed changes: no revision bump. Setting the same body twice is naturally idempotent.
       return match(m.existing, {
         some: (c) => {
           const comment: Comment = { ...c, body: m.body, updated_at: c.body === m.body ? c.updated_at : env.now };
-          return replying(drive(s, [{ t: "store_comment", comment }]), { t: "comment", comment });
+          return replying(drive(s, [{ t: "store_comment", comment }], env), { t: "comment", comment });
         },
-        none: () => failing(s, "not_found"),
+        none: () => failing(s, "not_found", env),
       });
   }
 };
@@ -415,10 +439,11 @@ const onLive = (s: State, l: Live, m: Exclude<Msg, Create | ShardReply>, env: En
 export const step = (s: State, m: Msg, env: Env): Step => {
   switch (m.t) {
     case "shard_reply":
-      return replying(onShardReply(s, m), { t: "none" });
+      return replying(onShardReply(s, m, env), { t: "none" });
     case "create":
       return create(s, m, env);
     case "get":
+    case "alarm":
     case "patch":
     case "comment_add":
     case "comment_edit":

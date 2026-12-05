@@ -29,11 +29,14 @@ export const ns = (raw: string): Option<Ns> => fold<"ns">(raw, MAX_NS);
 export const key = (raw: string): Option<Key> => fold<"key">(raw, MAX_KEY);
 
 // Durable Object names: pure functions of the token's account and the URL's names.
-export const issueName = (a: Acc, n: Ns, k: Key): string => `issue:${a}/${n}/${k}`;
-export const nsName = (a: Acc, n: Ns): string => `ns:${a}/${n}`;
-export const accountName = (a: Acc): string => `account:${a}`;
-export const issuePool = (a: Acc, n: Ns): string => `idx:${a}/${n}`;
-export const nsPool = (a: Acc): string => `idx:${a}`;
+// EPOCH is part of every name. Pre-release, a change to stored shapes bumps it and starts an empty world
+// instead of migrating; the old objects stay where they were, unreachable.
+const EPOCH = "2";
+export const issueName = (a: Acc, n: Ns, k: Key): string => `issue:${EPOCH}/${a}/${n}/${k}`;
+export const nsName = (a: Acc, n: Ns): string => `ns:${EPOCH}/${a}/${n}`;
+export const accountName = (a: Acc): string => `account:${EPOCH}/${a}`;
+export const issuePool = (a: Acc, n: Ns): string => `idx:${EPOCH}/${a}/${n}`;
+export const nsPool = (a: Acc): string => `idx:${EPOCH}/${a}`;
 export const shardName = (pool: string, n: number): string => `${pool}#${n}`;
 
 // `idx:{acc}/{ns}#{n}` -> pool and shard number. Names cannot contain '#', so the last '#' is the separator.
@@ -43,7 +46,7 @@ export const parseShard = (name: string): Option<ShardRef> =>
 
 // `idx:{acc}` or `idx:{acc}/{ns}` -> the account that owns the pool.
 export const poolAcc = (pool: string): Option<Acc> =>
-  andThen(option(/^idx:([^/]+)(\/.*)?$/.exec(pool)), (m) => acc(String(m[1])));
+  andThen(option(/^idx:[^/]+\/([^/]+)(\/.*)?$/.exec(pool)), (m) => acc(String(m[1])));
 
 // Resource path used by token scopes: '' for the account, `{ns}`, or `{ns}/{key}`.
 export type Resource = Readonly<{ t: "account" }> | Readonly<{ t: "ns"; ns: Ns }> | Readonly<{ t: "issue"; ns: Ns; key: Key }>;

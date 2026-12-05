@@ -13,7 +13,7 @@ import type { Option } from "../core/option.ts";
 import { andThen, getOr, head, map, match, none, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Touch, Touched } from "../core/types.ts";
-import { bounded, within } from "../rpc.ts";
+import { bounded, call, within } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import { readPool, readPoolVersion } from "./config.ts";
 import { issueRowJson, namespaceRowJson } from "./http.ts";
@@ -26,11 +26,11 @@ const perform = async (ctx: Ctx, pool: string, e: M.ListEffect): Promise<Answere
   const touch = (name: string): Touched => [{ cls: "shard", name, via: "direct" }];
   switch (e.t) {
     case "top": {
-      const a = await bounded(Promise.resolve(shard(e.shard).top({ shard: e.shard, q: e.q })), LIMITS.rpc_shard_read_ms);
+      const a = await call("shard.read", () => shard(e.shard).top({ shard: e.shard, q: e.q }), LIMITS.rpc_shard_read_ms);
       return { msg: { t: "read", shard: e.shard, result: a }, touched: touch(e.shard) };
     }
     case "summary": {
-      const a = await bounded(Promise.resolve(shard(e.shard).summary({ shard: e.shard })), LIMITS.rpc_shard_read_ms);
+      const a = await call("shard.read", () => shard(e.shard).summary({ shard: e.shard }), LIMITS.rpc_shard_read_ms);
       return { msg: { t: "read", shard: e.shard, result: map(a, (s) => ({ ...s, rows: [] })) }, touched: touch(e.shard) };
     }
     case "fetch_pool": {

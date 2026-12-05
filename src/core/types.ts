@@ -7,7 +7,8 @@ export type Outcome =
   | "not_found"
   | "precondition_failed"
   | "stale_revision"
-  | "archived";
+  | "archived"
+  | "key_reused"; // an Idempotency-Key already used on this thing with a different request
 
 export type Fail = Exclude<Outcome, "ok">;
 
@@ -19,7 +20,7 @@ export type Touched = readonly Touch[];
 
 // The derived list row (partitioned secondary index entry) for an issue or a namespace.
 export type Row = Readonly<{
-  id: string; // normalized key, or normalized namespace name
+  id: string; // the entity's Durable Object name: a shard row leads straight back to its entity
   display_id: string; // casing as given at create, display only
   revision: number;
   created_at: number; // ms

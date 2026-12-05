@@ -16,13 +16,13 @@ import * as P from "../core/pool.ts";
 import type { Revocations } from "../core/token.ts";
 import type { Touched } from "../core/types.ts";
 import { poolRecordOf } from "../do/account-config.ts";
-import { bounded, within } from "../rpc.ts";
+import { bounded, call, within } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 
 const POOL_VERSION = "max-age=31536000, immutable";
-const NS_FOUND = "max-age=60, stale-while-revalidate=300, stale-if-error=3600";
+const NS_FOUND = "max-age=5, stale-if-error=3600";
 const NS_MISSING = "max-age=5";
-const REVOCATIONS = "max-age=30, stale-while-revalidate=30, stale-if-error=3600";
+const REVOCATIONS = "max-age=5, stale-if-error=3600";
 
 const reply = (status: number, body: unknown, cache: string, tag: string, touched: Touched): Response =>
   new Response(JSON.stringify(body), {
@@ -103,7 +103,7 @@ const touchOf: Decoder<Touched> = (u) =>
 const CACHED = ["HIT", "STALE", "UPDATING"];
 
 const read = async <T>(ctx: Ctx, path: string, d: Decoder<T>): Promise<Option<Fetched<T>>> => {
-  const res = await bounded(ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal${path}`)), P.LIMITS.rpc_config_ms);
+  const res = await call("config", () => ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal${path}`)), P.LIMITS.rpc_config_ms);
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.rpc_config_ms) : none;
   return res.t === "some" && text.t === "some" && res.value.status !== 503
     ? some({
@@ -156,12 +156,15 @@ export type NsStatus = "active" | "archived" | "missing" | "unknown";
 export type NsView = Readonly<{ status: NsStatus; list_max_age: number }>;
 // Unreadable and nothing recent held. Writes are refused (503). Lists are still served, at the degraded lifetime.
 const UNKNOWN: NsView = { status: "unknown", list_max_age: P.LIMITS.list_max_age_degraded_s };
+// How stale a namespace record or a revocation list may be: an archive or a revocation is in force
+// everywhere within twice this (this memo, then the edge cache behind it).
+const STALE_MS = 5_000;
 const namespaces = memo<NsView>(10_000);
 const nsRecord = object({ exists: bool, archived: bool, list_max_age: int });
 export const readNamespace = async (ctx: Ctx, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsView>> => {
   const key = names.nsName(acc, ns);
   const held = namespaces.get(key, now);
-  const recent = held.t === "some" && held.value.age_ms <= (held.value.value.status === "missing" ? 5_000 : 60_000) ? some(held.value.value) : none;
+  const recent = held.t === "some" && held.value.age_ms <= STALE_MS ? some(held.value.value) : none;
   const fetched = recent.t === "some" ? none : await read(ctx, `/ns/${seg(acc)}/${seg(ns)}`, nsRecord);
   const view = andThen(fetched, (f) =>
     map(f.value, (r): NsView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", list_max_age: r.list_max_age })),
@@ -179,7 +182,7 @@ const revocations = memo<Revocations>(10_000);
 const revocationRecord: Decoder<Revocations> = object({ revoked_before: int, revoked: array(str) });
 export const readRevocations = async (ctx: Ctx, acc: names.Acc, now: number): Promise<Option<Read<Revocations>>> => {
   const held = revocations.get(acc, now);
-  const recent = fresh(held, 30_000);
+  const recent = fresh(held, STALE_MS);
   const fetched = recent.t === "some" ? none : await read(ctx, `/revocations/${seg(acc)}`, revocationRecord);
   const value = andThen(fetched, (f) => f.value);
   map(value, (r) => revocations.set(acc, r, now));

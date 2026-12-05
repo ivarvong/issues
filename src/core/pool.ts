@@ -33,7 +33,12 @@ export const LIMITS = {
   rpc_shard_read_ms: 3_000,
   rpc_config_ms: 5_000,
   rpc_stream_ms: 5_000,
-  op_log: 64, // Idempotency-Keys an entity remembers: the most recent this many writes
+  // Patch replay memory: a patch's key is remembered for this long, and at most this many keys per entity.
+  op_memory_ms: 86_400_000,
+  op_log: 1024,
+  // Index retries: first wait, and the age of an unlisted change past which the timer stops being armed.
+  retry_first_ms: 1_000,
+  retry_horizon_ms: 3_600_000,
   list_max_age_cap_s: 300, // the longest list lifetime a namespace may ask for
   // The list lifetime used when a namespace's record cannot be read. See entry/gateway.ts `list`.
   list_max_age_degraded_s: 60,

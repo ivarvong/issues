@@ -34,7 +34,8 @@ await call(magic, "POST", "/v1/tokens", J({ scope: "*", act: ["read"], ttl_secon
 
 await call(t, "PUT", ns, "", { "idempotency-key": "ns-1" }, true);
 const created = await call(t, "PUT", `${ns}/issues/Fix-Login`, J({ title: "Fix login", body: "It is broken.", labels: ["bug", "p1"], assignee: "sam" }), { "idempotency-key": "k1" }, true);
-await call(t, "PUT", `${ns}/issues/fix-login`, J({ title: "Fix login" }), { "idempotency-key": "k1" }, true);
+await call(t, "PUT", `${ns}/issues/fix-login`, J({ title: "Fix login", body: "It is broken.", labels: ["bug", "p1"], assignee: "sam" }), { "idempotency-key": "k1" }, true);
+await call(t, "PUT", `${ns}/issues/fix-login`, J({ title: "Something else" }), { "idempotency-key": "k1" }, true);
 await call(t, "PUT", `${ns}/issues/fix-login`, J({ title: "Other" }), { "idempotency-key": "k2" }, true);
 await call(t, "GET", `${ns}/issues/fix-login`, "", { "if-none-match": h(created, "etag") }, true);
 await call(t, "PATCH", `${ns}/issues/fix-login`, J({ state: "closed", assignee: JSON.parse("null") as unknown }), { "if-match": '"1"', "idempotency-key": "p1" }, true);

@@ -2,9 +2,10 @@
 import { expect, test } from "vitest";
 import * as M from "../../src/core/merge.ts";
 import * as names from "../../src/core/names.ts";
-import { head, none, some } from "../../src/core/option.ts";
+import * as E from "../../src/core/entity.ts";
+import { getOr, head, map, none, some } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
-import { defaultRecord } from "../../src/core/pool.ts";
+import { LIMITS, defaultRecord } from "../../src/core/pool.ts";
 import { selectTop } from "../../src/core/query.ts";
 import type { Cursor, Dir, Order } from "../../src/core/query.ts";
 import * as T from "../../src/core/token.ts";
@@ -18,7 +19,7 @@ test("names: validate first, then fold; reserved and non-ASCII characters are re
   expect(names.parseShard("idx:acme/main#12")).toEqual(some({ pool: "idx:acme/main", n: 12 }));
 });
 
-const claims: T.Claims = { tid: "t", acc: "acme", scope: "main", act: ["read", "write", "mint"], iat: 100, exp: 1000 };
+const claims: T.Claims = { tid: "t", anc: [], acc: "acme", scope: "main", act: ["read", "write", "mint"], iat: 100, exp: 1000 };
 
 test("tokens: scope levels and actions", () => {
   expect(T.allows(claims, "read", "main")).toBe(true);
@@ -41,7 +42,7 @@ test("tokens: expiry and revocation", () => {
 test("tokens: parse round-trips and rejects malformed input", () => {
   const token = `${T.signingInput("k1", claims)}.mac`;
   expect(T.parse(token)).toMatchObject({ t: "some", value: { kid: "k1", mac: "mac", claims } });
-  expect([token.replace("iss_v1", "iss_v2"), "a.b.c", `iss_v1.k1.${btoa("{}")}.m`, ""].map(T.parse)).toEqual(Array(4).fill(none));
+  expect([token.replace("iss_v2", "iss_v3"), "a.b.c", `iss_v2.k1.${btoa("{}")}.m`, ""].map(T.parse)).toEqual(Array(4).fill(none));
 });
 
 test("tokens: a token cannot mint wider scope, more actions, a later expiry or another account", () => {
@@ -121,4 +122,18 @@ test.each([
 test("cursor round-trips; garbage decodes to none", () => {
   expect(M.decodeCursor(M.encodeCursor([123, "k1"]))).toEqual(some([123, "k1"]));
   expect(M.decodeCursor("!!!")).toEqual(none);
+});
+
+test("index retries are bounded without a counter: waits grow with the change's age and stop at the horizon", () => {
+  const live = (updated_at: number): E.Live => ({
+    t: "live",
+    identity: { acc: "a", ns: "n", id: "k", display: "k", create_token: "t", create_hash: "", creator: "u", created_at: 0 },
+    data: { t: "ns", archived: false, list_max_age: 0 },
+    updated_at,
+    last_op: "t",
+    sync: { revision: 1, indexed_revision: 0, home: none },
+  });
+  const wait = (age: number): number => getOr(map(E.retryAt(live(0), age), (at) => at - age - LIMITS.rpc_shard_write_ms), -1);
+  expect([0, 500, 4_000, 60_000, LIMITS.retry_horizon_ms].map(wait)).toEqual([1_000, 1_000, 4_000, 60_000, LIMITS.retry_horizon_ms]);
+  expect(E.retryAt(live(0), LIMITS.retry_horizon_ms + 1)).toEqual(none);
 });

@@ -45,3 +45,5 @@ export const world = async (name: string): Promise<World> => {
   await call(token, "PUT", ns, none, { "idempotency-key": name });
   return { token, name, ns };
 };
+
+export const idem = (key: string): Headers_ => ({ "idempotency-key": key });

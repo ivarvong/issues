@@ -21,7 +21,7 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { bounded, within } from "../rpc.ts";
+import { bounded, call, within } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
@@ -85,6 +85,8 @@ const statusOf = (o: Outcome): number => {
       return 409;
     case "precondition_failed":
       return 412;
+    case "key_reused":
+      return 422;
     case "stale_revision":
       return 503;
   }
@@ -104,6 +106,8 @@ const explain = (o: Outcome, noun: Noun): string => {
       return "the namespace is archived: it takes no writes until it is un-archived";
     case "precondition_failed":
       return `If-Match is not the current revision of this ${noun}: read it again, then retry`;
+    case "key_reused":
+      return "this Idempotency-Key was already used here with a different request body: use a new key for a new write";
     case "ok":
     case "stale_revision":
       return o.replaceAll("_", " ");
@@ -146,8 +150,7 @@ const issueStub = (c: Call, ns: Ns, key: Key) =>
   c.ctx.exports.IssueDO.getByName(names.issueName(c.acc, ns, key), within(P.LIMITS.rpc_entity_ms));
 const nsStub = (c: Call, ns: Ns) => c.ctx.exports.NamespaceDO.getByName(names.nsName(c.acc, ns), within(P.LIMITS.rpc_entity_ms));
 
-// `write`: a read, a write that changes what lists show (answers X-Indexed), or a write that does not.
-type Shown = Readonly<{ noun: Noun; created_status: number; write: "read" | "listed" | "unlisted"; touched: Touched; attrs: Attrs }>;
+type Shown = Readonly<{ noun: Noun; created_status: number; write: "read" | "write"; touched: Touched; attrs: Attrs }>;
 
 const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer =>
   match(answer, {
@@ -169,7 +172,7 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
             : jsonOk(
                 r.created ? shown.created_status : 200,
                 live.data.t === "issue" ? issueJson(live) : namespaceJson(live),
-                { etag, ...(shown.write === "listed" ? { "x-indexed": String(r.indexed) } : {}), ...(shown.write === "read" ? {} : readToken()) },
+                { etag, ...(shown.write === "write" ? { "x-indexed": String(r.indexed), ...readToken() } : {}) },
                 "ok",
                 touched,
                 attrs,
@@ -195,7 +198,12 @@ const showComment = (answer: Option<CommentReply>, status: number, touched: Touc
 
 // ---- request bodies ----------------------------------------------------------------------------------------
 
-const bodyJson = async (c: Call): Promise<Option<unknown>> => andThen(await bounded(c.request.text(), P.LIMITS.rpc_entity_ms), json);
+// The body as JSON, and a short hash of its bytes: a retry is the same key with the same bytes.
+type Sent = Readonly<{ json: Option<unknown>; hash: string }>;
+const readBody = async (c: Call): Promise<Sent> => {
+  const text = await bounded(c.request.text(), P.LIMITS.rpc_entity_ms);
+  return { json: andThen(text, json), hash: (await sha256Hex(getOr(text, ""))).slice(0, 16) };
+};
 // An endpoint that takes no body refuses one: nothing sent is dropped unread.
 const noBody = async (c: Call): Promise<Result<true, Refusal>> =>
   getOr(await bounded(c.request.text(), P.LIMITS.rpc_entity_ms), "") === "" ? ok(true) : err({ reason: "unexpected body", message: "this endpoint takes no body" });
@@ -330,7 +338,8 @@ const gate = async (c: Call, ns: Ns): Promise<Gate> => {
 // ---- issues ------------------------------------------------------------------------------------------
 
 const createIssue = async (c: Call, ns: Ns, given: Option<Readonly<{ key: Key; display_key: string }>>): Promise<Answer> => {
-  const input = both(both(noQuery(c.url.searchParams), idemKey(c, true)), createSpec(await bodyJson(c)));
+  const sent = await readBody(c);
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, true)), createSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
   const idem = input.t === "ok" ? input.value[0][1] : none;
   const body = input.t === "ok" ? some(input.value[1]) : none;
@@ -342,13 +351,15 @@ const createIssue = async (c: Call, ns: Ns, given: Option<Readonly<{ key: Key; d
       : refuse(400, "invalid_request", "invalid create")
     : (async () => {
         const placed = await place(c, names.issuePool(c.acc, ns));
-        const answer = await bounded(
-          issueStub(c, ns, target.value.key).create({
+        const answer = await call(
+          "entity",
+          () => issueStub(c, ns, target.value.key).create({
             acc: c.acc,
             ns,
             key: target.value.key,
             display_key: target.value.display_key,
             create_token: idem.value,
+            hash: sent.hash,
             creator: getOr(body.value.creator, c.tid),
             title: body.value.title,
             body: getOr(body.value.body, ""),
@@ -359,7 +370,7 @@ const createIssue = async (c: Call, ns: Ns, given: Option<Readonly<{ key: Key; d
           }),
           P.LIMITS.rpc_entity_ms,
         );
-        return showEntity(c, answer, { noun: "issue", created_status: 201, write: "listed", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
+        return showEntity(c, answer, { noun: "issue", created_status: 201, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
 };
 
@@ -375,7 +386,8 @@ const ifMatch = (c: Call): Result<Option<number>, Refusal> => {
 };
 
 const patchIssue = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
-  const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(patchSpec(await bodyJson(c)), ifMatch(c)));
+  const sent = await readBody(c);
+  const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(patchSpec(sent.json), ifMatch(c)));
   const empty = read.t === "ok" && Object.values(read.value[1][0]).every((f) => f.t === "none");
   const input: typeof read = empty
     ? err({ reason: "no fields", message: "give at least one field to change: title, body, state, labels, assignee" })
@@ -388,17 +400,16 @@ const patchIssue = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
       : (async () => {
         const [body, if_revision] = input.value[1];
         const change: IssueChange = { t: "issue", ...body };
-        // A body-only patch sends no row, so it reads no pool record.
-        const listed = [change.title, change.state, change.labels, change.assignee].some((f) => f.t === "some");
-        const placed: Awaited<ReturnType<typeof place>> = listed ? await place(c, names.issuePool(c.acc, ns)) : { shards: [], attrs: {}, touched: [] };
-        const answer = await bounded(issueStub(c, ns, key).patch({ op: opOf(c), if_revision, change, shards: placed.shards, archived: gated.archived }), P.LIMITS.rpc_entity_ms);
-        return showEntity(c, answer, { noun: "issue", created_status: 200, write: listed ? "listed" : "unlisted", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
+        const placed = await place(c, names.issuePool(c.acc, ns));
+        const answer = await call("entity", () => issueStub(c, ns, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived }), P.LIMITS.rpc_entity_ms);
+        return showEntity(c, answer, { noun: "issue", created_status: 200, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
 };
 
 // Comment writes follow the namespace's gate like every other issue write: none in an archived namespace.
 const addComment = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
-  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentSpec(await bodyJson(c)));
+  const sent = await readBody(c);
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
     ? gated.answer
@@ -406,8 +417,9 @@ const addComment = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
       ? invalid(input.error)
       : (async () => {
         const body = input.value[1];
-        const answer = await bounded(
-          Promise.resolve(issueStub(c, ns, key).addComment({ op: opOf(c), author: getOr(body.author, c.tid), body: body.body, archived: gated.archived })),
+        const answer = await call(
+          "entity",
+          () => Promise.resolve(issueStub(c, ns, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.tid), body: body.body, archived: gated.archived })),
           P.LIMITS.rpc_entity_ms,
         );
         // A replay returns the comment that already exists: 200, not 201.
@@ -417,14 +429,15 @@ const addComment = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
 };
 
 const editComment = async (c: Call, ns: Ns, key: Key, seq: number): Promise<Answer> => {
-  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentEditSpec(await bodyJson(c)));
+  const sent = await readBody(c);
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentEditSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
     ? gated.answer
     : input.t === "err"
       ? invalid(input.error)
       : showComment(
-        await bounded(Promise.resolve(issueStub(c, ns, key).editComment({ op: opOf(c), seq, body: input.value[1].body, archived: gated.archived })), P.LIMITS.rpc_entity_ms),
+        await call("entity", () => Promise.resolve(issueStub(c, ns, key).editComment({ op: opOf(c), seq, body: input.value[1].body, archived: gated.archived })), P.LIMITS.rpc_entity_ms),
         200,
         gated.touched,
         false,
@@ -436,7 +449,7 @@ const removeComment = async (c: Call, ns: Ns, key: Key, seq: number): Promise<An
   const gated: Gate = input.t === "ok" ? await gate(c, ns) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
     ? gated.answer
-    : showComment(await bounded(Promise.resolve(issueStub(c, ns, key).removeComment({ op: opOf(c), seq, archived: gated.archived })), P.LIMITS.rpc_entity_ms), 204, gated.touched, true);
+    : showComment(await call("entity", () => Promise.resolve(issueStub(c, ns, key).removeComment({ op: opOf(c), seq, archived: gated.archived })), P.LIMITS.rpc_entity_ms), 204, gated.touched, true);
 };
 
 // Comments page by sequence number. One more than the page is read, so `Link: rel="next"` appears exactly
@@ -447,8 +460,9 @@ const listComments = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
     ? invalid(q.error)
     : (async () => {
         const limit = getOr(q.value.per_page, 30);
-        const answer = await bounded(
-          Promise.resolve(issueStub(c, ns, key).listComments({ after: getOr(q.value.after, 0), limit: limit + 1 })),
+        const answer = await call(
+          "entity",
+          () => Promise.resolve(issueStub(c, ns, key).listComments({ after: getOr(q.value.after, 0), limit: limit + 1 })),
           P.LIMITS.rpc_entity_ms,
         );
         return match(answer, {
@@ -569,18 +583,20 @@ const createNamespace = async (c: Call, ns: Ns, display_name: string): Promise<A
     ? invalid(input.t === "err" ? input.error : { reason: "Idempotency-Key missing", message: "a create needs an Idempotency-Key header (1 to 128 characters)" })
     : (async () => {
         const placed = await place(c, names.nsPool(c.acc));
-        const answer = await bounded(
-          nsStub(c, ns).create({ acc: c.acc, ns, display_name, create_token: idem.value, creator: c.tid, shards: placed.shards }),
+        const answer = await call(
+          "entity",
+          () => nsStub(c, ns).create({ acc: c.acc, ns, display_name, create_token: idem.value, creator: c.tid, shards: placed.shards }),
           P.LIMITS.rpc_entity_ms,
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
         map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.acc, ns, { status: "active", list_max_age: 0 }, c.now) : none));
-        return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "listed", touched: placed.touched, attrs: placed.attrs });
+        return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
 
 const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
-  const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(nsPatchSpec(await bodyJson(c)), ifMatch(c)));
+  const sent = await readBody(c);
+  const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(nsPatchSpec(sent.json), ifMatch(c)));
   const empty = read.t === "ok" && Object.values(read.value[1][0]).every((f) => f.t === "none");
   const input: typeof read = empty ? err({ reason: "no fields", message: "give at least one field to change: archived, list_max_age_seconds" }) : read;
   return input.t === "err"
@@ -588,8 +604,9 @@ const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
     : (async () => {
         const [body, if_revision] = input.value[1];
         const placed = await place(c, names.nsPool(c.acc));
-        const answer = await bounded(
-          nsStub(c, ns).patch({ op: opOf(c), if_revision, archived: body.archived, list_max_age: body.list_max_age_seconds, shards: placed.shards }),
+        const answer = await call(
+          "entity",
+          () => nsStub(c, ns).patch({ op: opOf(c), hash: sent.hash, if_revision, archived: body.archived, list_max_age: body.list_max_age_seconds, shards: placed.shards }),
           P.LIMITS.rpc_entity_ms,
         );
         map(
@@ -599,7 +616,7 @@ const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
               ? noteNamespace(c.acc, ns, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age }, c.now)
               : none,
         );
-        return showEntity(c, answer, { noun: "namespace", created_status: 200, write: body.archived.t === "some" ? "listed" : "unlisted", touched: placed.touched, attrs: placed.attrs });
+        return showEntity(c, answer, { noun: "namespace", created_status: 200, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
 
@@ -638,7 +655,8 @@ const mintToken = async (env: Cloudflare.Env, request: Request, principal: Princ
 };
 
 const revokeToken = async (c: Call): Promise<Answer> => {
-  const body = both(noQuery(c.url.searchParams), revokeSpec(await bodyJson(c)));
+  const sent = await readBody(c);
+  const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
   const config = c.ctx.exports.AccountConfigDO.getByName(names.accountName(c.acc), within(P.LIMITS.rpc_config_ms));
   // Exactly one form: {tid, exp} for one token, or {before} for every token issued earlier.
   const revoke: Option<Revoke> =
@@ -678,7 +696,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "ns_create":
       return createNamespace(c, r.ns, r.display_name);
     case "ns_get":
-      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await bounded(nsStub(c, r.ns).get(), P.LIMITS.rpc_entity_ms), read("namespace"));
+      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await call("entity", () => nsStub(c, r.ns).get(), P.LIMITS.rpc_entity_ms), read("namespace"));
     case "ns_patch":
       return patchNamespace(c, r.ns);
     case "ns_audit":
@@ -690,7 +708,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "issue_put":
       return createIssue(c, r.ns, some({ key: r.key, display_key: r.display_key }));
     case "issue_get":
-      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await bounded(issueStub(c, r.ns, r.key).get(), P.LIMITS.rpc_entity_ms), read("issue"));
+      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await call("entity", () => issueStub(c, r.ns, r.key).get(), P.LIMITS.rpc_entity_ms), read("issue"));
     case "issue_patch":
       return patchIssue(c, r.ns, r.key);
     case "comment_list":
@@ -743,17 +761,15 @@ const audit = async (c: Call, ns: Ns): Promise<Answer> => {
   const rows = getOr(map(top, (t) => t.rows), []);
   const verdicts = await Promise.all(
     rows.map(async (row) => {
-      // A row id that is not a valid key cannot name an entity: it reads as unreachable.
-      const answer = await match(names.key(row.id), {
-        some: (k) =>
-          bounded(
-            Promise.resolve(c.ctx.exports.IssueDO.getByName(names.issueName(c.acc, ns, k), within(P.LIMITS.rpc_entity_ms)).audit({ shard, revision: row.revision })),
-            P.LIMITS.rpc_entity_ms,
-          ),
-        none: () => Promise.resolve(none),
-      });
+      // The row's id is its entity's name: ask that entity directly.
+      const answer = await call(
+        "entity",
+        () => c.ctx.exports.IssueDO.getByName(row.id, within(P.LIMITS.rpc_entity_ms)).audit({ shard, revision: row.revision }),
+        P.LIMITS.rpc_entity_ms,
+      );
       return {
-        key: row.id,
+        key: row.display_id,
+        entity: row.id,
         row_revision: row.revision,
         verdict: getOr<string>(map(answer, (a) => a.verdict), "unreachable"),
         revision: getOr(map(answer, (a) => a.revision), 0),

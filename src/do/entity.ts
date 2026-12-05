@@ -10,7 +10,8 @@ import type { Option } from "../core/option.ts";
 import { getOr, map, match, none, option, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
-import { bounded, within } from "../rpc.ts";
+import { object, str } from "../core/decode.ts";
+import { bounded, call, door, within } from "../rpc.ts";
 import { annotate, transition } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
@@ -38,7 +39,7 @@ export type Kind = Readonly<{
 const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
   one INTEGER PRIMARY KEY CHECK (one = 1),
   acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
-  create_token TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+  create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
 
 export type AuditVerdict = "ok" | "absent" | "orphan" | "behind" | "ahead";
 export type AuditReply = Readonly<{ verdict: AuditVerdict; revision: number; indexed_revision: number }>;
@@ -83,8 +84,9 @@ const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
 
 // `since`: the number of shard calls sent before this request began. A request owns only the calls sent
 // after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
-// The bounded log of applied ops. `n` is the rowid: pruning keeps the newest LIMITS.op_log by max(n).
-const OP_DDL = "CREATE TABLE IF NOT EXISTS op (n INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE)";
+// The bounded log of applied patches: key, request hash and time. Kept for LIMITS.op_memory_ms, at most LIMITS.op_log rows.
+export type Seen = "new" | "same" | "different";
+const OP_DDL = "CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL)";
 const GONE_DDL = "CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY)";
 
 type Watch = { since: number; touched: Touch[]; pool_version: number };
@@ -121,8 +123,8 @@ export abstract class EntityDO extends DurableObject {
         [IDENTITY_DDL, ...this.kind().ddl].forEach((ddl) => sql.exec(ddl));
         const i = e.identity;
         sql.exec(
-          "INSERT INTO identity (one, acc, ns, key, display_key, create_token, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
-          ...[i.acc, i.ns, i.id, i.display, i.create_token, i.creator, i.created_at],
+          "INSERT INTO identity (one, acc, ns, key, display_key, create_token, create_hash, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+          ...[i.acc, i.ns, i.id, i.display, i.create_token, i.create_hash, i.creator, i.created_at],
         );
         break;
       }
@@ -132,8 +134,8 @@ export abstract class EntityDO extends DurableObject {
       case "store_comment": {
         const c = e.comment;
         sql.exec(
-          "INSERT OR REPLACE INTO comment (seq, op, author, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-          ...[c.seq, c.op, c.author, c.body, c.created_at, c.updated_at],
+          "INSERT OR REPLACE INTO comment (seq, op, hash, author, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          ...[c.seq, c.op, c.hash, c.author, c.body, c.created_at, c.updated_at],
         );
         break;
       }
@@ -145,21 +147,34 @@ export abstract class EntityDO extends DurableObject {
         break;
       case "store_op":
         sql.exec(OP_DDL);
-        sql.exec("INSERT OR IGNORE INTO op (key) VALUES (?)", e.op);
-        sql.exec("DELETE FROM op WHERE n <= (SELECT max(n) FROM op) - ?", LIMITS.op_log);
+        sql.exec("INSERT OR IGNORE INTO op (key, hash, at) VALUES (?, ?, ?)", e.op, e.hash, Date.now());
+        // Bounded twice: by age, and by count.
+        sql.exec("DELETE FROM op WHERE at < ?", Date.now() - LIMITS.op_memory_ms);
+        sql.exec("DELETE FROM op WHERE key IN (SELECT key FROM op ORDER BY at DESC LIMIT -1 OFFSET ?)", LIMITS.op_log);
         break;
       case "call_shard":
+      case "retry_at":
+      case "retry_cancel":
         break;
     }
   }
 
   // Has this entity already applied a write with this op id? A replay is reported: it means a client or the
   // runtime retried, which is worth seeing.
-  protected seen(op: string): boolean {
+  protected seen(op: string, hash: string): Seen {
     const sql = this.ctx.storage.sql;
-    const found = hasTable(sql, "op") && [...sql.exec("SELECT 1 FROM op WHERE key = ?", op)].length > 0;
-    (found ? [op] : []).forEach(() => annotate("idempotency.replay", { method: "patch", outcome: "replayed" }));
-    return found;
+    const held = hasTable(sql, "op") ? one(sql, object({ hash: str }), "SELECT hash FROM op WHERE key = ? AND at >= ?", op, Date.now() - LIMITS.op_memory_ms) : none;
+    const seen: Seen = held.t === "none" ? "new" : held.value.hash === hash ? "same" : "different";
+    (seen === "new" ? [] : [seen]).forEach((s) => annotate("idempotency.replay", { method: "patch", outcome: s === "same" ? "replayed" : "key_reused" }));
+    return seen;
+  }
+
+  // The retry timer fired: something this entity sent to its shard was never confirmed.
+  override alarm(): void {
+    const entity = this.current().entity;
+    const behind = entity.t === "live" && entity.sync.indexed_revision < entity.sync.revision;
+    annotate("index.retry", { method: "alarm", outcome: behind ? "retrying" : "nothing_to_do" });
+    this.dispatch({ t: "alarm" });
   }
 
   // One transition: decide, commit, then let the calls leave.
@@ -169,7 +184,22 @@ export abstract class EntityDO extends DurableObject {
     const step = E.step(was, m, { now: Date.now() });
     this.ctx.storage.transactionSync(() => step.effects.forEach((e) => this.persist(e)));
     this.state = some(step.state);
-    step.effects.forEach((e) => (e.t === "call_shard" ? this.ctx.waitUntil(this.callShard(e)) : none));
+    step.effects.forEach((e) => {
+      switch (e.t) {
+        case "call_shard":
+          return this.ctx.waitUntil(this.callShard(e));
+        case "retry_at":
+          return this.ctx.waitUntil(this.ctx.storage.setAlarm(e.at));
+        case "retry_cancel":
+          return this.ctx.waitUntil(this.ctx.storage.deleteAlarm());
+        case "store_identity":
+        case "store":
+        case "store_op":
+        case "store_comment":
+        case "delete_comment":
+          return none;
+      }
+    });
     const after = step.state.entity;
     const committed = after.t === "live" && after.sync.revision > (before.t === "live" ? before.sync.revision : 0);
     const calling = step.effects.some((e) => e.t === "call_shard");
@@ -182,7 +212,7 @@ export abstract class EntityDO extends DurableObject {
     const row = eventOf(this.kind().cls, live, said);
     this.ctx.waitUntil(
       bounded(
-        this.env.EVENTS.send([row]).then(
+        door.pass("stream.send", () => this.env.EVENTS.send([row])).then(
           () => true,
           () => false,
         ),
@@ -195,7 +225,9 @@ export abstract class EntityDO extends DurableObject {
     this.sent += 1;
     const seq = this.sent;
     const stub = this.ctx.exports.IndexShard.getByName(e.shard, within(LIMITS.rpc_shard_write_ms));
-    const answer = await bounded(stub.put({ shard: e.shard, row: e.row }), LIMITS.rpc_shard_write_ms);
+    // The row is filed under this object's own name, so the shard's row leads straight back here.
+    const row = { ...e.row, id: getOr(option(this.ctx.id.name), e.row.id) };
+    const answer = await call("shard.put", () => stub.put({ shard: e.shard, row }), LIMITS.rpc_shard_write_ms);
     const result: E.ShardResult = match(answer, { some: (a) => a.outcome, none: () => "error" });
     [...this.watches].filter((w) => seq > w.since).forEach((w) => {
       w.touched.push({ cls: "shard", name: e.shard, via: "direct" });
@@ -297,10 +329,16 @@ export abstract class EntityDO extends DurableObject {
     return { outcome, entity: none, created: false, indexed: false, index_lag_ms: none, pool_version: 0, touched: [this.self()] };
   }
 
+  // What stops a write before it reaches the machine. A key seen with another request is refused; a new
+  // write to an archived namespace is refused; a replay goes through and is answered.
+  protected gate(seen: Seen, archived: boolean): Option<Fail> {
+    return seen === "different" ? some("key_reused") : seen === "new" && archived ? some("archived") : none;
+  }
+
   // This entity exists and was created with this token: a create carrying it is a replay.
-  protected createdWith(token: string): boolean {
+  protected createdWith(token: string, hash: string): Seen {
     const entity = this.current().entity;
-    return entity.t === "live" && entity.identity.create_token === token;
+    return entity.t === "live" && entity.identity.create_token === token ? (entity.identity.create_hash === hash ? "same" : "different") : "new";
   }
 
   // The op of a comment that was added and later removed. A retry of that add must not add it again.
@@ -314,10 +352,11 @@ export abstract class EntityDO extends DurableObject {
     const started = Date.now();
     // An add whose op already has a comment is a replay: the comment is returned, nothing is added.
     const replayed = m.t === "comment_add" && m.replay.t === "some";
+    const reused = m.t === "comment_add" && m.replay.t === "some" && m.replay.value.hash !== m.hash;
     const gone = m.t === "comment_add" && !replayed && this.exists() && this.removedOp(m.op);
-    (replayed || gone ? [m.t] : []).forEach((method) => annotate("idempotency.replay", { method, outcome: gone ? "removed" : "replayed" }));
+    (replayed || gone ? [m.t] : []).forEach((method) => annotate("idempotency.replay", { method, outcome: gone ? "removed" : reused ? "key_reused" : "replayed" }));
     const base = { replayed, touched: [this.self()] };
-    const refusal: Option<Fail> = gone ? some("conflict") : archived && !replayed ? some("archived") : none;
+    const refusal: Option<Fail> = reused ? some("key_reused") : gone ? some("conflict") : archived && !replayed ? some("archived") : none;
     const reply: E.Reply = refusal.t === "some" ? { t: "fail", outcome: refusal.value } : this.dispatch(m);
     // Adding or removing a comment changes the issue's row: wait for the index like any listed write.
     const entity = this.current().entity;

@@ -15,12 +15,33 @@ Lists come from index shards, also Durable Objects. An issue has one home shard 
 A few rules hold the design together:
 
 - **Entity first, index second.** The index is derived. If it is slow or down, writes still commit.
+- **The issue repairs its own listing.** It arms a timer (a Durable Object alarm) when its row leaves for the shard and cancels it when the shard confirms. If the confirmation never comes, the timer sends the row again, at waits that double with the age of the change, for at most an hour. No counter is stored: the wait is derived from the change's age.
+- **A shard row is filed under its issue's own object name,** so the audit goes from a row straight to the issue that owns it.
 - **Shards never refuse.** A shard reports its size and write rate in every answer; the pool seals full shards and adds new ones. Growth is announced to readers before any writer uses it.
 - **Every call between objects has a time bound, is idempotent and is safe to retry.**
 - **The state machines are plain functions** ([`src/core/`](../src/core)), checked by a model checker that explores interleavings and lost messages ([`test/checker/`](../test/checker)), with mutation tests that prove the checker catches each broken rule.
 - **Requests are decoded against one declared contract** ([`src/entry/check.ts`](../src/entry/check.ts)): what is not declared is refused.
 
 The full design is in [`spec.md`](../spec.md). The build log, with every production measurement and every mistake, is in [`notebook/`](../notebook/).
+
+## Fault injection
+
+Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`. In production the door does nothing. [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).
+
+A fault is either **dropped** (the call is never sent) or **reply lost** (the call runs and its answer is lost). They are different failures, and the second is the one that makes idempotency necessary.
+
+| Fault | While it lasts | Recovery |
+|---|---|---|
+| Index write dropped | `201`, `X-Indexed: false`, readable, not listed | The retry timer lists it; no client involved |
+| Index answer lost | `201`, `X-Indexed: false`, already listed | The retry is answered "already have it" and the timer stops |
+| Issue's object evicted with the write unconfirmed | Not listed | The timer survives the eviction and lists it |
+| Issue unreachable | `503`, nothing happened | The same key creates it |
+| Issue's answer lost | `503`, although it happened | The same key returns it; applied once (create, patch, comment) |
+| A shard unreadable | The list is `503`, never partial | The next list is complete |
+| Config unreadable | An unknown namespace takes no writes; an unknown account's token is refused | Both work when config returns |
+| Event stream down | Writes are unaffected | |
+
+The state machines themselves are checked separately by the model checker, where the retry timer is the only thing allowed to move the world to convergence, and a mutation that never arms it is caught.
 
 ## Reliability
 
