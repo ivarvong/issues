@@ -12,7 +12,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { array, object, str } from "../../src/core/decode.ts";
 import * as names from "../../src/core/names.ts";
 import type { Option } from "../../src/core/option.ts";
-import { andThen, getOr, map, match } from "../../src/core/option.ts";
+import { andThen, getOr, map, match, none } from "../../src/core/option.ts";
 import type { Site } from "../../src/rpc.ts";
 import { door } from "../../src/rpc.ts";
 import { errorCode, get, header, idem, mint, read, send, world } from "../support/client.ts";
@@ -173,4 +173,50 @@ test("event stream down: writes are unaffected", async () => {
   const made = await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
   expect([made.status, header(made, "x-indexed")]).toEqual([201, "true"]);
   expect(await listed(w, made)).toEqual(["a"]);
+});
+
+// ---- telemetry: trouble must be findable -------------------------------------------------------------
+
+const logged = (): (() => readonly string[]) => {
+  const spy = vi.spyOn(console, "log").mockImplementation(() => none);
+  return () => spy.mock.calls.map((c) => String(c[0]));
+};
+
+test("an unanswered call is reported with its site, how it failed and how long it took; an answered one is not", async () => {
+  const w = await world("f-telemetry");
+  const quiet = logged();
+  await send(w.token, "PUT", `${w.ns}/issues/a`, { title: "a" }, idem("a"));
+  expect(quiet().filter((l) => l.includes('"rpc.unanswered"'))).toEqual([]);
+  // every write records what the gateway believed about the namespace, and where that came from
+  expect(quiet().some((l) => l.includes('"span":"gate"') && l.includes('"gate.ns":"active"') && l.includes('"gate.source"'))).toBe(true);
+  expect(quiet().some((l) => l.includes('"span":"revocations"') && l.includes('"revocations.source"'))).toBe(true);
+  heal();
+  const loud = logged();
+  inject("entity", "drop");
+  await send(w.token, "PUT", `${w.ns}/issues/b`, { title: "b" }, idem("b"));
+  expect(loud().some((l) => l.includes('"rpc.unanswered"') && l.includes('"site":"entity"') && l.includes('"outcome":"error"') && l.includes('"took_ms"'))).toBe(true);
+});
+
+// ---- the pool record under concurrent change ---------------------------------------------------------
+
+test("a seal that lands while a growth step waits on its shards is not overwritten when that step resumes", async () => {
+  const named = andThen(names.acc("acme"), (a) => map(names.ns("f-race"), (n) => ({ pool: names.issuePool(a, n), account: names.accountName(a) })));
+  const { pool, account } = getOr(named, { pool: "", account: "" });
+  const config = exports.AccountConfigDO.getByName(account);
+  const gate = Promise.withResolvers<boolean>();
+  const count = { n: 0 };
+  vi.spyOn(door, "pass").mockImplementation((at, work) => {
+    count.n += at === "shard.pool" ? 1 : 0;
+    // the growth step's four announcements wait; everything after them goes straight through
+    return at === "shard.pool" && count.n <= 4 ? gate.promise.then(work) : pass(at, work);
+  });
+  const growing = config.grow({ pool, seen_version: 0 });
+  await settle();
+  const sealed = await config.seal({ pool, shard: `${pool}#0` });
+  expect(sealed.record.writable.includes(`${pool}#0`)).toBe(false);
+  gate.resolve(true);
+  await growing;
+  heal();
+  const after = await config.getPool({ pool });
+  expect([after.record.writable.includes(`${pool}#0`), after.record.version >= sealed.record.version, after.record.listable.length]).toEqual([false, true, 4]);
 });

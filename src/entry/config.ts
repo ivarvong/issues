@@ -6,6 +6,7 @@
 //   GET  /ns/{acc}/{ns}           namespace record      max-age=60, swr=300, sie=3600; not found: max-age=5
 //   GET  /revocations/{acc}       revocation record     max-age=30, swr=30, sie=3600
 import { WorkerEntrypoint } from "cloudflare:workers";
+import type { Aged } from "../cache.ts";
 import { memo, fresh } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
 import { array, bool, int, intOf, json, object, oneOf, str } from "../core/decode.ts";
@@ -37,7 +38,7 @@ const config = (ctx: Ctx, acc: names.Acc) => ctx.exports.AccountConfigDO.getByNa
 
 const servePool = async (ctx: Ctx, pool: string, version: Option<number>): Promise<Response> => {
   const acc = names.poolAcc(pool);
-  const answer = acc.t === "some" ? await bounded(config(ctx, acc.value).getPool({ pool }), P.LIMITS.rpc_config_ms) : none;
+  const answer = acc.t === "some" ? await call("config.source", () => config(ctx, acc.value).getPool({ pool }), P.LIMITS.rpc_config_ms) : none;
   return match(answer, {
     none: unavailable,
     some: (a) =>
@@ -53,7 +54,7 @@ const serveNamespace = async (ctx: Ctx, acc: Option<names.Acc>, ns: Option<names
   const name = andThen(acc, (a) => map(ns, (n) => names.nsName(a, n)));
   const answer =
     name.t === "some"
-      ? await bounded(ctx.exports.NamespaceDO.getByName(name.value, within(P.LIMITS.rpc_entity_ms)).get(), P.LIMITS.rpc_entity_ms)
+      ? await call("config.source", () => ctx.exports.NamespaceDO.getByName(name.value, within(P.LIMITS.rpc_entity_ms)).get(), P.LIMITS.rpc_entity_ms)
       : none;
   const tag = `ns:${getOr(name, "")}`;
   return match(answer, {
@@ -66,7 +67,7 @@ const serveNamespace = async (ctx: Ctx, acc: Option<names.Acc>, ns: Option<names
 };
 
 const serveRevocations = async (ctx: Ctx, acc: Option<names.Acc>): Promise<Response> => {
-  const answer = acc.t === "some" ? await bounded(Promise.resolve(config(ctx, acc.value).getRevocations()), P.LIMITS.rpc_config_ms) : none;
+  const answer = acc.t === "some" ? await call("config.source", () => config(ctx, acc.value).getRevocations(), P.LIMITS.rpc_config_ms) : none;
   return match(answer, {
     none: unavailable,
     some: (a) => reply(200, { revoked_before: a.revoked_before, revoked: a.revoked }, REVOCATIONS, `revocations:${getOr<string>(acc, "")}`, a.touched),
@@ -117,7 +118,10 @@ const read = async <T>(ctx: Ctx, path: string, d: Decoder<T>): Promise<Option<Fe
 };
 
 const seg = encodeURIComponent;
-export type Read<T> = Readonly<{ value: T; touched: Touched }>;
+// `source`: where the value came from. memory: this isolate's copy, within the staleness bound. config: read
+// now (through the edge cache). stale: config was unreadable and an older copy was used. default: nothing held.
+export type Source = "memory" | "config" | "stale" | "default";
+export type Read<T> = Readonly<{ value: T; touched: Touched; source: Source; age_ms: number }>;
 
 // Pool record: memory, then the cached entrypoint, then stale memory, then the built-in default.
 // A stale record is always safe for writers, and the version echo makes it safe for listers.
@@ -140,14 +144,14 @@ export const readPool = (_ctx: Ctx, pool: string, now: number): Promise<Read<P.P
   // any stale record is: writers may use it, and listers are corrected by the echo.
   const held = map(pools.get(pool, now), (h) => h.value);
   map(held, (record) => pools.set(pool, record, now)); // keep what is in use from ageing out
-  return Promise.resolve({ value: getOr(held, P.defaultRecord(pool)), touched: [] });
+  return Promise.resolve({ value: getOr(held, P.defaultRecord(pool)), touched: [], source: held.t === "some" ? "memory" : "default", age_ms: 0 });
 };
 
 export const readPoolVersion = async (ctx: Ctx, pool: string, version: number, now: number): Promise<Option<Read<P.PoolRecord>>> => {
   const fetched = await read(ctx, `/pool/${seg(pool)}/${version}`, poolRecordOf);
   const value = andThen(fetched, (f) => f.value);
   map(newest(value, map(pools.get(pool, now), (h) => h.value)), (record) => pools.set(pool, record, now));
-  return map(value, (record) => ({ value: record, touched: getOr(map(fetched, (f) => f.touched), []) }));
+  return map(value, (record) => ({ value: record, touched: getOr(map(fetched, (f) => f.touched), []), source: "config", age_ms: 0 }));
 };
 
 // Namespace record. "unknown": config is unreachable and nothing recent is held.
@@ -159,6 +163,10 @@ const UNKNOWN: NsView = { status: "unknown", list_max_age: P.LIMITS.list_max_age
 // How stale a namespace record or a revocation list may be: an archive or a revocation is in force
 // everywhere within twice this (this memo, then the edge cache behind it).
 const STALE_MS = 5_000;
+const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>): Readonly<{ source: Source; age_ms: number }> => ({
+  source: recent ? "memory" : read_now ? "config" : held.t === "some" ? "stale" : "default",
+  age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
+});
 const namespaces = memo<NsView>(10_000);
 const nsRecord = object({ exists: bool, archived: bool, list_max_age: int });
 export const readNamespace = async (ctx: Ctx, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsView>> => {
@@ -173,6 +181,7 @@ export const readNamespace = async (ctx: Ctx, acc: names.Acc, ns: names.Ns, now:
   return {
     value: getOr(recent.t === "some" ? recent : view.t === "some" ? view : fresh(held, 3_600_000), UNKNOWN),
     touched: getOr(map(fetched, (f) => f.touched), []),
+    ...sourceOf(recent.t === "some", view.t === "some", held),
   };
 };
 export const noteNamespace = (acc: names.Acc, ns: names.Ns, view: NsView, now: number): void => namespaces.set(names.nsName(acc, ns), view, now);
@@ -186,9 +195,16 @@ export const readRevocations = async (ctx: Ctx, acc: names.Acc, now: number): Pr
   const fetched = recent.t === "some" ? none : await read(ctx, `/revocations/${seg(acc)}`, revocationRecord);
   const value = andThen(fetched, (f) => f.value);
   map(value, (r) => revocations.set(acc, r, now));
-  return map(recent.t === "some" ? recent : value.t === "some" ? value : fresh(held, 3_600_000), (r) => ({
+  const checked = map(recent.t === "some" ? recent : value.t === "some" ? value : fresh(held, 3_600_000), (r): Read<Revocations> => ({
     value: r,
     touched: getOr(map(fetched, (f) => f.touched), []),
+    ...sourceOf(recent.t === "some", value.t === "some", held),
   }));
+  // What this request checked the token against. A revoked token that was accepted shows here as an old copy.
+  annotate("revocations", match(checked, {
+    some: (r) => ({ "revocations.source": r.source, "revocations.age_ms": r.age_ms, "revocations.count": r.value.revoked.length }),
+    none: () => ({ "revocations.source": "none", "revocations.age_ms": -1, "revocations.count": 0 }),
+  }));
+  return checked;
 };
 export const noteRevocations = (acc: names.Acc, r: Revocations, now: number): void => revocations.set(acc, r, now);

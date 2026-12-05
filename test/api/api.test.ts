@@ -1,8 +1,10 @@
 // API behaviour of the real Worker in workerd, following bin/smoke.ts. One namespace per test.
+import { evictAllDurableObjects } from "cloudflare:test";
 import { expect, test } from "vitest";
 import { array, int, json, object, str } from "../../src/core/decode.ts";
 import { getOr, map, none, some } from "../../src/core/option.ts";
 import { call, errorCode, get, header, idem, mint, narrow, read, send, world } from "../support/client.ts";
+import type { Got } from "../support/client.ts";
 
 const issue = object({ key: str, title: str, body: str, state: str, revision: int, comment_count: int });
 
@@ -312,4 +314,50 @@ test("revoking a token revokes every token minted from it", async () => {
   expect((await send(w.token, "POST", "/v1/tokens/revoke", { tid: made.tid, exp: made.exp })).status).toBe(200);
   expect([(await get(made.token, w.ns)).status, (await get(child, w.ns)).status, (await get(grandchild, w.ns)).status]).toEqual([401, 401, 401]);
   expect((await get(w.token, w.ns)).status).toBe(200);
+});
+
+// ---- storage audit of 2026-12-05 ----
+
+test("a label filter pages in both directions and returns exactly the labelled issues", async () => {
+  const w = await world("api-labelpage");
+  const made = await Promise.all(["a", "b", "c", "d", "e"].map((k, i) => send(w.token, "PUT", `${w.ns}/issues/${k}`, { title: k, labels: i % 2 === 0 ? ["bug"] : ["other"] }, idem(k))));
+  expect(made.map((m) => header(m, "x-indexed"))).toEqual(Array(5).fill("true"));
+  const item = object({ items: array(object({ key: str })) });
+  const walk = async (path: string, seen: readonly string[]): Promise<readonly string[]> => {
+    const page = await get(w.token, path);
+    const keys = [...seen, ...getOr(map(read(page, item), (b) => b.items.map((i) => i.key)), [])];
+    const link = header(page, "link");
+    const next = link.includes('rel="next"') ? some(new URL(link.slice(1, link.indexOf(">")))) : none;
+    return next.t === "some" && keys.length < 10 ? walk(`${next.value.pathname}${next.value.search}`, keys) : keys;
+  };
+  expect([...(await walk(`${w.ns}/issues?labels=bug&per_page=1&direction=asc`, []))].toSorted()).toEqual(["a", "c", "e"]);
+  expect([...(await walk(`${w.ns}/issues?labels=bug&per_page=2`, []))].toSorted()).toEqual(["a", "c", "e"]);
+  expect([...(await walk(`${w.ns}/issues?labels=bug&per_page=1&sort=updated`, []))].toSorted()).toEqual(["a", "c", "e"]);
+  expect(await walk(`${w.ns}/issues?labels=none-such`, [])).toEqual([]);
+});
+
+test("single-token revocations are bounded: past the bound a revocation is refused, never dropped", async () => {
+  const token = await mint("revoke-cap");
+  const exp = Math.floor(Date.now() / 1000) + 600;
+  const revoke = (tid: string): Promise<Got> => send(token, "POST", "/v1/tokens/revoke", { tid, exp });
+  const first = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map((i) => revoke(`00000000-0000-4000-8000-00000000000${i}`)));
+  expect(first.map((r) => r.status)).toEqual(Array(8).fill(200));
+  const over = await revoke("00000000-0000-4000-8000-000000000009");
+  expect([over.status, errorCode(over)]).toEqual([409, "revocation_limit"]);
+  // one already held is still a success, and revoking by time always works
+  expect((await revoke("00000000-0000-4000-8000-000000000001")).status).toBe(200);
+  expect((await send(token, "POST", "/v1/tokens/revoke", { before: 1 })).status).toBe(200);
+});
+
+test("the body survives writes that do not touch it, and an eviction", async () => {
+  const w = await world("api-body");
+  const at = `${w.ns}/issues/a`;
+  await send(w.token, "PUT", at, { title: "a", body: "first" }, idem("a"));
+  await send(w.token, "PATCH", at, { labels: ["bug"] }, idem("p1"));
+  await send(w.token, "POST", `${at}/comments`, { body: "c" }, idem("c"));
+  const body = object({ body: str, revision: int });
+  expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: "first", revision: 3 });
+  await send(w.token, "PATCH", at, { body: "second" }, idem("p2"));
+  await evictAllDurableObjects();
+  expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: "second", revision: 4 });
 });

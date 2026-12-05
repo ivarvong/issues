@@ -36,6 +36,8 @@ export const LIMITS = {
   // Patch replay memory: a patch's key is remembered for this long, and at most this many keys per entity.
   op_memory_ms: 86_400_000,
   op_log: 1024,
+  // Single-token revocations an account can hold at once. The record is read by every isolate every few seconds.
+  max_revoked: 1_000,
   // Index retries: first wait, and the age of an unlisted change past which the timer stops being armed.
   retry_first_ms: 1_000,
   retry_horizon_ms: 3_600_000,

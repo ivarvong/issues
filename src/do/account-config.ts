@@ -10,7 +10,7 @@ import { andThen, getOr, map, none, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import type { Revocations } from "../core/token.ts";
 import type { Outcome, Touch, Touched } from "../core/types.ts";
-import { bounded, limitsOf, within } from "../rpc.ts";
+import { call, limitsOf, within } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
@@ -19,7 +19,8 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS revoked (tid TEXT PRIMARY KEY, exp INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL)",
 ];
-const MAX_REVOKED = 10_000; // bounds the revocation record
+// The revocation record is bounded (LIMITS.max_revoked). At the bound, a single-token revocation is refused
+// and the caller revokes by time instead. A revocation is never silently left out of the record.
 
 const growthOf: Decoder<P.Growth> = (u) =>
   andThen(object({ t: oneOf(["stable", "announcing", "opening"]), fresh: maybe(array(str)), pending: maybe(array(str)) })(u), (g): Option<P.Growth> => {
@@ -37,7 +38,7 @@ const growthOf: Decoder<P.Growth> = (u) =>
 export const poolRecordOf: Decoder<P.PoolRecord> = object({ version: int, listable: array(str), writable: array(str), growth: growthOf });
 
 export type PoolReply = Readonly<{ outcome: Outcome; record: P.PoolRecord; touched: Touched }>;
-export type RevocationsReply = Readonly<{ outcome: Outcome; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
+export type RevocationsReply = Readonly<{ outcome: Outcome; full: boolean; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
 export type Revoke = Readonly<{ t: "token"; tid: string; exp: number }> | Readonly<{ t: "before"; before: number }>;
 
 type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;
@@ -73,7 +74,7 @@ export class AccountConfigDO extends DurableObject {
     const answers = await Promise.all(
       calls.map(async (c) => {
         const stub = this.ctx.exports.IndexShard.getByName(c.shard, within(P.LIMITS.rpc_shard_write_ms));
-        const answer = await bounded(Promise.resolve(stub.setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable })), P.LIMITS.rpc_shard_write_ms);
+        const answer = await call("shard.pool", () => stub.setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable }), P.LIMITS.rpc_shard_write_ms);
         return { call: c, acked: answer.t === "some" };
       }),
     );
@@ -85,7 +86,10 @@ export class AccountConfigDO extends DurableObject {
           const next = P.poolStep(pool, acc.record, { t: "ack", shard: a.call.shard, version: a.call.pool_version }, limits);
           return { record: next.record, effects: [...acc.effects, ...next.effects] };
         },
-        { record: st.record, effects: [] },
+        // Folded onto the record as stored NOW, not as it was before the calls: another request may have
+        // moved the pool while this one waited, and an ack for a version that is no longer current counts
+        // for nothing. From here to the store there is no await, so nothing can come between.
+        { record: this.stored(pool), effects: [] },
       );
     const all_touched = [...touched, ...calls.map((c): Touch => ({ cls: "shard", name: c.shard, via: "direct" }))];
     return folded.effects.length > 0 ? this.drive(pool, folded, all_touched) : { record: folded.record, touched: all_touched };
@@ -115,34 +119,37 @@ export class AccountConfigDO extends DurableObject {
     const exists = hasTable(sql, "revoked");
     return {
       revoked_before: exists ? getOr(map(one(sql, object({ revoked_before: int }), "SELECT revoked_before FROM revocation"), (r) => r.revoked_before), 0) : 0,
-      revoked: exists ? all(sql, object({ tid: str }), "SELECT tid FROM revoked ORDER BY exp DESC LIMIT ?", MAX_REVOKED).map((r) => r.tid) : [],
+      // The table never holds more than LIMITS.max_revoked unexpired rows (see `revoke`), so this is the whole set.
+      revoked: exists ? all(sql, object({ tid: str }), "SELECT tid FROM revoked WHERE exp > ?", Math.floor(Date.now() / 1000)).map((r) => r.tid) : [],
     };
   }
 
   getRevocations(): RevocationsReply {
-    return { outcome: "ok", ...this.revocations(), touched: [this.self()] };
+    return { outcome: "ok", full: false, ...this.revocations(), touched: [this.self()] };
   }
 
   revoke(i: Revoke): RevocationsReply {
     const sql = this.ctx.storage.sql;
     const now_s = Math.floor(Date.now() / 1000);
-    this.ctx.storage.transactionSync(() => {
+    const max = limitsOf(this.env).max_revoked;
+    const full = this.ctx.storage.transactionSync(() => {
       DDL.forEach((ddl) => sql.exec(ddl));
       sql.exec("DELETE FROM revoked WHERE exp <= ?", now_s); // expired entries are dropped on later writes
+      const held = getOr(map(one(sql, object({ n: int }), "SELECT count(*) AS n FROM revoked WHERE tid != ?", i.t === "token" ? i.tid : ""), (r) => r.n), 0);
       switch (i.t) {
         case "token":
-          sql.exec("INSERT OR REPLACE INTO revoked (tid, exp) VALUES (?, ?)", i.tid, i.exp);
-          break;
+          (held < max ? [i] : []).forEach((r) => sql.exec("INSERT OR REPLACE INTO revoked (tid, exp) VALUES (?, ?)", r.tid, r.exp));
+          return held >= max;
         case "before":
           sql.exec(
             "INSERT INTO revocation (one, revoked_before) VALUES (1, ?) ON CONFLICT (one) DO UPDATE SET revoked_before = max(revoked_before, excluded.revoked_before)",
             i.before,
           );
-          break;
+          return false;
       }
     });
-    annotate("config.transition", { method: "revoke", outcome: "ok" });
-    return this.getRevocations();
+    annotate("config.transition", { method: "revoke", outcome: full ? "full" : "ok" });
+    return { ...this.getRevocations(), full };
   }
 
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.

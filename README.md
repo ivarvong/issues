@@ -395,6 +395,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 409 | `conflict` | The key exists and was created with another `Idempotency-Key`; or a comment add is retried after its comment was removed | It already happened: `GET` it |
 | 409 | `archived` | The namespace is archived | |
 | 422 | `key_reused` | This `Idempotency-Key` was already used here with a different body | Use a new key for a new write |
+| 409 | `revocation_limit` | The account already holds 1,000 single-token revocations | Revoke by time with `{"before": ...}` |
 | 412 | `precondition_failed` | `If-Match` is not the current revision | Read again, then retry |
 | 500 | `internal` | A bug in the service. It is recorded | Report it |
 | 503 | `unavailable`, `list_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry with backoff and the same `Idempotency-Key` |
@@ -413,6 +414,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | `per_page` | 100 |
 | Token lifetime | 90 days |
 | Patch replay memory | 24 hours, at most 1,024 patches per issue |
+| Single-token revocations held at once | 1,000 per account; they leave when the token would have expired |
 
 There is no request rate limit today.
 

@@ -14,11 +14,14 @@ import { one } from "./sql.ts";
 const DDL = [
   `CREATE TABLE IF NOT EXISTS issue (
     one INTEGER PRIMARY KEY CHECK (one = 1),
-    updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
+    updated_at INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
     labels TEXT NOT NULL, assignee TEXT,
     comment_count INTEGER NOT NULL DEFAULT 0, next_comment_seq INTEGER NOT NULL DEFAULT 1,
     revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
     last_op TEXT NOT NULL)`,
+  // The body is up to 1 MiB and changes rarely; the issue row is rewritten on every write and again when the
+  // index confirms. Kept apart, a comment or a label change does not rewrite the body.
+  "CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 1), body TEXT NOT NULL)",
   `CREATE TABLE IF NOT EXISTS comment (
     seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
@@ -60,7 +63,7 @@ const kind: Kind = {
   selfName: (i) =>
     andThen(names.acc(i.acc), (a) => andThen(names.ns(i.ns), (n) => map(names.key(i.id), (k) => names.issueName(a, n, k)))),
   load: (sql, identity) =>
-    map(one(sql, issueRow, "SELECT * FROM issue"), (r) => ({
+    map(one(sql, issueRow, "SELECT issue.*, body.body FROM issue JOIN body ON body.one = issue.one"), (r) => ({
       t: "live",
       identity,
       data: {
@@ -77,18 +80,22 @@ const kind: Kind = {
       last_op: r.last_op,
       sync: { revision: r.revision, indexed_revision: r.indexed_revision, home: r.shard },
     })),
-  save: (sql, l) => {
+  save: (sql, l, was) => {
     switch (l.data.t) {
-      case "issue":
+      case "issue": {
+        const body = l.data.body;
+        const same = was.t === "live" && was.data.t === "issue" && was.data.body === body;
+        (same ? [] : [body]).forEach((b) => sql.exec("INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)", b));
         sql.exec(
-          `INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count,
+          `INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, assignee, comment_count,
              next_comment_seq, revision, shard, indexed_revision, last_op)
-           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ...[l.updated_at, l.data.title, l.data.body, l.data.state, JSON.stringify(l.data.labels)],
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...[l.updated_at, l.data.title, l.data.state, JSON.stringify(l.data.labels)],
           ...[nullable(l.data.assignee), l.data.comment_count, l.data.next_comment_seq, l.sync.revision],
           ...[nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
         );
         break;
+      }
       case "ns":
         break;
     }

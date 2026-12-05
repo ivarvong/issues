@@ -100,3 +100,18 @@ bin/ship.sh            # every gate, then deploy, then smoke-test production
 | [`bin/audit.ts`](../bin/audit.ts), [`bin/repair.ts`](../bin/repair.ts) | Compare the index with the issues, and re-list anything missing |
 
 Telemetry is Workers Observability traces plus one wide event per write to a Cloudflare Pipeline. Neither carries tokens, titles or bodies.
+
+Every trouble path has a line, so a wrong answer can be traced to its cause:
+
+| Line (`span`) | Says |
+|---|---|
+| `gateway` | one per request: operation, status, outcome, touches |
+| `gate` | what a write believed about its namespace (`gate.ns`), where that came from (`gate.source`: `memory`, `config`, `stale`, `default`) and how old it was (`gate.age_ms`) |
+| `revocations` | what a request checked its token against: source, age and count |
+| `rpc.unanswered` | a call that failed or outlived its bound: `site`, `outcome` (`timeout` or `error`), `took_ms`, `bound_ms`, and for errors the runtime's `retryable` and `overloaded` flags |
+| `index.behind`, `index.retry` | an index write was not confirmed; the retry timer fired |
+| `idempotency.replay` | a write was answered as a replay, or refused as a re-used key |
+| `storage.undecodable` | a stored row did not decode: table and count |
+| `stream.send` | the event stream did not take a row |
+
+Every span carries the code version that ran it. Storage is documented in [sql.md](sql.md).

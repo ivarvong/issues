@@ -33,7 +33,8 @@ export type Kind = Readonly<{
   ddl: readonly string[];
   selfName: (i: Omit<E.Identity, "created_at">) => Option<string>;
   load: (sql: SqlStorage, identity: E.Identity) => Option<E.Live>;
-  save: (sql: SqlStorage, live: E.Live) => void;
+  // `was`: the entity before this write, so a store can skip what did not change.
+  save: (sql: SqlStorage, live: E.Live, was: E.Entity) => void;
 }>;
 
 const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
@@ -120,7 +121,8 @@ export abstract class EntityDO extends DurableObject {
     const sql = this.ctx.storage.sql;
     switch (e.t) {
       case "store_identity": {
-        [IDENTITY_DDL, ...this.kind().ddl].forEach((ddl) => sql.exec(ddl));
+        // The whole schema, once, in the transaction that creates the entity. No other statement creates a table.
+        [IDENTITY_DDL, ...this.kind().ddl, OP_DDL, GONE_DDL].forEach((ddl) => sql.exec(ddl));
         const i = e.identity;
         sql.exec(
           "INSERT INTO identity (one, acc, ns, key, display_key, create_token, create_hash, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -129,7 +131,7 @@ export abstract class EntityDO extends DurableObject {
         break;
       }
       case "store":
-        this.kind().save(sql, e.live);
+        this.kind().save(sql, e.live, this.current().entity);
         break;
       case "store_comment": {
         const c = e.comment;
@@ -141,16 +143,18 @@ export abstract class EntityDO extends DurableObject {
       }
       case "delete_comment":
         // Remember the op, so a retry of the add that made this comment does not add it again.
-        sql.exec(GONE_DDL);
         sql.exec("INSERT OR IGNORE INTO gone (op) SELECT op FROM comment WHERE seq = ?", e.seq);
         sql.exec("DELETE FROM comment WHERE seq = ?", e.seq);
         break;
       case "store_op":
-        sql.exec(OP_DDL);
-        sql.exec("INSERT OR IGNORE INTO op (key, hash, at) VALUES (?, ?, ?)", e.op, e.hash, Date.now());
-        // Bounded twice: by age, and by count.
-        sql.exec("DELETE FROM op WHERE at < ?", Date.now() - LIMITS.op_memory_ms);
-        sql.exec("DELETE FROM op WHERE key IN (SELECT key FROM op ORDER BY at DESC LIMIT -1 OFFSET ?)", LIMITS.op_log);
+        // REPLACE, not IGNORE: a key whose earlier row has expired but is not yet pruned must be recorded
+        // again, or a retry of this write would be applied twice. A replaced row gets a new rowid, so
+        // rowid order is time order, and both bounds are index seeks with no scan and no sort.
+        sql.exec("INSERT OR REPLACE INTO op (key, hash, at) VALUES (?, ?, ?)", e.op, e.hash, Date.now());
+        // By count: nothing older than the newest op_log rowids.
+        sql.exec("DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?", LIMITS.op_log);
+        // By age: collect up to four expired rows from the old end. `seen` ignores expired rows either way.
+        sql.exec("DELETE FROM op WHERE rowid IN (SELECT rowid FROM op ORDER BY rowid LIMIT 4) AND at < ?", Date.now() - LIMITS.op_memory_ms);
         break;
       case "call_shard":
       case "retry_at":
@@ -163,7 +167,7 @@ export abstract class EntityDO extends DurableObject {
   // runtime retried, which is worth seeing.
   protected seen(op: string, hash: string): Seen {
     const sql = this.ctx.storage.sql;
-    const held = hasTable(sql, "op") ? one(sql, object({ hash: str }), "SELECT hash FROM op WHERE key = ? AND at >= ?", op, Date.now() - LIMITS.op_memory_ms) : none;
+    const held = this.exists() ? one(sql, object({ hash: str }), "SELECT hash FROM op WHERE key = ? AND at >= ?", op, Date.now() - LIMITS.op_memory_ms) : none;
     const seen: Seen = held.t === "none" ? "new" : held.value.hash === hash ? "same" : "different";
     (seen === "new" ? [] : [seen]).forEach((s) => annotate("idempotency.replay", { method: "patch", outcome: s === "same" ? "replayed" : "key_reused" }));
     return seen;
@@ -343,7 +347,6 @@ export abstract class EntityDO extends DurableObject {
 
   // The op of a comment that was added and later removed. A retry of that add must not add it again.
   protected removedOp(op: string): boolean {
-    this.ctx.storage.sql.exec(GONE_DDL);
     return this.ctx.storage.sql.exec("SELECT 1 FROM gone WHERE op = ?", op).toArray().length > 0;
   }
 

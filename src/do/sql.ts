@@ -3,14 +3,17 @@ import type { Decoder } from "../core/decode.ts";
 import { object, str } from "../core/decode.ts";
 import type { Option } from "../core/option.ts";
 import { head, somes } from "../core/option.ts";
+import { annotate } from "../telemetry.ts";
 
-export const all = <T>(sql: SqlStorage, d: Decoder<T>, query: string, ...bindings: readonly SqlStorageValue[]): readonly T[] =>
-  somes(
-    sql
-      .exec(query, ...bindings)
-      .toArray()
-      .map((row) => d(row)),
+export const all = <T>(sql: SqlStorage, d: Decoder<T>, query: string, ...bindings: readonly SqlStorageValue[]): readonly T[] => {
+  const raw = sql.exec(query, ...bindings).toArray();
+  const rows = somes(raw.map((row) => d(row)));
+  // Stored data this code cannot read is a bug (a schema and its decoder disagree). It must never pass quietly.
+  (rows.length < raw.length ? [raw.length - rows.length] : []).forEach((dropped) =>
+    annotate("storage.undecodable", { outcome: "undecodable", dropped, table: query.replace(/^.*?\bFROM\s+(\w+).*$/s, "$1") }),
   );
+  return rows;
+};
 
 export const one = <T>(sql: SqlStorage, d: Decoder<T>, query: string, ...bindings: readonly SqlStorageValue[]): Option<T> =>
   head(all(sql, d, query, ...bindings));

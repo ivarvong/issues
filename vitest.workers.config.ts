@@ -15,7 +15,7 @@ export default defineConfig({
     cloudflareTest(async () => ({
       config: true,
       miniflare: {
-        bindings: { MODE: "test", LIMITS: "{}", TOKEN_KEY_k1: TEST_TOKEN_KEY, MAGIC_TOKEN_HASHES: await sha256Hex(TEST_MAGIC_TOKEN) },
+        bindings: { MODE: "test", LIMITS: JSON.stringify({ max_revoked: 8 }), TOKEN_KEY_k1: TEST_TOKEN_KEY, MAGIC_TOKEN_HASHES: await sha256Hex(TEST_MAGIC_TOKEN) },
       },
     })),
   ],

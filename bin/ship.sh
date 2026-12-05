@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 started=$(date +%s)
+node bin/schema.ts
 npx tsc --noEmit
 npx oxlint --type-aware --deny-warnings
 if [ "${FULL:-}" = 1 ]; then npx vitest run; else npx vitest run test/core; fi

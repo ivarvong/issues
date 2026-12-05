@@ -12,7 +12,7 @@ import { LIMITS } from "../core/pool.ts";
 import type { ShardQ } from "../core/query.ts";
 import * as S from "../core/shard.ts";
 import type { Load, Outcome, Row, Touched } from "../core/types.ts";
-import { bounded, limitsOf, within } from "../rpc.ts";
+import { call, limitsOf, within } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
@@ -68,8 +68,12 @@ export type SummaryReply = Readonly<{
 }>;
 
 // Keyset query. Column names come from a closed set, values are always bound.
+// A label filter in creation order walks the label table, whose key is (label, created_at, id): it reads the
+// matching rows only. Every other list walks `row` along the index of its order and stops at the limit.
 const topQuery = (q: ShardQ): Readonly<{ text: string; bindings: readonly SqlStorageValue[] }> => {
-  const column = q.order === "created" ? "row.created_at" : "row.updated_at";
+  const byLabel = q.order === "created" ? q.filter.label : none;
+  const column = byLabel.t === "some" ? "label.created_at" : q.order === "created" ? "row.created_at" : "row.updated_at";
+  const id = byLabel.t === "some" ? "label.id" : "row.id";
   const clause = <T>(o: Option<T>, text: string, bind: (v: T) => readonly SqlStorageValue[]) =>
     match(o, { some: (v) => [{ text, bindings: bind(v) }], none: () => [] });
   const parts = [
@@ -77,12 +81,13 @@ const topQuery = (q: ShardQ): Readonly<{ text: string; bindings: readonly SqlSto
     ...clause(q.filter.assignee, "row.assignee = ?", (v) => [v]),
     ...clause(q.filter.creator, "row.creator = ?", (v) => [v]),
     ...clause(q.filter.since, "row.updated_at >= ?", (v) => [v]),
-    ...clause(q.filter.label, "EXISTS (SELECT 1 FROM label WHERE label.label = ? AND label.created_at = row.created_at AND label.id = row.id)", (v) => [v]),
-    ...clause(q.after, `(${column} ${q.dir === "asc" ? ">" : "<"} ? OR (${column} = ? AND row.id > ?))`, (c) => [c[0], c[0], c[1]]),
+    ...clause(byLabel, "label.label = ?", (v) => [v]),
+    ...clause(byLabel.t === "some" ? none : q.filter.label, "EXISTS (SELECT 1 FROM label WHERE label.label = ? AND label.created_at = row.created_at AND label.id = row.id)", (v) => [v]),
+    ...clause(q.after, `(${column} ${q.dir === "asc" ? ">" : "<"} ? OR (${column} = ? AND ${id} > ?))`, (c) => [c[0], c[0], c[1]]),
   ];
   const where = parts.length > 0 ? `WHERE ${parts.map((p) => p.text).join(" AND ")}` : "";
   return {
-    text: `SELECT row.* FROM row ${where} ORDER BY ${column} ${q.dir === "asc" ? "ASC" : "DESC"}, row.id ASC LIMIT ?`,
+    text: `SELECT row.* FROM ${byLabel.t === "some" ? "label CROSS JOIN row ON row.id = label.id" : "row"} ${where} ORDER BY ${column} ${q.dir === "asc" ? "ASC" : "DESC"}, ${id} ASC LIMIT ?`,
     bindings: [...parts.flatMap((p) => p.bindings), q.limit],
   };
 };
@@ -90,8 +95,11 @@ const topQuery = (q: ShardQ): Readonly<{ text: string; bindings: readonly SqlSto
 export class IndexShard extends DurableObject {
   private state: Option<S.Shard> = none;
 
+  // Whether the schema exists. Asked of SQLite until the answer is yes, then remembered.
+  private made = false;
   private exists(): boolean {
-    return hasTable(this.ctx.storage.sql, "meta");
+    this.made = this.made || hasTable(this.ctx.storage.sql, "meta");
+    return this.made;
   }
 
   // A shard that was never written answers from its initial state and stores nothing.
@@ -130,7 +138,7 @@ export class IndexShard extends DurableObject {
     const sql = this.ctx.storage.sql;
     const writes = effects.filter((e) => e.t !== "ask_grow" && e.t !== "ask_seal");
     this.ctx.storage.transactionSync(() => {
-      (writes.length > 0 ? DDL : []).forEach((ddl) => sql.exec(ddl));
+      (writes.length > 0 && !this.exists() ? DDL : []).forEach((ddl) => sql.exec(ddl));
       writes.forEach((e) => {
         switch (e.t) {
           case "row_put":
@@ -168,8 +176,9 @@ export class IndexShard extends DurableObject {
     const ref = names.parseShard(name);
     const account = match(ref, { some: (r) => names.poolAcc(r.pool), none: () => none });
     await (ref.t === "some" && account.t === "some"
-      ? bounded(
-          e.t === "ask_grow"
+      ? call(
+          "config.ask",
+          () => e.t === "ask_grow"
             ? this.ctx.exports.AccountConfigDO.getByName(names.accountName(account.value), within(LIMITS.rpc_config_ms)).grow({
                 pool: ref.value.pool,
                 seen_version: e.seen_version,

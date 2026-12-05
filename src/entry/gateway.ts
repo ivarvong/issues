@@ -317,12 +317,15 @@ const derivedUuid = async (seed: string): Promise<string> => {
 };
 
 // Issue writes need the namespace to exist and not be archived, as far as the cached record knows
-// (stated bound: archiving stops issue writes within about 60 seconds).
+// (stated bound: archiving stops issue writes within about 10 seconds).
 // Open: the write goes to the issue, which is told whether the namespace is archived. The issue refuses a
 // new write there, and still answers the replay of one that already happened.
 type Gate = Readonly<{ t: "open"; archived: boolean; touched: Touched }> | Readonly<{ t: "shut"; answer: Answer }>;
 const gate = async (c: Call, ns: Ns): Promise<Gate> => {
   const record = await readNamespace(c.ctx, c.acc, ns, c.now);
+  // What this request believed about the namespace, where the belief came from and how old it was.
+  // Without it, a write accepted after an archive cannot be told from a write accepted before it.
+  annotate("gate", { "gate.ns": record.value.status, "gate.source": record.source, "gate.age_ms": record.age_ms });
   switch (record.value.status) {
     case "active":
       return { t: "open", archived: false, touched: record.touched };
@@ -531,7 +534,7 @@ const list = async (c: Call, pool: string, kind: "issues" | "namespaces", defaul
   const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
   const made = await listing(c, pool, kind, default_state, max_age);
   // Called through ctx.exports with no Authorization header, so Workers Cache can serve and coalesce it.
-  const res = made.t === "ok" && !missing ? await bounded(c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), P.LIMITS.list_ms) : none;
+  const res = made.t === "ok" && !missing ? await call("list", () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), P.LIMITS.list_ms) : none;
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.list_ms) : none;
   return made.t === "err"
     ? invalid(made.error)
@@ -668,7 +671,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
             : b.before.t === "some" && b.tid.t === "none" && b.exp.t === "none"
               ? some({ t: "before", before: b.before.value })
               : none)(body.value[1]);
-  const answer = revoke.t === "some" ? await bounded(Promise.resolve(config.revoke(revoke.value)), P.LIMITS.rpc_config_ms) : none;
+  const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_ms) : none;
   return body.t === "err"
     ? invalid(body.error)
     : revoke.t === "none"
@@ -676,8 +679,11 @@ const revokeToken = async (c: Call): Promise<Answer> => {
       : match(answer, {
           none: () => unavailable([]),
           some: (r) => {
+            // Even when refused the record is the current one: note it.
             noteRevocations(c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
-            return jsonOk(200, { revoked_before: r.revoked_before, revoked: r.revoked.length }, {}, "ok", r.touched, {});
+            return r.full
+              ? refuse(409, "revocation_limit", `this account already holds ${r.revoked.length} single-token revocations, the most it can: revoke by time with {"before": <unix seconds>}`, r.touched)
+              : jsonOk(200, { revoked_before: r.revoked_before, revoked: r.revoked.length }, {}, "ok", r.touched, {});
           },
         });
 };

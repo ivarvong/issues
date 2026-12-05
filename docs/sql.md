@@ -1,0 +1,144 @@
+# Storage: every table and every query
+
+Every Durable Object uses its own SQLite database. This file lists every `CREATE` statement and every query, with how each query is answered. The schema and the naming epoch (`src/core/names.ts`) move together: `bin/schema.ts` refuses a ship where one changed and the other did not.
+
+Query plans were checked with `EXPLAIN QUERY PLAN` on SQLite 3.51 against 200,000 rows.
+
+## Schema
+
+### Every issue and namespace object (`src/do/entity.ts`)
+
+```sql
+CREATE TABLE IF NOT EXISTS identity (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
+  create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY);
+```
+
+### Issue object (`src/do/issue.ts`)
+
+```sql
+CREATE TABLE IF NOT EXISTS issue (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  updated_at INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
+  labels TEXT NOT NULL, assignee TEXT,
+  comment_count INTEGER NOT NULL DEFAULT 0, next_comment_seq INTEGER NOT NULL DEFAULT 1,
+  revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
+  last_op TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 1), body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS comment (
+  seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS comment_op ON comment (op);
+```
+
+### Namespace object (`src/do/namespace.ts`)
+
+```sql
+CREATE TABLE IF NOT EXISTS namespace (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  updated_at INTEGER NOT NULL, archived INTEGER NOT NULL, list_max_age INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
+  last_op TEXT NOT NULL);
+```
+
+### Index shard (`src/do/shard.ts`)
+
+```sql
+CREATE TABLE IF NOT EXISTS row (
+  seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, display_id TEXT NOT NULL, revision INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  state TEXT NOT NULL, title TEXT NOT NULL, creator TEXT NOT NULL,
+  assignee TEXT, comment_count INTEGER NOT NULL, labels TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS by_created ON row (created_at DESC, id);
+CREATE INDEX IF NOT EXISTS by_updated ON row (updated_at DESC, id);
+CREATE TABLE IF NOT EXISTS label (
+  label TEXT NOT NULL, created_at INTEGER NOT NULL, id TEXT NOT NULL,
+  PRIMARY KEY (label, created_at, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS meta (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  version INTEGER NOT NULL, pool_version INTEGER NOT NULL, writable INTEGER NOT NULL);
+```
+
+### Account config object (`src/do/account-config.ts`)
+
+```sql
+CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS revoked (tid TEXT PRIMARY KEY, exp INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL);
+```
+
+An issue or namespace object creates its whole schema once, in the transaction that creates the entity. A shard creates its schema on its first write. A read of a name that was never written creates nothing.
+
+## Queries
+
+### Issue and namespace objects
+
+| When | Query | How it is answered |
+|---|---|---|
+| Cold start | `SELECT * FROM identity` | one row |
+| Cold start (issue) | `SELECT issue.*, body.body FROM issue JOIN body ON body.one = issue.one` | one row each |
+| Cold start (namespace) | `SELECT * FROM namespace` | one row |
+| Create | `INSERT INTO identity ...` | 1 row |
+| Every write, and again when the index confirms | `INSERT OR REPLACE INTO issue ...` (or `namespace`) | 1 row; the body is not in it |
+| A write that changes the body | `INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)` | 1 row, up to 1 MiB |
+| Patch with a key: seen before? | `SELECT hash FROM op WHERE key = ? AND at >= ?` | primary key seek |
+| Patch with a key: remember it | `INSERT OR REPLACE INTO op (key, hash, at) VALUES (?, ?, ?)` | 1 row |
+| ... bound by count | `DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?` | rowid seek |
+| ... bound by age | `DELETE FROM op WHERE rowid IN (SELECT rowid FROM op ORDER BY rowid LIMIT 4) AND at < ?` | reads 4 rows |
+| Comment add: replay? | `SELECT * FROM comment WHERE op = ?` | index `comment_op` |
+| Comment add: was it removed? | `SELECT 1 FROM gone WHERE op = ?` | primary key seek |
+| Comment add, edit | `INSERT OR REPLACE INTO comment ...` | 1 row |
+| Comment remove | `INSERT OR IGNORE INTO gone (op) SELECT op FROM comment WHERE seq = ?`, `DELETE FROM comment WHERE seq = ?` | rowid seeks |
+| Comment read | `SELECT * FROM comment WHERE seq = ?` | rowid seek |
+| Comment list | `SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT ?` | rowid range, no sort |
+
+### Index shard
+
+| When | Query | How it is answered |
+|---|---|---|
+| Cold start | `SELECT * FROM meta` | one row |
+| Put: what is held for this entity? | `SELECT * FROM row WHERE id = ?` | unique index seek |
+| Put | `INSERT INTO row (...) VALUES (...) ON CONFLICT (id) DO UPDATE SET ...` | 1 row and its 3 index entries |
+| Put: labels | `INSERT OR REPLACE INTO label ...`, `DELETE FROM label WHERE label = ? AND created_at = ? AND id = ?` | 1 row per label added or removed |
+| Put | `INSERT OR REPLACE INTO meta ...` | 1 row |
+| Estimated rows | `SELECT max(seq) AS n FROM row` | rowid seek |
+| List | `SELECT row.* FROM row [WHERE ...] ORDER BY <created_at or updated_at> <dir>, row.id ASC LIMIT ?` | walks `by_created` or `by_updated` in order and stops at the limit; the cursor is an index range bound |
+| List by label, in creation order | `SELECT row.* FROM label CROSS JOIN row ON row.id = label.id WHERE label.label = ? ... ORDER BY label.created_at <dir>, label.id ASC LIMIT ?` | walks the label's own rows only |
+| List by label, in update order | the list query with `EXISTS (SELECT 1 FROM label WHERE ...)` | walks `by_updated`, one label seek per row |
+
+`state`, `assignee`, `creator` and `since` are filters applied while walking the order index. A filter that matches few rows reads many: see Known costs.
+
+### Account config object
+
+| When | Query | How it is answered |
+|---|---|---|
+| Pool read | `SELECT record FROM pool WHERE name = ?` | primary key seek |
+| Pool change | `INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)` | 1 row |
+| Revocations read | `SELECT revoked_before FROM revocation`, `SELECT tid FROM revoked WHERE exp > ?` | at most 1,000 rows |
+| Revoke | `DELETE FROM revoked WHERE exp <= ?`, `SELECT count(*) AS n FROM revoked WHERE tid != ?`, then `INSERT OR REPLACE INTO revoked ...` or the `revocation` upsert | at most 1,000 rows read |
+
+## Audit of 2026-12-05
+
+Found and fixed:
+
+| # | Kind | Finding | Fix | Evidence |
+|---|---|---|---|---|
+| 1 | Correctness | **Lost update on the pool record.** A growth step read the record, waited on its shards, then folded their acks onto the copy it read before waiting. A seal landing in between was overwritten: the sealed shard became writable again and two different records carried the same version. | Acks are folded onto the record as stored after the wait. | Test in `test/faults`; it fails with the fix reverted. |
+| 2 | Correctness | **A patch could be applied twice.** A key whose earlier row had expired but was not yet pruned was inserted with `OR IGNORE` and then deleted by the prune in the same statement group, so the new write was not remembered. | `INSERT OR REPLACE`. | Reproduced in SQLite: old statements leave 0 rows for the key, new leave 1. |
+| 3 | Correctness | **Revocations could be silently dropped.** The record returned the 10,000 revocations expiring last; one more and the earliest-expiring revoked token was valid again. | The table is bounded at 1,000; past it a single-token revocation is `409 revocation_limit`. | Test in `test/api`. |
+| 4 | Observability | A stored row that failed to decode was dropped without a trace: an issue would read as missing. | `storage.undecodable` with the table and count. | |
+| 5 | Efficiency | The issue row, body included (up to 1 MiB), was rewritten twice per write: at commit and when the index confirmed. A comment rewrote 2 MiB. | The body has its own table, written only when it changes. | Test: body survives unrelated writes and an eviction. |
+| 6 | Efficiency | Every patch scanned and sorted the whole replay log (up to 1,024 rows) twice to prune it. | Two rowid seeks. | Query plans above. |
+| 7 | Efficiency | A label filter walked every row of the shard: 39 ms at 200,000 rows for a rare label, growing with the shard. | In creation order the list walks the label's rows: under 1 ms. | Timed in SQLite. |
+| 8 | Efficiency | `CREATE TABLE IF NOT EXISTS` ran on every write: 5 statements per shard put, 1 per patch, 1 per comment add. | Schema is created once. | |
+| 9 | Efficiency | The revocation read sorted the whole table with no index. | No sort; the table is bounded. | |
+
+Known costs, not changed:
+
+- **Selective filters read many rows.** A list with `assignee=`, `creator=`, `state=` or `since=` (in creation order), or a label in update order, walks the order index until it has a page. If matches are rare it reads the whole shard. It is bounded by the shard read timeout (3 s), after which the list is `503`. Indexes on these would add one index write per put each.
+- **The row id is the entity's object name**, stored four times per row (the table and three indexes) and once per label. It repeats the account and namespace in every row. A shard seals on bytes, so this lowers the rows per shard.
+- **`gone` grows by one row per removed comment** and is never pruned.
+- **The retry timer is armed in the same write batch as the commit** by relying on the runtime's write coalescing (no `await` between them).
