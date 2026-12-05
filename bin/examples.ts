@@ -81,4 +81,4 @@ await call({ token: tokenOf(scoped), method: "POST", path: "/v1/tokens", body: J
 await call({ token: tokenOf(scoped), method: "POST", path: "/v1/tokens", body: J({ scope: "*", actions: ["read"], ttl_seconds: 60 }), headers: {}, show: true });
 await call({ token: tokenOf(scoped), method: "PATCH", path: `${namespace}/issues/fix-login`, body: J({ title: "no" }), headers: {}, show: true });
 await call({ token: "not-a-token", method: "GET", path: namespace, body: "", headers: {}, show: true });
-await call({ token: t, method: "POST", path: "/v1/tokens/revoke", body: J({ token_id: "00000000-0000-4000-8000-000000000000", expires_at: 1900000000 }), headers: {}, show: true });
+await call({ token: t, method: "POST", path: "/v1/tokens/revoke", body: J({ token_id: "00000000-0000-4000-8000-000000000000" }), headers: {}, show: true });

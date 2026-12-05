@@ -267,7 +267,7 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 
 ### Revocation
 
-- `POST /v1/tokens/revoke` with `{token_id, expires_at}` or `{before}`. Requires `admin` with scope `*`.
+- `POST /v1/tokens/revoke` with `{token_id}` or `{before}`. Requires `admin` with scope `*`.
 - `AccountConfigDO` stores `revoked_before` and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes.
 - The gateway reads the record through a cached entrypoint with `max-age=30, stale-while-revalidate=30, stale-if-error=3600`, and also keeps it in isolate memory for 30 seconds.
 - After a revoke, purge the record's cache tag, best effort.
@@ -414,7 +414,7 @@ getPool(pool: string): { outcome; record: PoolRecord; touched }
 grow(pool: string, seen_version: number): { outcome; record: PoolRecord; touched }
 seal(pool: string, shard: string): { outcome; record: PoolRecord; touched }
 getRevocations(): { outcome; revoked_before: number; revoked: string[]; touched }
-revoke(i: { token_id?: string; expires_at?: number; before?: number }): { outcome; touched }
+revoke(i: { token_id?: string; before?: number }): { outcome; touched }
 
 interface PoolRecord {
   version: number;

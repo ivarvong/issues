@@ -1,10 +1,9 @@
 // The HTTP surface as data: every endpoint is one row, and a request becomes one tagged Route.
 // Names are validated and folded here, by core/names.ts, before anything is addressed.
-import { intOf } from "../core/decode.ts";
 import * as names from "../core/names.ts";
 import type { Key, Namespace, Resource } from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, head, lookup, map, none, some, somes } from "../core/option.ts";
+import { andThen, getOr, head, lookup, map, match, none, some, somes, when } from "../core/option.ts";
 import type { Action } from "../core/token.ts";
 
 type IssueRef = Readonly<{ namespace: Namespace; key: Key; display_key: string }>;
@@ -27,6 +26,7 @@ export type Route =
   | (Readonly<{ t: "comment_edit"; seq: number }> & IssueRef)
   | (Readonly<{ t: "comment_remove"; seq: number }> & IssueRef)
   | Readonly<{ t: "invalid_name" }>
+  | Readonly<{ t: "invalid_seq" }>
   | Readonly<{ t: "wrong_method"; allow: readonly string[] }>
   | Readonly<{ t: "unknown" }>;
 
@@ -35,8 +35,11 @@ const v = (vars: Vars, k: string): string => getOr(lookup(vars, k), "");
 const inNamespace = (vars: Vars, make: (namespace: Namespace) => Route): Option<Route> => map(names.namespace(v(vars, "namespace")), make);
 const onIssue = (vars: Vars, make: (ref: IssueRef) => Route): Option<Route> =>
   andThen(names.namespace(v(vars, "namespace")), (namespace) => map(names.key(v(vars, "key")), (key) => make({ namespace, key, display_key: v(vars, "key") })));
+// A comment has one address: its seq in plain digits, 1 or more, with no sign and no leading zero. Every
+// other spelling (-1, +1, 01, 1.0, 1e0, 0) is refused the same way, never read as some other comment.
+const seqOf = (text: string): Option<number> => andThen(when(/^[1-9][0-9]*$/.test(text), () => Number(text)), (seq) => when(Number.isSafeInteger(seq), () => seq));
 const onComment = (vars: Vars, make: (ref: IssueRef, seq: number) => Route): Option<Route> =>
-  andThen(intOf(v(vars, "seq")), (seq) => onIssue(vars, (ref) => make(ref, seq)));
+  match(seqOf(v(vars, "seq")), { some: (seq) => onIssue(vars, (ref) => make(ref, seq)), none: () => some<Route>({ t: "invalid_seq" }) });
 
 const ISSUE = "/v1/namespaces/:namespace/issues/:key";
 const table: readonly Readonly<{ method: string; pattern: string; make: (vars: Vars) => Option<Route> }>[] = [
@@ -135,6 +138,7 @@ export const need = (r: Route): Need => {
     case "comment_remove":
       return { op: "comment.remove", action: "write", resource: { t: "issue", namespace: r.namespace, key: r.key } };
     case "invalid_name":
+    case "invalid_seq":
     case "wrong_method":
     case "unknown":
       return { op: "none", action: "read", resource: account };

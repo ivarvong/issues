@@ -235,7 +235,7 @@ test("a scoped token with mint can mint inside its scope and nowhere else; wrong
   expect([bad.status, message(bad).startsWith("`ttl_seconds`")]).toEqual([400, true]);
   const wrong = await call(w.token, "DELETE", `${w.namespace}/issues/x`, none, {});
   expect([wrong.status, header(wrong, "allow")]).toEqual([405, "PUT, GET, PATCH"]);
-  expect((await send(w.token, "POST", "/v1/tokens/revoke", { token_id: "t", expires_at: 1, before: 1 })).status).toBe(400);
+  expect((await send(w.token, "POST", "/v1/tokens/revoke", { token_id: crypto.randomUUID(), before: 1 })).status).toBe(400);
 });
 
 // ---- found by a reader with only the README and a token (GitHub #7 to #13) ----
@@ -315,7 +315,7 @@ test("revoking a token revokes every token minted from it", async () => {
   const child = await narrow(made.token, "api-cascade", ["read", "mint"]);
   const grandchild = await narrow(child, "api-cascade", ["read"]);
   expect((await get(grandchild, w.namespace)).status).toBe(200);
-  expect((await send(w.token, "POST", "/v1/tokens/revoke", { token_id: made.token_id, expires_at: made.expires_at })).status).toBe(200);
+  expect((await send(w.token, "POST", "/v1/tokens/revoke", { token_id: made.token_id })).status).toBe(200);
   expect([(await get(made.token, w.namespace)).status, (await get(child, w.namespace)).status, (await get(grandchild, w.namespace)).status]).toEqual([401, 401, 401]);
   expect((await get(w.token, w.namespace)).status).toBe(200);
 });
@@ -342,8 +342,7 @@ test("a label filter pages in both directions and returns exactly the labelled i
 
 test("single-token revocations are bounded: past the bound a revocation is refused, never dropped", async () => {
   const token = await mint("revoke-cap");
-  const expires_at = Math.floor(Date.now() / 1000) + 600;
-  const revoke = (token_id: string): Promise<Got> => send(token, "POST", "/v1/tokens/revoke", { token_id, expires_at });
+  const revoke = (token_id: string): Promise<Got> => send(token, "POST", "/v1/tokens/revoke", { token_id });
   const first = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map((i) => revoke(`00000000-0000-4000-8000-00000000000${i}`)));
   expect(first.map((r) => r.status)).toEqual(Array(8).fill(200));
   const over = await revoke("00000000-0000-4000-8000-000000000009");
@@ -462,7 +461,7 @@ test("a create takes no If-Match, and a revocation that cannot mean what was int
   const conditional = await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "One" }, { ...idem("a"), "if-match": '"7"' });
   expect([conditional.status, (await get(w.token, `${w.namespace}/issues/one`)).status]).toEqual([400, 404]);
   const revokes = await Promise.all(
-    [{ before: Date.now() }, { before: Math.floor(Date.now() / 1000) + 86_400 }, { token_id: "nope", expires_at: 1 }, { token_id: crypto.randomUUID(), expires_at: 0 }].map((body) => send(w.token, "POST", "/v1/tokens/revoke", body)),
+    [{ before: Date.now() }, { before: Math.floor(Date.now() / 1000) + 86_400 }, { token_id: "nope" }, { token_id: crypto.randomUUID(), expires_at: 1 }].map((body) => send(w.token, "POST", "/v1/tokens/revoke", body)),
   );
   expect(revokes.map((r) => r.status)).toEqual([400, 400, 400, 400]);
   expect((await get(w.token, w.namespace)).status).toBe(200); // the account is not locked out
@@ -495,7 +494,7 @@ test("round-4 contract gaps: upper-case revoke, a near-future mark, the create k
   const w = await world("round4");
   const minted = await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 60 });
   const victim = getOr(map(read(minted, object({ token: str, token_id: str, expires_at: int })), (b) => b), { token: "", token_id: "", expires_at: 0 });
-  const revoked = await send(w.token, "POST", "/v1/tokens/revoke", { token_id: victim.token_id.toUpperCase(), expires_at: victim.expires_at });
+  const revoked = await send(w.token, "POST", "/v1/tokens/revoke", { token_id: victim.token_id.toUpperCase() });
   expect([revoked.status, (await get(victim.token, "/v1/namespaces")).status]).toEqual([200, 401]);
 
   const ahead = await send(w.token, "POST", "/v1/tokens/revoke", { before: Math.floor(Date.now() / 1000) + 30 });
@@ -521,4 +520,54 @@ test("a body nested thousands of levels deep is refused, not a 500", async () =>
     await raw(w.token, "POST", `${w.namespace}/issues/arrays/comments`, nested("[", "]")),
   ];
   expect(answers.map((a) => a.status)).toEqual([400, 400, 400, 400]);
+});
+
+test("headers and bodies an endpoint does not take, dot names in a scope and odd comment seqs are refused by name", async () => {
+  const w = await world("refusals");
+  const at = `${w.namespace}/issues/one`;
+  await send(w.token, "PUT", at, { title: "One" }, idem("a"));
+  await send(w.token, "POST", `${at}/comments`, { body: "first" }, idem("c1"));
+  const unwanted = [{ "if-match": '"1"' }, { "if-none-match": "*" }, idem("k")];
+  const edits = await Promise.all(unwanted.map((headers) => send(w.token, "PATCH", `${at}/comments/1`, { body: "changed" }, headers)));
+  const removes = await Promise.all(unwanted.map((headers) => call(w.token, "DELETE", `${at}/comments/1`, none, headers)));
+  const adds = await Promise.all(unwanted.slice(0, 2).map((headers) => send(w.token, "POST", `${at}/comments`, { body: "second" }, headers)));
+  const patch = await send(w.token, "PATCH", at, { title: "Two" }, { "if-none-match": "*" });
+  expect([...edits, ...removes, ...adds, patch].map((got) => [got.status, errorCode(got)])).toEqual(Array.from({ length: 9 }, () => [400, "invalid_request"]));
+  expect([...edits, ...removes].map(message)).toEqual([1, 2].flatMap(() => ["If-Match", "If-None-Match", "Idempotency-Key"].map((name) => `this endpoint takes no ${name} header`)));
+  const listed = await get(w.token, `${at}/comments`);
+  expect(read(listed, object({ items: array(object({ seq: int, body: str })) }))).toEqual(some({ items: [{ seq: 1, body: "first" }] }));
+  expect((await send(w.token, "POST", `${at}/comments`, { body: "first" }, idem("c1"))).status).toBe(200);
+
+  // workerd will not build a GET that has a body, so the test declares one: a Content-Length above zero.
+  const bodied = await Promise.all([at, `${at}/comments`, `${w.namespace}/issues`, w.namespace, "/v1/namespaces"].map((path) => get(w.token, path, { "content-length": "13" })));
+  expect(bodied.map((got) => [got.status, message(got)])).toEqual(Array.from({ length: 5 }, () => [400, "this endpoint takes no body"]));
+
+  const scopes = await Promise.all(["refusals/..", "refusals/.", "..", "."].map((scope) => send(w.token, "POST", "/v1/tokens", { scope, actions: ["read"], ttl_seconds: 30 })));
+  expect(scopes.map((got) => [got.status, message(got).includes("`scope`")])).toEqual(Array.from({ length: 4 }, () => [400, true]));
+
+  // The seq is in the path as sent: a URL parser leaves these alone ("+" and "." are plain path characters).
+  const seqs = await Promise.all(["-1", "-0", "+1", "01", "1.0", "1e0", "0"].map((seq) => send(w.token, "PATCH", `${at}/comments/${seq}`, { body: "x" })));
+  expect(seqs.map((got) => [got.status, message(got).includes("seq"), message(got).includes("namespace")])).toEqual(Array.from({ length: 7 }, () => [400, true, false]));
+  expect((await send(w.token, "PATCH", `${at}/comments/1`, { body: "edited" })).status).toBe(200);
+});
+
+test("own bug hunt: a revoke needs no expiry and holds, duplicate actions, a signed If-Match, unused headers on a read", async () => {
+  const w = await world("own-hunt");
+  const minted = await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 300 });
+  const victim = getOr(map(read(minted, object({ token: str, token_id: str })), (b) => b), { token: "", token_id: "" });
+  const guessed = await send(w.token, "POST", "/v1/tokens/revoke", { token_id: victim.token_id, expires_at: 1 });
+  const revoked = await send(w.token, "POST", "/v1/tokens/revoke", { token_id: victim.token_id });
+  expect([guessed.status, revoked.status, (await get(victim.token, "/v1/namespaces")).status]).toEqual([400, 200, 401]);
+
+  const fresh = await mint("acme-own-hunt");
+  await call(fresh, "PUT", "/v1/namespaces/oh", none, idem("n"));
+  await send(fresh, "PUT", "/v1/namespaces/oh/issues/one", { title: "a" }, idem("k"));
+  const answers = [
+    await send(fresh, "POST", "/v1/tokens", { scope: "*", actions: ["read", "read"], ttl_seconds: 30 }),
+    await send(fresh, "PATCH", "/v1/namespaces/oh/issues/one", { title: "b" }, { "if-match": "-1" }),
+    await get(fresh, "/v1/namespaces/oh/issues/one", { "if-match": '"1"' }),
+    await get(fresh, "/v1/namespaces/oh/issues", idem("x")),
+    await send(fresh, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 30 }, idem("y")),
+  ];
+  expect(answers.map((a) => a.status)).toEqual([400, 400, 400, 400, 400]);
 });

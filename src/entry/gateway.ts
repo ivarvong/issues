@@ -12,7 +12,7 @@ import { cursorOf } from "../core/query.ts";
 import * as names from "../core/names.ts";
 import type { Account, Key, Namespace } from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, last, map, match, none, nullable, option, some } from "../core/option.ts";
+import { andThen, find, getOr, last, map, match, none, nullable, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import * as T from "../core/token.ts";
 import type { Outcome, Result, Touched } from "../core/types.ts";
@@ -215,11 +215,11 @@ const bodyOf = async (request: Request): Promise<Sent> => {
 };
 const readBody = (c: Call): Promise<Sent> => bodyOf(c.request);
 // An endpoint that takes no body refuses one: nothing sent is dropped unread.
-const noBody = async (c: Call): Promise<Result<true, Refusal>> =>
-  (await readBody(c)).empty ? ok(true) : err({ reason: "unexpected body", message: "this endpoint takes no body" });
-// A create is not conditional: there is nothing yet to match. An If-Match on it is refused, not ignored.
-const noIfMatch = (c: Call): Result<true, Refusal> =>
-  header(c, "if-match").t === "none" ? ok(true) : err({ reason: "If-Match on create", message: "a create takes no If-Match header: use Idempotency-Key to make it safe to retry" });
+// A Content-Length above zero already says there is one, without reading it.
+const noBody = async (request: Request): Promise<Result<true, Refusal>> =>
+  getOr(andThen(option(request.headers.get("content-length")), intOf), 0) <= 0 && (await bodyOf(request)).empty
+    ? ok(true)
+    : err({ reason: "unexpected body", message: "this endpoint takes no body" });
 
 // ---- the request contract (see entry/check.ts) ---------------------------------------------------------
 // Every body and query string is declared here. Nothing outside these declarations is read, and anything
@@ -272,14 +272,13 @@ const MAX_TTL_S = 90 * 86_400;
 const mintSpec = fields({
   account: optional(str, "must be an account name"),
   scope: required(str, 'must be "*", "{namespace}" or "{namespace}/{key}", in lower case'),
-  actions: required(array(oneOf(T.ACTIONS)), `must be a non-empty list drawn from ${T.ACTIONS.join(", ")}`, (a) => a.length > 0),
+  actions: required(array(oneOf(T.ACTIONS)), `must be a non-empty list drawn from ${T.ACTIONS.join(", ")}, each at most once`, (a) => a.length > 0 && new Set(a).size === a.length),
   ttl_seconds: required(int, "must be a whole number of seconds from 1 to 7,776,000 (90 days)", (n) => n >= 1 && n <= MAX_TTL_S),
   jurisdiction: optional(oneOf(T.JURISDICTIONS), `must be one of ${T.JURISDICTIONS.join(", ")}`),
   location_hint: optional(oneOf(T.LOCATIONS), `must be one of ${T.LOCATIONS.join(", ")}`),
 });
 const revokeSpec = fields({
   token_id: optional(str, "must be a token id: a UUID as returned when the token was minted", (t) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)),
-  expires_at: optional(int, "must be that token's expires_at, a Unix time in seconds", (n) => n > 0 && n < 100_000_000_000),
   // Seconds, not milliseconds, and not the future: a time ahead of now would also revoke tokens not yet minted.
   before: optional(int, "must be a Unix time in seconds, no later than now", (n) => n >= 0 && n <= Math.floor(Date.now() / 1000) + 60),
 });
@@ -357,9 +356,7 @@ const gate = async (c: Call, namespace: Namespace): Promise<Gate> => {
 
 const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly<{ key: Key; display_key: string }>>): Promise<Answer> => {
   const sent = await readBody(c);
-  const unconditional = noIfMatch(c);
-  const asked = both(both(noQuery(c.url.searchParams), idemKey(c, true)), createSpec(sent.json));
-  const input: typeof asked = unconditional.t === "err" ? unconditional : asked;
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, true)), createSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   const idem = input.t === "ok" ? input.value[0][1] : none;
   const body = input.t === "ok" ? some(input.value[1]) : none;
@@ -396,7 +393,8 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
 // If-Match carries the revision the client last saw: "3", W/"3" or 3. `*` means "whatever it is now".
 const ifMatch = (c: Call): Result<Option<number>, Refusal> => {
   const h = getOr(map(header(c, "if-match"), (x) => x.trim()), "*");
-  const revision = intOf(strong(h).replaceAll('"', "").trim());
+  const digits = strong(h).replaceAll('"', "").trim();
+  const revision = /^[0-9]+$/.test(digits) ? intOf(digits) : none;
   return h === "*"
     ? ok(none)
     : revision.t === "some"
@@ -448,7 +446,7 @@ const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
 
 const editComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Call; namespace: Namespace; key: Key; seq: number }>): Promise<Answer> => {
   const sent = await readBody(c);
-  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentEditSpec(sent.json));
+  const input = both(noQuery(c.url.searchParams), commentEditSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
     ? gated.answer
@@ -463,7 +461,7 @@ const editComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Ca
 };
 
 const removeComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Call; namespace: Namespace; key: Key; seq: number }>): Promise<Answer> => {
-  const input = both(both(noQuery(c.url.searchParams), await noBody(c)), idemKey(c, false));
+  const input = both(noQuery(c.url.searchParams), await noBody(c.request));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
     ? gated.answer
@@ -611,9 +609,7 @@ const namespaceCreateSpec = fields({
 const createNamespace = async (c: Call, namespace: Namespace, display_name: string): Promise<Answer> => {
   const sent = await readBody(c);
   const spec = sent.empty ? namespaceCreateSpec(some({})) : namespaceCreateSpec(sent.json);
-  const unconditional = noIfMatch(c);
-  const asked = both(both(noQuery(c.url.searchParams), spec), idemKey(c, true));
-  const input: typeof asked = unconditional.t === "err" ? unconditional : asked;
+  const input = both(both(noQuery(c.url.searchParams), spec), idemKey(c, true));
   const idem = input.t === "ok" ? input.value[1] : none;
   const chosen: T.Place = input.t === "ok" ? { jurisdiction: getOr(input.value[0][1].jurisdiction, c.home.jurisdiction), location_hint: getOr(input.value[0][1].location_hint, c.home.location_hint) } : c.home;
   return input.t === "err" || idem.t === "none"
@@ -671,7 +667,7 @@ const mintToken = async ({ env, request, principal, now }: Readonly<{ env: Cloud
   const lacking = body.t === "ok" && principal.t === "magic" && body.value[1].account.t === "none";
   const minted =
     body.t === "ok" && !lacking
-      ? some(T.mint(minter, { ...body.value[1], actions: [...new Set(body.value[1].actions)] }, { now_s: Math.floor(now / 1000), token_id: crypto.randomUUID() }))
+      ? some(T.mint(minter, { ...body.value[1], actions: body.value[1].actions }, { now_s: Math.floor(now / 1000), token_id: crypto.randomUUID() }))
       : none;
   const token = minted.t === "some" && minted.value.t === "ok" ? await sign(env, KID, minted.value.value) : none;
   return body.t === "err"
@@ -702,21 +698,23 @@ const revokeToken = async (c: Call): Promise<Answer> => {
   const sent = await readBody(c);
   const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
   const config = stubOf({ namespace: c.ctx.exports.AccountConfigDO, place: c.where, name: names.accountName(c.account), bound_ms: P.LIMITS.rpc_config_ms });
-  // Exactly one form: {token_id, expires_at} for one token, or {before} for every token issued earlier.
+  // Exactly one form: {token_id} for one token, or {before} for every token issued earlier. The caller does not
+  // say when the token expires: a wrong answer would end the revocation early. It is held for the longest a
+  // token can live.
   const revoke: Option<Revoke> =
     body.t === "err"
       ? none
       : ((b): Option<Revoke> =>
-          b.token_id.t === "some" && b.expires_at.t === "some" && b.before.t === "none"
-            ? some({ t: "token", token_id: b.token_id.value.toLowerCase(), expires_at: b.expires_at.value }) // a UUID in any case is the same token
-            : b.before.t === "some" && b.token_id.t === "none" && b.expires_at.t === "none"
+          b.token_id.t === "some" && b.before.t === "none"
+            ? some({ t: "token", token_id: b.token_id.value.toLowerCase(), expires_at: Math.floor(c.now / 1000) + MAX_TTL_S }) // a UUID in any case is the same token
+            : b.before.t === "some" && b.token_id.t === "none"
               ? some({ t: "before", before: Math.min(b.before.value, Math.floor(c.now / 1000)) }) // a fast client clock revokes up to now, never ahead
               : none)(body.value[1]);
   const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_ms) : none;
   return body.t === "err"
     ? invalid(body.error)
     : revoke.t === "none"
-      ? invalid({ reason: "revoke form", message: "give either {token_id, expires_at} to revoke one token or {before} to revoke every token issued before that time, not both" })
+      ? invalid({ reason: "revoke form", message: "give either {token_id} to revoke one token or {before} to revoke every token issued before that time, not both" })
       : match(answer, {
           none: () => unavailable([]),
           some: (r) => {
@@ -744,7 +742,7 @@ const inNamespace = async (c: Call, namespace: Namespace, handle: (at: Call) => 
       : withAuth(await handle({ ...c, where: found.value.place }), found.touched);
 };
 
-const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_name" | "unknown" | "wrong_method" }>): Promise<Answer> => {
+const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_name" | "invalid_seq" | "unknown" | "wrong_method" }>): Promise<Answer> => {
   const read = (noun: Noun): Shown => ({ noun, created_status: 200, write: "read", touched: [], attrs: {} });
   // Reads of one thing take no parameters.
   const bare = noQuery(c.url.searchParams);
@@ -863,7 +861,52 @@ const REALM = 'Bearer realm="issues"';
 const challenge = (a: Answer, value: string): Answer => ({ ...a, headers: { ...a.headers, "www-authenticate": value } });
 const insufficient = (message: string): Answer => challenge(refuse({ status: 403, code: "forbidden", message, touched: [] }), `${REALM}, error="insufficient_scope"`);
 
-type Known = Exclude<Route, { t: "invalid_name" | "unknown" | "wrong_method" }>;
+type Known = Exclude<Route, { t: "invalid_name" | "invalid_seq" | "unknown" | "wrong_method" }>;
+
+// ---- what a request may carry besides its fields --------------------------------------------------------
+// A header an endpoint has no use for is refused by name, like an unknown field: a client that sends one
+// expects it to do something. If-Match belongs to the two patches that compare a revision; If-None-Match to
+// reads, and to creates (which never overwrite, so it adds nothing there). A comment edit or remove is
+// idempotent as it is, so it takes no Idempotency-Key either.
+const refusedHeaders = (r: Known): readonly string[] => {
+  switch (r.t) {
+    case "namespace_list":
+    case "namespace_get":
+    case "namespace_audit":
+    case "issue_list":
+    case "issue_get":
+    case "comment_list":
+      return ["If-Match", "Idempotency-Key"];
+    case "namespace_create":
+    case "issue_post":
+    case "issue_put":
+      return ["If-Match"];
+    case "namespace_patch":
+    case "issue_patch":
+      return ["If-None-Match"];
+    case "token_mint":
+    case "token_revoke":
+      return ["If-Match", "If-None-Match", "Idempotency-Key"];
+    case "comment_add":
+      return ["If-Match", "If-None-Match"];
+    case "comment_edit":
+    case "comment_remove":
+      return ["If-Match", "If-None-Match", "Idempotency-Key"];
+  }
+};
+// A create is not conditional: there is nothing yet to match. Its refusal says what to use instead.
+const noHeader = (r: Known, name: string): Refusal =>
+  name === "If-Match" && (r.t === "namespace_create" || r.t === "issue_post" || r.t === "issue_put")
+    ? { reason: "If-Match on create", message: "a create takes no If-Match header: use Idempotency-Key to make it safe to retry" }
+    : { reason: `${name} not taken`, message: `this endpoint takes no ${name} header` };
+
+// Checked once the token is known to cover the request and before anything is addressed: the handler runs
+// only for a request that carries nothing its endpoint does not take. A GET takes no body.
+const admitted = async (request: Request, r: Known, run: () => Promise<Answer>): Promise<Answer> => {
+  const extra = find(refusedHeaders(r), (name) => request.headers.has(name));
+  const bare = request.method === "GET" ? await noBody(request) : ok<true>(true);
+  return extra.t === "some" ? invalid(noHeader(r, extra.value)) : bare.t === "err" ? invalid(bare.error) : run();
+};
 
 type Arrived = Readonly<{ ctx: Ctx; env: Cloudflare.Env; request: Request; route: Known; now: number }>;
 
@@ -873,20 +916,20 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
   const principal = authn.principal;
   switch (principal.t) {
     case "magic":
-      // A magic token mints. It has no account, so it does nothing else.
+      // An operator token mints. It has no account, so it does nothing else.
       return r.t === "token_mint"
-        ? { answer: await mintToken({ env, request, principal, now }), attrs: base }
-        : { answer: insufficient("a magic token only mints tokens"), attrs: base };
+        ? { answer: await admitted(request, r, () => mintToken({ env, request, principal, now })), attrs: base }
+        : { answer: insufficient("an operator token only mints tokens"), attrs: base };
     case "token": {
       const attrs: Attrs = { ...base, account: principal.account, jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint, "token.id": principal.claims.token_id, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
       const c: Call = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), touched: authn.touched };
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace.
       return r.t === "token_mint"
-        ? { answer: await mintToken({ env, request, principal, now }), attrs }
+        ? { answer: await admitted(request, r, () => mintToken({ env, request, principal, now })), attrs }
         : !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
           ? { answer: insufficient("the token does not allow this"), attrs }
-          : { answer: withAuth(await serve(c, r), c.touched), attrs };
+          : { answer: withAuth(await admitted(request, r, () => serve(c, r)), c.touched), attrs };
     }
   }
 };
@@ -921,7 +964,9 @@ export const handle = (ctx: Ctx, env: Cloudflare.Env, request: Request): Promise
           attrs: { op: "none" },
         })
       : r.t === "invalid_name"
-      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_name", message: "a namespace name is 1 to 64 characters and an issue key 1 to 128, from A-Z a-z 0-9 . _ - only; a comment is addressed by its whole-number seq", touched: [] }), attrs: { op: "none" } })
+      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_name", message: "a namespace name is 1 to 64 characters and an issue key 1 to 128, from A-Z a-z 0-9 . _ - only", touched: [] }), attrs: { op: "none" } })
+      : r.t === "invalid_seq"
+      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_request", message: "a comment is addressed by its seq: a whole number, 1 or more, in plain digits with no sign and no leading zero", touched: [] }), attrs: { op: "none" } })
       : authenticated({ ctx, env, request, route: r, now: Date.now() });
 };
 

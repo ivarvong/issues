@@ -35,11 +35,11 @@ This is pre-release software: the API can change without notice. The examples be
 ## Conventions
 
 - **Names.** A namespace name is 1 to 64 characters and an issue key 1 to 128, from `A-Z a-z 0-9 . _ -`. The names `.` and `..` cannot be used. Names are case-insensitive: `Fix-Login` and `fix-login` are the same issue, displayed as first written.
-- **Bodies** are JSON objects in UTF-8. Bytes that are not UTF-8, a NUL character or an unpaired surrogate in any string, or nesting deeper than 16 levels, are a `400`: text is stored as sent or not at all. `Content-Type` is not required. If a JSON object repeats a key, the last one counts, as in any JSON parser.
+- **Bodies** are JSON objects in UTF-8. Bytes that are not UTF-8, a NUL character or an unpaired surrogate in any string, or nesting deeper than 16 levels, are a `400`: text is stored as sent or not at all. `Content-Type` is not required. `Content-Encoding` is not supported: a body is plain JSON, not compressed. A `GET` takes no body, and neither does a comment `DELETE`: one sent there is a `400`. If a JSON object repeats a key, the last one counts, as in any JSON parser.
 - **Methods.** Only the methods in the endpoint table exist: `HEAD` and `OPTIONS` are `405`. This is a server-to-server API with no CORS headers, so a browser page cannot call it directly, and none are planned.
 - **Timestamps** are ISO 8601, UTC.
 - **Lengths** are counted in Unicode code points: an emoji is one character.
-- **Caching.** Every response carries `Cache-Control: private, no-cache` (`no-store` when it holds a token): keep a copy if you like, and revalidate it with its `ETag`.
+- **Caching.** Every response carries `Cache-Control: private, no-cache` (`no-store` when it holds a token): keep a copy if you like, and revalidate it with its `ETag`. A list of comments has no `ETag`.
 
 ## Authentication
 
@@ -61,6 +61,7 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 |---|---|---|---|
 | `PUT /v1/namespaces/{namespace}` | `admin` | required | Create a namespace. Optional body: where its data lives |
 | `GET /v1/namespaces/{namespace}` | `read` | | Read a namespace |
+| `GET /v1/namespaces/{namespace}/audit` | `admin` | not taken (`400`) | Operations: compare one index shard with its issues. Its answer names internal objects and may change without notice |
 | `PATCH /v1/namespaces/{namespace}` | `admin` | optional | Archive, un-archive |
 | `GET /v1/namespaces` | `read` on scope `*` | | List namespaces |
 | `PUT /v1/namespaces/{namespace}/issues/{key}` | `write` | required | Create an issue under your key |
@@ -70,8 +71,8 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 | `GET /v1/namespaces/{namespace}/issues` | `read` | | List issues |
 | `POST .../issues/{key}/comments` | `write` | optional | Add a comment |
 | `GET .../issues/{key}/comments` | `read` | | List comments |
-| `PATCH .../issues/{key}/comments/{seq}` | `write` | | Edit a comment |
-| `DELETE .../issues/{key}/comments/{seq}` | `write` | | Remove a comment. No body |
+| `PATCH .../issues/{key}/comments/{seq}` | `write` | not taken (`400`) | Edit a comment. Idempotent as it is |
+| `DELETE .../issues/{key}/comments/{seq}` | `write` | not taken (`400`) | Remove a comment. Idempotent as it is. No body |
 | `POST /v1/tokens` | `mint` | | Mint a narrower token |
 | `POST /v1/tokens/revoke` | `admin` on scope `*` | | Revoke tokens |
 
@@ -90,6 +91,8 @@ Use a fresh key (1 to 128 characters, a UUID is ideal) for each logical write, a
 | Create an issue or namespace | `200` and the thing as it is now. Nothing is created or changed | for ever |
 | Add a comment | `200` and that comment as it is now. If the comment has since been removed: `409`, and nothing is added | for ever |
 | Patch an issue or namespace | `200` and the thing as it is now. Nothing changes | for 24 hours (and at most its 1,024 most recent patches) |
+
+Editing or removing a comment is idempotent as it is: an edit sets the body, so sending it twice leaves the same comment, and a remove retried after it succeeded is a `404`: the comment is gone, which is what was asked for. Neither takes an `Idempotency-Key`: sending one is a `400`.
 
 - A key belongs to the thing it was sent to. The same key on two issues is two writes.
 - A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request. That includes a patch sent with the key the issue was created with. Comments have their own keys: a comment add may reuse a create or patch key. Bodies are compared as JSON values, so key order and spacing do not matter; `{"labels":["a","b"]}` and `{"labels":["b","a"]}` are different bodies.
@@ -110,6 +113,8 @@ Every issue and namespace has a `revision` that goes up by one on each change, a
 
 A create of an issue or a namespace takes no `If-Match`: there is nothing yet to match, so it is a `400`. `If-None-Match: *` on a create is accepted and adds nothing: a create never overwrites. Use `Idempotency-Key` to make a create safe to retry.
 
+A header that an endpoint does not use is refused, not ignored. `If-Match` is taken only by the `PATCH` of an issue or a namespace: on any other write it is a `400` ("this endpoint takes no If-Match header"). `If-None-Match` is taken by a `GET` and by a create: on any other write it is a `400`. Comments have no revision and no `ETag`, so a comment add, edit or remove cannot be conditional: an edit is always last write wins.
+
 ### Seeing your own write: `X-Indexed` and `X-Read-Token`
 
 A list is built from an index that each issue updates right after it commits. A write tells you where that stands:
@@ -122,7 +127,7 @@ A list is built from an index that each issue updates right after it commits. A 
 
 **If `X-Indexed` was `true` and you send the read token, the list includes that write.**
 
-- `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item, and has no `X-Indexed`.
+- `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item: its response carries `X-Read-Token` and no `X-Indexed`.
 - Issue and comment writes apply to the namespace's issue list. Namespace writes apply to `GET /v1/namespaces`.
 - `X-Indexed: false` means the index did not confirm in time: about 500 ms for a create, 200 ms for any other write. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 3 seconds, then at doubling intervals for up to an hour. You do not need to do anything.
 - The read token is a freshness hint, not a credential. It grants nothing.
@@ -168,7 +173,7 @@ If-None-Match: "1"
 ETag: "1"
 ```
 
-`If-None-Match` with the current `ETag` (or `*`) answers `304`. Compare ETags weakly: an intermediary may send `W/"2"` for `"2"`.
+`If-None-Match` with the current `ETag` (or `*`) answers `304`. Send one ETag, in quotes: a list of several never matches. Compare ETags weakly: an intermediary may send `W/"2"` for `"2"`.
 
 ### Change
 
@@ -217,7 +222,8 @@ X-Read-Token: <32 hex>
 | Remove | `DELETE .../comments/{seq}` | `204` |
 
 - `body` is 1 to 1,048,576 characters. `author` is optional (1 to 128 characters), defaults to your token's id, and cannot be changed later.
-- `seq` counts up from 1 within an issue and is never reused.
+- `seq` counts up from 1 within an issue and is never reused. In a path it is written in plain digits: a sign, a leading zero, a fraction, an exponent or `0` (`-1`, `+1`, `01`, `1.0`, `1e0`) is a `400`.
+- Edit and remove take no `Idempotency-Key`, `If-Match` or `If-None-Match` (`400`): both are idempotent as they are, and an edit is last write wins. Add takes `Idempotency-Key` only.
 - **Paging:** `per_page` is 1 to 100 (default 30), `after` is the last `seq` you have. Follow `Link: <...>; rel="next"` until a response has no `Link` header.
 - Adding or removing a comment changes the issue's `comment_count`, `revision` and `updated_at`. Editing one changes none of them.
 - Comments cannot be added, edited or removed in an archived namespace (`409 archived`).
@@ -280,9 +286,12 @@ Idempotency-Key: namespace-1
 ETag: "1"
 X-Indexed: true
 X-Read-Token: <32 hex>
-{"name":"Docs","state":"active","creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
+{"name":"Docs","state":"active","jurisdiction":null,"location_hint":null,
+ "creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
  "created_at":"2026-12-05T19:07:36.473Z","updated_at":"2026-12-05T19:07:36.473Z","revision":1}
 ```
+
+`jurisdiction` and `location_hint` say where the namespace's data lives (`null`: not set; see [Data location](#data-location)). A namespace read on its own always carries both; the items of `GET /v1/namespaces` do not.
 
 `PATCH /v1/namespaces/{namespace}` takes one field:
 
@@ -291,7 +300,7 @@ X-Read-Token: <32 hex>
 | `archived` | `true` or `false` | Archived: issue creates, patches and all comment writes answer `409 archived`. Reads and lists keep working |
 
 - **List freshness is the service's business, not a setting.** While a namespace's index has 8 shards or fewer, every list is revalidated against the index. Past that, a list can be up to 5 seconds old, and up to 10 while a fresh copy is being fetched. A list sent with `X-Read-Token` is always computed fresh.
-- An archive or un-archive applies everywhere within about 10 seconds. A new namespace is usable at once from the connection that created it, and within about 5 seconds everywhere.
+- An archive or un-archive applies everywhere within about 10 seconds. Until then a write may be refused on one request and accepted on the next. A new namespace is usable at once from the connection that created it, and within about 5 seconds everywhere.
 - If the service cannot read a namespace's state, it serves that namespace's lists from cache for up to 60 seconds (up to 120 while a fresh copy is being fetched) until it can.
 
 `GET /v1/namespaces` lists them:
@@ -307,7 +316,7 @@ Link: <https://issues.ivar.workers.dev/v1/namespaces?per_page=1&after=67e7e14c.W
  "counts":{}}
 ```
 
-It takes `state` (`active`, `archived`, `all`; default `all`), `creator`, `since`, `sort`, `direction`, `per_page` and `after`, with the same meaning and paging as an issue list.
+An item is the namespace without `jurisdiction` and `location_hint`. The list takes `state` (`active`, `archived`, `all`; default `all`), `creator`, `since`, `sort`, `direction`, `per_page` and `after`, with the same meaning and paging as an issue list.
 
 ## Tokens
 
@@ -326,16 +335,17 @@ Cache-Control: no-store
 
 | Field | Rule |
 |---|---|
-| `scope` | required. `*` (the whole account), `{namespace}` (one namespace) or `{namespace}/{key}` (one issue), in lower case |
+| `scope` | required. `*` (the whole account), `{namespace}` (one namespace) or `{namespace}/{key}` (one issue), in lower case. The names follow the same rule as in a path: `.` and `..` are a `400` |
 | `actions` | required. A non-empty list from `read`, `write`, `admin`, `mint` |
 | `ttl_seconds` | required. 1 to 7,776,000 (90 days). There is no default |
 | `jurisdiction` | optional, operator token only. `eu`, `us` or `fedramp`. See [Data location](#data-location) |
 | `location_hint` | optional, operator token only. `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me` |
 | `account` | required with an operator token: the account to mint for. With any other token it may be left out, or must be that token's own account |
 
+- Actions are separate, with one overlap: every write answers with the thing written, so a token with `write` and no `read` sees an issue whenever it patches it.
 - Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`.
 - The namespace or issue named by the scope need not exist yet.
-- Keep `token_id` and `expires_at` from the response: you need both to revoke the token.
+- Keep `token_id` from the response: you need it to revoke the token.
 
 ### Data location
 
@@ -348,7 +358,8 @@ PUT /v1/namespaces/eu-support        Idempotency-Key: ...
 
 - **`jurisdiction`** (`eu`, `us`, `fedramp`) is a guarantee about storage. Every issue and comment in the namespace, and the index its lists are read from, is stored and processed inside that jurisdiction and never moves out of it.
 - **`location_hint`** (`wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me`) asks for the namespace's issues to be created near a region. It is best effort, and `sam`, `afr` and `me` currently place in a neighbouring region.
-- Both are optional and shown on the namespace (`null` when not set). Changing them afterwards is `400`: stored data cannot move.
+- **The jurisdiction is binding and the location hint is best effort.** A hint outside the jurisdiction (`{"jurisdiction":"eu","location_hint":"enam"}`) is accepted and shown on the namespace, and has no effect: the data stays in the jurisdiction.
+- Both are optional and shown on the namespace (`null` when not set). To leave one unset, omit the field: `null` is what a read shows, and is not accepted on a create (`400`). Changing them afterwards is `400`: stored data cannot move.
 - A namespace created with no body lives where its account does.
 
 **The account's own place.** An operator can mint an account's first token with `jurisdiction` and `location_hint`. That is where the account's namespace records, its list of namespaces and its revocations live, and it is the default for its namespaces. It is inherited by every token minted from that one, and a minted token asking for a different one is `403`. An account name in two jurisdictions is two separate accounts: always mint an account with the same one.
@@ -382,14 +393,14 @@ Accounts are isolated: a token for one account gets `404` for another account's 
 Needs `admin` on scope `*`. Send exactly one of two forms:
 
 ```
-POST /v1/tokens/revoke   {"token_id":"<token id>","expires_at":1796497721}     one token
+POST /v1/tokens/revoke   {"token_id":"<token id>"}                        one token
 POST /v1/tokens/revoke   {"before":1796490000}                      every token issued before this Unix time
 
 200
 {"revoked_before":0,"revoked":1}
 ```
 
-- `token_id` is the UUID returned at mint and `expires_at` that token's own. `token_id` may be in upper or lower case. `before` is in **seconds**. A time in milliseconds, or more than 60 seconds ahead, is a `400`. A time slightly ahead (a fast clock) is taken as now, so it never revokes tokens minted after the call.
+- `token_id` is the UUID returned at mint, in upper or lower case. A single-token revocation is held for 90 days, the longest a token can live, and counts toward the limit of 1,000 for that long. `before` is in **seconds**. A time in milliseconds, or more than 60 seconds ahead, is a `400`. A time slightly ahead (a fast clock) is taken as now, so it never revokes tokens minted after the call.
 - The answer is the account's revocation state after the call: the `before` mark in force, and how many single tokens are revoked. It does not say whether the `token_id` named a real token.
 - **A revocation is in force everywhere within about 10 seconds.** Until then the token may be refused on one request and accepted on the next.
 - **Revoking a token revokes every token minted from it,** and from those, at any depth. A token can be at most 8 generations from an operator-minted one; a mint past that is `403`.
@@ -417,11 +428,11 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 201 | | Created | |
 | 204 | | Comment removed | |
 | 304 | | Unchanged since the `ETag` you sent | Use your copy |
-| 400 | `invalid_request` | A field, parameter, header or body is unknown or invalid | Read `message`, fix the request |
+| 400 | `invalid_request` | A field, parameter, header, body or comment `seq` is unknown, invalid or not taken by the endpoint | Read `message`, fix the request |
 | 400 | `invalid_name` | A name is too long or has a character outside `A-Z a-z 0-9 . _ -` | Fix the path |
 | 401 | `invalid_token`, `token_expired`, `token_revoked` | The token is missing or not accepted | Get a new token |
 | 403 | `forbidden` | The token's scope or actions do not cover this | Use a token that does |
-| 404 | `not_found` | No such namespace, issue, comment or path. Reading an issue in a namespace that does not exist says "no such issue" | |
+| 404 | `not_found` | No such namespace, issue, comment or path. `message` says which: a read, list or write in a namespace that does not exist says "no such namespace" | |
 | 405 | `method_not_allowed` | The path exists, under the methods in `Allow` | |
 | 409 | `conflict` | The key exists and was created with another `Idempotency-Key`; or a comment add is retried after its comment was removed | It already happened: `GET` it |
 | 409 | `archived` | The namespace is archived | |
@@ -467,7 +478,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 - **To change an issue based on what it says:** `GET`, then `PATCH` with `If-Match` set to its `ETag`. On `412`, start again from the `GET`.
 - **Before listing what you just wrote,** send the last write's `X-Read-Token`. If any write answered `X-Indexed: false`, `GET` that issue once first.
 - **Read the `message` of a `400`.** It names what to fix, and lists the names the endpoint accepts.
-- **A `404` on an issue does not tell you the namespace exists.** `GET /v1/namespaces/{namespace}` does.
+- **The `message` of a `404` says what is missing:** "no such namespace" when the namespace does not exist, "no such issue in this namespace" when it does and the issue does not.
 - **Size of a namespace:** `per_page=0`. Exact counts: page through.
 - **Search is exact-match filters** (`state`, `labels`, `assignee`, `creator`, `since`). There is no text search.
 

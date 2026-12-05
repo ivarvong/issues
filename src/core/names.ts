@@ -25,8 +25,11 @@ const fold = <B extends string>(raw: string, max: number): Option<Brand<B>> =>
   );
 
 export const account = (raw: string): Option<Account> => fold<"account">(raw, MAX_ACCOUNT);
-export const namespace = (raw: string): Option<Namespace> => fold<"namespace">(raw, MAX_NAMESPACE);
-export const key = (raw: string): Option<Key> => fold<"key">(raw, MAX_KEY);
+// `.` and `..` are path steps to every URL parser, so a request for one never arrives under that name and
+// nothing was ever stored under it: refusing them here (paths and token scopes alike) narrows nothing in use.
+const addressable = (raw: string): boolean => raw !== "." && raw !== "..";
+export const namespace = (raw: string): Option<Namespace> => andThen(when(addressable(raw), () => raw), (name) => fold<"namespace">(name, MAX_NAMESPACE));
+export const key = (raw: string): Option<Key> => andThen(when(addressable(raw), () => raw), (name) => fold<"key">(name, MAX_KEY));
 
 // Durable Object names: pure functions of the token's account and the URL's names.
 // EPOCH is part of every name. Pre-release, a change to stored shapes bumps it and starts an empty world
