@@ -338,3 +338,7 @@ A create waits up to about 200 ms for the list index to confirm, which is most o
 - For a quick size of a namespace, use `per_page=0`: it returns an estimated total. For an exact count, page through the list.
 - Search is exact-match filters only: `state`, `labels` (one), `assignee`, `creator`, `since`. There is no text search. If a filter returns everything, check its spelling: unknown parameters are ignored.
 - Keep a list `ETag` per exact URL, never per namespace.
+
+## About this repository
+
+This is the service's source: Cloudflare Workers and Durable Objects, in TypeScript. The design is in [`spec.md`](spec.md), the build log with every production measurement is in [`notebook/`](notebook/), and open problems are in the [issues](https://github.com/ivarvong/issues/issues).
