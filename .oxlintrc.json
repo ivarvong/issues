@@ -1,0 +1,143 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": [
+    "typescript",
+    "unicorn",
+    "oxc",
+    "import",
+    "promise"
+  ],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error",
+    "perf": "error"
+  },
+  "ignorePatterns": [
+    "node_modules/**",
+    ".wrangler/**",
+    "dist/**",
+    "worker-configuration.d.ts",
+    "tools/lint/**"
+  ],
+  "rules": {
+    "eqeqeq": "error",
+    "no-var": "error",
+    "prefer-const": "error",
+    "no-param-reassign": "error",
+    "no-console": "off",
+    "default-case-last": "error",
+    "no-fallthrough": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-assertion": "error",
+    "typescript/consistent-type-imports": "error",
+    "typescript/consistent-type-definitions": [
+      "error",
+      "type"
+    ],
+    "typescript/switch-exhaustiveness-check": [
+      "error",
+      {
+        "considerDefaultExhaustiveForUnions": false,
+        "requireDefaultForNonUnion": true
+      }
+    ],
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/await-thenable": "error",
+    "typescript/no-unnecessary-condition": "error",
+    "typescript/no-unsafe-type-assertion": "error",
+    "typescript/no-unsafe-argument": "error",
+    "typescript/no-unsafe-assignment": "error",
+    "typescript/no-unsafe-return": "error",
+    "typescript/no-unsafe-member-access": "error",
+    "typescript/no-unsafe-call": "error",
+    "typescript/only-throw-error": "error",
+    "typescript/prefer-readonly": "error",
+    "typescript/strict-boolean-expressions": [
+      "error",
+      {
+        "allowNullableObject": true,
+        "allowString": false,
+        "allowNumber": false
+      }
+    ],
+    "import/no-cycle": "error",
+    "unicorn/no-array-for-each": "off",
+    "unicorn/no-array-sort": "off",
+    "house/no-null": "error",
+    "house/no-optional": "error",
+    "house/no-typeof": "error",
+    "house/no-early-return": "error",
+    "typescript/consistent-return": "off"
+  },
+  "overrides": [
+    {
+      "files": [
+        "src/core/**"
+      ],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          "Date",
+          "crypto",
+          "fetch",
+          "setTimeout",
+          "setInterval",
+          "performance",
+          "console"
+        ],
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "Math",
+            "property": "random",
+            "message": "core is deterministic: take randomness from env"
+          }
+        ],
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              "cloudflare:*",
+              "../do/*",
+              "../entry/*"
+            ]
+          }
+        ],
+        "typescript/no-extraneous-class": "error"
+      }
+    },
+    {
+      "files": [
+        "test/**",
+        "bin/**"
+      ],
+      "rules": {
+        "typescript/no-non-null-assertion": "off",
+        "typescript/no-unsafe-type-assertion": "off"
+      }
+    },
+    {
+      "files": [
+        "src/core/option.ts"
+      ],
+      "rules": {
+        "house/no-null": "off"
+      }
+    },
+    {
+      "files": [
+        "src/core/decode.ts"
+      ],
+      "rules": {
+        "house/no-typeof": "off"
+      }
+    }
+  ],
+  "jsPlugins": [
+    {
+      "name": "house",
+      "specifier": "./tools/lint/index.ts"
+    }
+  ]
+}
