@@ -60,8 +60,7 @@ await call({ token, method: "GET", path: `${namespace}/issues?per_page=10`, body
 await call({ token, method: "DELETE", path: `${namespace}/issues/fix-login/comments/1`, body: none, headers: {}, want: 204 });
 await call({ token, method: "PATCH", path: `${namespace}/issues/fix-login`, body: some({ state: "closed" }), headers: {}, want: 200 });
 await call({ token, method: "GET", path: "/v1/namespaces", body: none, headers: {}, want: 200 });
-await call({ token, method: "PATCH", path: namespace, body: some({ list_max_age_seconds: 30 }), headers: {}, want: 200 });
-await call({ token, method: "PATCH", path: namespace, body: some({ list_max_age_seconds: 9999 }), headers: {}, want: 400 });
+await call({ token, method: "PATCH", path: namespace, body: some({ list_max_age_seconds: 30 }), headers: {}, want: 400 });
 await call({ token, method: "PATCH", path: namespace, body: some({ archived: true }), headers: {}, want: 200 });
 // Not asserted here: a create right after the archive. Each gateway isolate remembers a namespace's status for
 // up to 60 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.

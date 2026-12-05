@@ -57,10 +57,9 @@ export type IssueData = Readonly<{
   comment_count: number;
   next_comment_seq: number;
 }>;
-// list_max_age: seconds a list of this namespace's issues may be served from cache. 0 by default.
 // `place`: where the namespace's issues and their index shards live. Set at create, never changed: an
 // object cannot move, so changing it would leave every existing issue behind.
-export type NamespaceData = Readonly<{ t: "namespace"; archived: boolean; list_max_age: number; place: Place }>;
+export type NamespaceData = Readonly<{ t: "namespace"; archived: boolean; place: Place }>;
 export type Data = IssueData | NamespaceData;
 
 // The outbox. `home` is the one shard that lists this entity.
@@ -103,7 +102,7 @@ export type IssueChange = Readonly<{
   labels: Option<readonly string[]>;
   assignee: Option<Option<string>>;
 }>;
-export type NamespaceChange = Readonly<{ t: "namespace"; archived: Option<boolean>; list_max_age: Option<number> }>;
+export type NamespaceChange = Readonly<{ t: "namespace"; archived: Option<boolean> }>;
 export type Change = IssueChange | NamespaceChange;
 
 export type ShardResult = Outcome | "error"; // "error": exception or timeout, the result is unknown
@@ -292,10 +291,7 @@ const applyIssue = (d: IssueData, c: IssueChange): Applied => {
 
 const applyNamespace = (d: NamespaceData, c: NamespaceChange): Applied => {
   const archived = getOr(c.archived, d.archived);
-  const list_max_age = getOr(c.list_max_age, d.list_max_age);
-  return archived === d.archived && list_max_age === d.list_max_age
-    ? { t: "same" }
-    : { t: "changed", data: { ...d, archived, list_max_age } };
+  return archived === d.archived ? { t: "same" } : { t: "changed", data: { ...d, archived } };
 };
 
 const apply = (d: Data, c: Change): Applied => {

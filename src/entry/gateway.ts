@@ -267,7 +267,6 @@ const commentSpec = fields({
 const commentEditSpec = fields({ body: required(str, RULE.comment, (s) => s !== "" && bodyOk(s)) });
 const namespacePatchSpec = fields({
   archived: optional(bool, "must be true or false"),
-  list_max_age_seconds: optional(int, `must be a whole number from 0 to ${P.LIMITS.list_max_age_cap_s}`, (n) => n >= 0 && n <= P.LIMITS.list_max_age_cap_s),
 });
 const MAX_TTL_S = 90 * 86_400;
 const mintSpec = fields({
@@ -542,18 +541,20 @@ const listing = async ({ call: c, pool, kind, default_state, max_age }: Readonly
 const CACHED = ["HIT", "STALE", "UPDATING"];
 const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "namespace", "shard", "config"]), name: str, via: oneOf(["direct", "cache_miss"]) }));
 
-// How long a list may be served from cache is the namespace's own setting (0 unless it asked for more), read
-// from the same cached record the write gate uses. When that record cannot be read, the list is still served
-// but at list_max_age_degraded_s (60 s), not 0:
+// How long a list may be served from cache is the service's own rule, applied by the list route (see
+// `cacheControl` in entry/list.ts): the gateway asks for 0 more. The exception is a namespace whose state
+// cannot be read (the cached record the write gate uses is unreachable and nothing recent is held). Its list
+// is still served, but the gateway asks for list_max_age_degraded_s (60 s):
 //   - a failed config read says part of the system is unhealthy, and at 0 every list request revalidates,
 //     which is a fan-out to every shard. Stretching the lifetime sheds that load exactly when it hurts;
-//   - the gateway cannot know what the namespace chose, and the two mistakes are not equal: too long costs
-//     staleness inside a stated bound, too short adds load to a system that is already failing;
+//   - the two mistakes are not equal: too long costs staleness inside a stated bound, too short adds load
+//     to a system that is already failing;
 //   - a client that needs its own write still gets it: a list sent with X-Read-Token has its own cache entry.
-// Lists of namespaces have no namespace record to read and use 0.
+// Lists of namespaces have no namespace record to read and ask for 0.
 const list = async ({ call: c, pool, kind, default_state, of }: Readonly<{ call: Call; pool: string; kind: "issues" | "namespaces"; default_state: string; of: Option<Namespace> }>): Promise<Answer> => {
   const view = of.t === "some" ? some(await readNamespace({ ctx: c.ctx, place: c.home, account: c.account, namespace: of.value, now: c.now })) : none;
-  const max_age = getOr(map(view, (v) => v.value.list_max_age), 0);
+  const degraded = getOr(map(view, (v) => v.value.status === "unknown"), false);
+  const max_age = degraded ? P.LIMITS.list_max_age_degraded_s : 0;
   const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
   const made = await listing({ call: c, pool, kind, default_state, max_age });
   // Called through ctx.exports with no Authorization header, so Workers Cache can serve and coalesce it.
@@ -575,7 +576,7 @@ const list = async ({ call: c, pool, kind, default_state, of }: Readonly<{ call:
               "pool.k": stats.k,
               "pool.version": stats.pool_version,
               "list.max_age": max_age,
-              "list.degraded": getOr(map(view, (v) => v.value.status === "unknown"), false),
+              "list.degraded": degraded,
             };
             const next = new URL(c.url);
             next.searchParams.set("after", `${made.value.filter}.${h("x-next")}`);
@@ -624,7 +625,7 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
           P.LIMITS.rpc_entity_ms,
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
-        map(answer, (r) => (r.outcome === "ok" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: "active", list_max_age: 0, place: chosen }, now: c.now }) : none));
+        map(answer, (r) => (r.outcome === "ok" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: "active", place: chosen }, now: c.now }) : none));
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
@@ -633,21 +634,21 @@ const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> =>
   const sent = await readBody(c);
   const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(namespacePatchSpec(sent.json), ifMatch(c)));
   const empty = read.t === "ok" && Object.values(read.value[1][0]).every((f) => f.t === "none");
-  const input: typeof read = empty ? err({ reason: "no fields", message: "give at least one field to change: archived, list_max_age_seconds" }) : read;
+  const input: typeof read = empty ? err({ reason: "no fields", message: "give the field to change: archived" }) : read;
   return input.t === "err"
     ? invalid(input.error)
     : (async () => {
         const [body, if_revision] = input.value[1];
         const placed = await place(c, names.namespacePool(c.account));
         const answer = await hedged("entity",
-          () => namespaceStub(c, namespace).patch({ op: opOf(c), hash: sent.hash, if_revision, archived: body.archived, list_max_age: body.list_max_age_seconds, shards: placed.shards }),
+          () => namespaceStub(c, namespace).patch({ op: opOf(c), hash: sent.hash, if_revision, archived: body.archived, shards: placed.shards }),
           P.LIMITS.rpc_entity_ms,
         );
         map(
           andThen(answer, (r) => r.entity),
           (live) =>
             live.data.t === "namespace"
-              ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age, place: live.data.place }, now: c.now })
+              ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place }, now: c.now })
               : none,
         );
         return showEntity(c, answer, { noun: "namespace", created_status: 200, write: "write", touched: placed.touched, attrs: placed.attrs });

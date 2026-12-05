@@ -17,7 +17,7 @@ import { one } from "./sql.ts";
 const DDL = [
   `CREATE TABLE IF NOT EXISTS namespace (
     one INTEGER PRIMARY KEY CHECK (one = 1),
-    updated_at INTEGER NOT NULL, archived INTEGER NOT NULL, list_max_age INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL, archived INTEGER NOT NULL,
     jurisdiction TEXT NOT NULL, location_hint TEXT NOT NULL,
     revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
     last_op TEXT NOT NULL)`,
@@ -39,7 +39,6 @@ const identityRow: Decoder<E.Identity> = (u) =>
 const namespaceRow = object({
   updated_at: int,
   archived: int,
-  list_max_age: int,
   jurisdiction: jurisdictionOf,
   location_hint: locationOf,
   revision: int,
@@ -56,7 +55,7 @@ const kind: Kind = {
     map(one({ sql, decoder: namespaceRow, query: "SELECT * FROM namespace", bindings: [] }), (r) => ({
       t: "live",
       identity,
-      data: { t: "namespace", archived: r.archived === 1, list_max_age: r.list_max_age, place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint } },
+      data: { t: "namespace", archived: r.archived === 1, place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint } },
       updated_at: r.updated_at,
       last_op: r.last_op,
       sync: { revision: r.revision, indexed_revision: r.indexed_revision, home: r.shard },
@@ -65,9 +64,9 @@ const kind: Kind = {
     switch (l.data.t) {
       case "namespace":
         sql.exec(
-          `INSERT OR REPLACE INTO namespace (one, updated_at, archived, list_max_age, jurisdiction, location_hint, revision, shard, indexed_revision, last_op)
-           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ...[l.updated_at, l.data.archived ? 1 : 0, l.data.list_max_age, l.data.place.jurisdiction, l.data.place.location_hint, l.sync.revision, nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
+          `INSERT OR REPLACE INTO namespace (one, updated_at, archived, jurisdiction, location_hint, revision, shard, indexed_revision, last_op)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...[l.updated_at, l.data.archived ? 1 : 0, l.data.place.jurisdiction, l.data.place.location_hint, l.sync.revision, nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
         );
         break;
       case "issue":
@@ -91,7 +90,6 @@ export type PatchNamespace = Readonly<{
   hash: string;
   if_revision: Option<number>;
   archived: Option<boolean>;
-  list_max_age: Option<number>;
   shards: readonly string[];
 }>;
 
@@ -113,7 +111,7 @@ export class NamespaceDO extends EntityDO {
       t: "create",
       address_ok: match(kind.selfName(identity), { some: (name) => this.isSelf(name), none: () => false }),
       identity,
-      data: { t: "namespace", archived: false, list_max_age: 0, place: i.place },
+      data: { t: "namespace", archived: false, place: i.place },
       shards: i.shards,
     });
   }
@@ -126,7 +124,7 @@ export class NamespaceDO extends EntityDO {
     const seen = this.seen(i.op, i.hash);
     return seen === "different"
       ? Promise.resolve(this.refused("key_reused"))
-      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: { t: "namespace", archived: i.archived, list_max_age: i.list_max_age }, shards: i.shards });
+      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: { t: "namespace", archived: i.archived }, shards: i.shards });
   }
 
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.

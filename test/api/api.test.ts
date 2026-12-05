@@ -160,6 +160,9 @@ test("an unknown parameter or field is refused by name; a bad field names itself
   expect((await get(w.token, `${w.namespace}/issues?labels=a&labels=b`)).status).toBe(400);
   const field = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "x", state: "closed" }, idem("a"));
   expect([field.status, message(field).includes("`state`")]).toEqual([400, true]);
+  const setting = await send(w.token, "PATCH", w.namespace, { list_max_age_seconds: 30 });
+  expect([setting.status, message(setting).includes("`list_max_age_seconds`")]).toEqual([400, true]);
+  expect(read(await get(w.token, w.namespace), object({ list_max_age_seconds: int })).t).toBe("none");
   const long = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "x".repeat(257) }, idem("a"));
   expect([long.status, message(long).startsWith("`title`")]).toEqual([400, true]);
   expect((await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "   " }, idem("a"))).status).toBe(400);

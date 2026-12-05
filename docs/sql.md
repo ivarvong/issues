@@ -39,7 +39,8 @@ CREATE INDEX IF NOT EXISTS comment_op ON comment (op);
 ```sql
 CREATE TABLE IF NOT EXISTS namespace (
   one INTEGER PRIMARY KEY CHECK (one = 1),
-  updated_at INTEGER NOT NULL, archived INTEGER NOT NULL, list_max_age INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL, archived INTEGER NOT NULL,
+  jurisdiction TEXT NOT NULL, location_hint TEXT NOT NULL,
   revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
   last_op TEXT NOT NULL);
 ```

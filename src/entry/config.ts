@@ -64,8 +64,8 @@ const serveNamespace = async ({ ctx, place, account, namespace }: Readonly<{ ctx
     none: unavailable,
     some: (a) =>
       a.entity.t === "some" && a.entity.value.data.t === "namespace"
-        ? reply({ status: 200, body: { exists: true, archived: a.entity.value.data.archived, list_max_age: a.entity.value.data.list_max_age, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, cache: NAMESPACE_FOUND, tag, touched: a.touched })
-        : reply({ status: 404, body: { exists: false, archived: false, list_max_age: 0, jurisdiction: "", location_hint: "" }, cache: NAMESPACE_MISSING, tag, touched: a.touched }),
+        ? reply({ status: 200, body: { exists: true, archived: a.entity.value.data.archived, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, cache: NAMESPACE_FOUND, tag, touched: a.touched })
+        : reply({ status: 404, body: { exists: false, archived: false, jurisdiction: "", location_hint: "" }, cache: NAMESPACE_MISSING, tag, touched: a.touched }),
   });
 };
 
@@ -190,11 +190,12 @@ export const readPoolVersion = async ({ ctx, place, pool, version, now }: Versio
 
 // Namespace record. "unknown": config is unreachable and nothing recent is held.
 export type NamespaceStatus = "active" | "archived" | "missing" | "unknown";
-// What the gateway needs to know about a namespace: whether it takes writes, and how long its lists may be cached.
+// What the gateway needs to know about a namespace: whether it takes writes, and where it lives.
 // `place`: where the namespace's issues and shards live. It never changes once the namespace exists.
-export type NamespaceView = Readonly<{ status: NamespaceStatus; list_max_age: number; place: Place }>;
-// Unreadable and nothing recent held. Writes are refused (503). Lists are still served, at the degraded lifetime.
-const UNKNOWN: NamespaceView = { status: "unknown", list_max_age: P.LIMITS.list_max_age_degraded_s, place: ANYWHERE };
+export type NamespaceView = Readonly<{ status: NamespaceStatus; place: Place }>;
+// Unreadable and nothing recent held. Writes are refused (503). Lists are still served, at the degraded lifetime
+// (see entry/gateway.ts `list`).
+const UNKNOWN: NamespaceView = { status: "unknown", place: ANYWHERE };
 // How stale a namespace record or a revocation list may be: an archive or a revocation is in force
 // everywhere within twice this (this memo, then the edge cache behind it).
 const STALE_MS = 5_000;
@@ -203,7 +204,7 @@ const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>):
   age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
 });
 const namespaces = memo<NamespaceView>(10_000);
-const namespaceRecord = object({ exists: bool, archived: bool, list_max_age: int, jurisdiction: jurisdictionOf, location_hint: locationOf });
+const namespaceRecord = object({ exists: bool, archived: bool, jurisdiction: jurisdictionOf, location_hint: locationOf });
 type Sought = Readonly<{ ctx: Ctx; place: Place; account: names.Account; namespace: names.Namespace; now: number }>;
 export const readNamespace = async ({ ctx, place, account, namespace, now }: Sought): Promise<Read<NamespaceView>> => {
   const key = inPlace(place, names.namespaceName(account, namespace));
@@ -211,7 +212,7 @@ export const readNamespace = async ({ ctx, place, account, namespace, now }: Sou
   const recent = held.t === "some" && held.value.age_ms <= STALE_MS ? some(held.value.value) : none;
   const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "namespace", account, namespace }, decoder: namespaceRecord });
   const view = andThen(fetched, (f) =>
-    map(f.value, (r): NamespaceView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", list_max_age: r.list_max_age, place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint } })),
+    map(f.value, (r): NamespaceView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint } })),
   );
   map(view, (v) => namespaces.set(key, v, now));
   return {

@@ -72,7 +72,7 @@ await call({ token: t, method: "GET", path: `${namespace}/issues?state=closed`, 
 await call({ token: t, method: "GET", path: `${namespace}/issues?per_page=0`, body: "", headers: fresh, show: true });
 
 // namespaces
-await call({ token: t, method: "PATCH", path: namespace, body: J({ list_max_age_seconds: 30 }), headers: {}, show: true });
+await call({ token: t, method: "PATCH", path: namespace, body: J({ archived: false }), headers: {}, show: true });
 await call({ token: t, method: "GET", path: "/v1/namespaces?per_page=1", body: "", headers: {}, show: true });
 
 // tokens

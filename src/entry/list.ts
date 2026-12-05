@@ -86,7 +86,7 @@ const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; 
   return valid
     ? some({
         pool: pool.value,
-        max_age: Math.min(LIMITS.list_max_age_cap_s, Math.max(0, max_age.value)),
+        max_age: Math.min(LIMITS.list_max_age_degraded_s, Math.max(0, max_age.value)),
         q: {
           order: order.value,
           dir: dir.value,
@@ -99,9 +99,9 @@ const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; 
 };
 
 // Stated bound: a list is at most `age` seconds behind (plus as long again while it revalidates).
-// `age` is the namespace's own setting, carried in the path by the gateway, and never less than 5 s once a
-// pool is wide (k > 8), where every fan-out is expensive. At 0 the entry is always revalidated: one fan-out
-// shared by everyone asking at that moment.
+// `age` is 0 while a pool is narrow and 5 s once it is wide (k > 8), where every fan-out is expensive, and
+// never less than the gateway asks for in the path (more than 0 only when it could not read the namespace's
+// state). At 0 the entry is always revalidated: one fan-out shared by everyone asking at that moment.
 const cacheControl = (k: number, max_age: number): string => {
   const age = Math.max(max_age, k <= LIMITS.cache_switch_k ? 0 : 5);
   return age === 0 ? "max-age=0, stale-if-error=60" : `max-age=${age}, stale-while-revalidate=${age}, stale-if-error=${Math.max(60, age)}`;

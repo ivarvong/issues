@@ -45,7 +45,6 @@ export const LIMITS = {
   // Index retries: first wait, and the age of an unlisted change past which the timer stops being armed.
   retry_first_ms: 1_000,
   retry_horizon_ms: 3_600_000,
-  list_max_age_cap_s: 300, // the longest list lifetime a namespace may ask for
   // The list lifetime used when a namespace's record cannot be read. See entry/gateway.ts `list`.
   list_max_age_degraded_s: 60,
   list_ms: 10_000,

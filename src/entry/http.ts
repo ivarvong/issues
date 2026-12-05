@@ -26,7 +26,6 @@ export const issueJson = (l: Live): unknown =>
 export const namespaceJson = (l: Live): unknown => ({
   name: l.identity.display,
   state: l.data.t === "namespace" && l.data.archived ? "archived" : "active",
-  list_max_age_seconds: l.data.t === "namespace" ? l.data.list_max_age : 0,
   // Where this namespace's issues live. null: not set.
   jurisdiction: nullable(l.data.t === "namespace" && l.data.place.jurisdiction !== "" ? some<string>(l.data.place.jurisdiction) : none),
   location_hint: nullable(l.data.t === "namespace" && l.data.place.location_hint !== "" ? some<string>(l.data.place.location_hint) : none),

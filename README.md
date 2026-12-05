@@ -61,7 +61,7 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 |---|---|---|---|
 | `PUT /v1/namespaces/{namespace}` | `admin` | required | Create a namespace. Optional body: where its data lives |
 | `GET /v1/namespaces/{namespace}` | `read` | | Read a namespace |
-| `PATCH /v1/namespaces/{namespace}` | `admin` | optional | Archive, un-archive, set list freshness |
+| `PATCH /v1/namespaces/{namespace}` | `admin` | optional | Archive, un-archive |
 | `GET /v1/namespaces` | `read` on scope `*` | | List namespaces |
 | `PUT /v1/namespaces/{namespace}/issues/{key}` | `write` | required | Create an issue under your key |
 | `POST /v1/namespaces/{namespace}/issues` | `write` | required | Create an issue under a generated UUID |
@@ -280,20 +280,19 @@ Idempotency-Key: namespace-1
 ETag: "1"
 X-Indexed: true
 X-Read-Token: <32 hex>
-{"name":"Docs","state":"active","list_max_age_seconds":0,"creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
+{"name":"Docs","state":"active","creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
  "created_at":"2026-12-05T19:07:36.473Z","updated_at":"2026-12-05T19:07:36.473Z","revision":1}
 ```
 
-`PATCH /v1/namespaces/{namespace}` takes either or both of:
+`PATCH /v1/namespaces/{namespace}` takes one field:
 
 | Field | Rule | Effect |
 |---|---|---|
 | `archived` | `true` or `false` | Archived: issue creates, patches and all comment writes answer `409 archived`. Reads and lists keep working |
-| `list_max_age_seconds` | 0 to 300, default 0 | Lists of this namespace's issues may be served from cache for this long |
 
-- **List freshness is yours to choose.** At 0, every list is revalidated against the index. At N, a list can be up to N seconds old, and up to 2 × N while a fresh copy is being fetched: at 30, at most 60 seconds. A list sent with `X-Read-Token` is always computed fresh, whatever the setting.
-- Both settings apply everywhere within about 10 seconds. A new namespace is usable at once from the connection that created it, and within about 5 seconds everywhere.
-- If the service cannot read a namespace's settings, it serves that namespace's lists with a 60-second lifetime until it can.
+- **List freshness is the service's business, not a setting.** While a namespace's index has 8 shards or fewer, every list is revalidated against the index. Past that, a list can be up to 5 seconds old, and up to 10 while a fresh copy is being fetched. A list sent with `X-Read-Token` is always computed fresh.
+- An archive or un-archive applies everywhere within about 10 seconds. A new namespace is usable at once from the connection that created it, and within about 5 seconds everywhere.
+- If the service cannot read a namespace's state, it serves that namespace's lists from cache for up to 60 seconds (up to 120 while a fresh copy is being fetched) until it can.
 
 `GET /v1/namespaces` lists them:
 
@@ -308,7 +307,7 @@ Link: <https://issues.ivar.workers.dev/v1/namespaces?per_page=1&after=67e7e14c.W
  "counts":{}}
 ```
 
-It takes `state` (`active`, `archived`, `all`; default `all`), `creator`, `since`, `sort`, `direction`, `per_page` and `after`, with the same meaning and paging as an issue list. An item does not carry `list_max_age_seconds`: read the namespace for that.
+It takes `state` (`active`, `archived`, `all`; default `all`), `creator`, `since`, `sort`, `direction`, `per_page` and `after`, with the same meaning and paging as an issue list.
 
 ## Tokens
 
@@ -358,7 +357,7 @@ What a jurisdiction does **not** cover:
 
 - A namespace's own record (its name, state, creator and timestamps) lives with the account, not in the namespace's jurisdiction.
 - Requests are received and answered at whichever edge location is nearest the caller, anywhere in the world.
-- List responses, which include titles, are held in edge caches for the namespace's list lifetime (0 seconds by default, which means revalidated on every request, but still stored).
+- List responses, which include titles, are held in edge caches (normally revalidated on every request, but still stored).
 - Telemetry and the per-write event record leave the jurisdiction. They carry account, namespace and issue names, labels, assignee and creator, never titles, bodies or comments.
 
 ### Your first token
