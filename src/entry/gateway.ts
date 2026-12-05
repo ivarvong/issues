@@ -8,11 +8,12 @@ import { memo } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
 import { array, bool, hexOf, int, intOf, json, maybe, object, oneOf, str, tri } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
-import { decodeCursor } from "../core/merge.ts";
+import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
+import { cursorOf } from "../core/query.ts";
 import * as names from "../core/names.ts";
 import type { Acc, Key, Ns } from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, map, match, none, nullable, option, some } from "../core/option.ts";
+import { andThen, getOr, last, map, match, none, nullable, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import * as T from "../core/token.ts";
 import type { Load, Outcome, Touched } from "../core/types.ts";
@@ -531,7 +532,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "ns_patch":
       return patchNamespace(c, r.ns);
     case "ns_audit":
-      return refuse(501, "not_implemented", "audit is not built yet");
+      return audit(c, r.ns);
     case "issue_list":
       return list(c, names.issuePool(c.acc, r.ns), some("open"));
     case "issue_post":
@@ -560,6 +561,74 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
 const withAuth = (a: Answer, touched: Touched): Answer => ({ ...a, touched: [...touched, ...a.touched] });
 
 type Handled = Readonly<{ answer: Answer; attrs: Attrs }>;
+
+// ---- audit ------------------------------------------------------------------------------------------
+// Walks one shard of a namespace's issue pool, one page per call, and asks each row's entity whether it
+// agrees with the row. On demand and admin-only, so it is off the touch ledger. The caller pages:
+//   GET /v1/namespaces/{ns}/audit?shard=0&after=<cursor>&limit=100   (see bin/audit.ts)
+const AUDIT_PAGE = 100;
+
+const audit = async (c: Call, ns: Ns): Promise<Answer> => {
+  const q = (name: string): Option<string> => option(c.url.searchParams.get(name));
+  const index = getOr(andThen(q("shard"), intOf), 0);
+  const limit = Math.min(AUDIT_PAGE, Math.max(1, getOr(andThen(q("limit"), intOf), AUDIT_PAGE)));
+  const after = andThen(q("after"), decodeCursor);
+  const pool = names.issuePool(c.acc, ns);
+  const record = await readPool(c.ctx, pool, c.now);
+  const shards = record.value.listable;
+  const shard = getOr(option(shards[index]), "");
+  const top =
+    shard === ""
+      ? none
+      : await bounded(
+          c.ctx.exports.IndexShard.getByName(shard, within(P.LIMITS.rpc_shard_read_ms)).top({
+            shard,
+            q: { order: "created", dir: "asc", filter: noFilter, after, limit },
+          }),
+          P.LIMITS.rpc_shard_read_ms,
+        );
+  const rows = getOr(map(top, (t) => t.rows), []);
+  const verdicts = await Promise.all(
+    rows.map(async (row) => {
+      // A row id that is not a valid key cannot name an entity: it reads as unreachable.
+      const answer = await match(names.key(row.id), {
+        some: (k) =>
+          bounded(
+            Promise.resolve(c.ctx.exports.IssueDO.getByName(names.issueName(c.acc, ns, k), within(P.LIMITS.rpc_entity_ms)).audit({ shard, revision: row.revision })),
+            P.LIMITS.rpc_entity_ms,
+          ),
+        none: () => Promise.resolve(none),
+      });
+      return {
+        key: row.id,
+        row_revision: row.revision,
+        verdict: getOr<string>(map(answer, (a) => a.verdict), "unreachable"),
+        revision: getOr(map(answer, (a) => a.revision), 0),
+        indexed_revision: getOr(map(answer, (a) => a.indexed_revision), 0),
+      };
+    }),
+  );
+  const count = (v: string): number => verdicts.filter((x) => x.verdict === v).length;
+  const more = rows.length === limit;
+  const body = {
+    pool,
+    shard: index,
+    shards: shards.length,
+    checked: verdicts.length,
+    ok: count("ok"),
+    stray: count("stray"),
+    unreachable: count("unreachable"),
+    // Everything that is not ok or a known stray is listed, unreachable entities included.
+    mismatches: verdicts.filter((x) => x.verdict !== "ok" && x.verdict !== "stray"),
+    // Where to continue: the same shard after the last row, or the next shard, or nowhere.
+    next_shard: more ? index : index + 1,
+    next_after: more ? getOr(map(last(rows), (row) => encodeCursor(cursorOf(row, "created"))), "") : "",
+    done: !more && index + 1 >= shards.length,
+  };
+  return top.t === "none"
+      ? refuse(shard === "" ? 400 : 503, shard === "" ? "invalid_request" : "shard_unavailable", "the shard could not be read")
+      : { status: 200, body: some(JSON.stringify(body)), headers: { "content-type": "application/json" }, outcome: "ok", touched: [], attrs: {} };
+};
 
 type Known = Exclude<Route, { t: "invalid_name" | "unknown" }>;
 

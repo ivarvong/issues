@@ -9,6 +9,7 @@
     "lint": "oxlint --type-aware --deny-warnings",
     "test": "vitest run",
     "test:fast": "vitest run test/core",
+    "test:workers": "vitest run --config vitest.workers.config.ts",
     "check": "npm run typecheck && npm run lint && npm run test",
     "dev": "cf dev --port 8787",
     "smoke": "node --env-file=.env bin/smoke.ts",

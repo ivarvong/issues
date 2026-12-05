@@ -7,7 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
 import * as E from "../core/entity.ts";
 import type { Option } from "../core/option.ts";
-import { getOr, match, none, option, some } from "../core/option.ts";
+import { getOr, map, match, none, option, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Loads } from "../core/pool.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
@@ -41,6 +41,9 @@ const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
   one INTEGER PRIMARY KEY CHECK (one = 1),
   acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
   create_token TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+
+export type AuditVerdict = "ok" | "absent" | "orphan" | "behind" | "ahead" | "stray";
+export type AuditReply = Readonly<{ verdict: AuditVerdict; revision: number; indexed_revision: number }>;
 
 // `since`: the number of shard calls sent before this request began. A request owns only the calls sent
 // after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
@@ -143,6 +146,33 @@ export abstract class EntityDO extends DurableObject {
     const wait = !this.indexedNow(revision) && left > 0;
     const again = wait ? await bounded(this.changed.promise, left) : none;
     return again.t === "some" ? this.indexedWithin(revision, deadline) : this.indexedNow(revision);
+  }
+
+  // Audit: is the row a shard holds for this entity one the entity agrees with? Read-only.
+  //   absent  the shard holds a row for an entity that does not exist
+  //   orphan  the entity does not count this shard as home or stray
+  //   behind  the shard holds less than the entity was told it holds
+  //   ahead   the shard holds a revision the entity never committed
+  //   stray   a known leftover the entity still owes a removal for (not a mismatch)
+  audit(i: Readonly<{ shard: string; revision: number }>): AuditReply {
+    const entity = this.current().entity;
+    const verdict: AuditVerdict =
+      entity.t !== "live"
+        ? "absent"
+        : E.isHome(entity, i.shard)
+          ? i.revision > entity.sync.revision
+            ? "ahead"
+            : i.revision < entity.sync.indexed_revision
+              ? "behind"
+              : "ok"
+          : getOr(map(E.strayOf(entity.sync.placement), (stray) => stray === i.shard), false)
+            ? "stray"
+            : "orphan";
+    return {
+      verdict,
+      revision: entity.t === "live" ? entity.sync.revision : 0,
+      indexed_revision: entity.t === "live" ? entity.sync.indexed_revision : 0,
+    };
   }
 
   protected self(): Touch {

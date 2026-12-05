@@ -174,6 +174,6 @@ export class IssueDO extends EntityDO {
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.
   static {
     const p = this.prototype;
-    retryable(p.create, p.get, p.patch, p.addComment, p.editComment, p.removeComment, p.listComments, p.ensureIndexed);
+    retryable(p.create, p.get, p.patch, p.addComment, p.editComment, p.removeComment, p.listComments, p.ensureIndexed, p.audit);
   }
 }

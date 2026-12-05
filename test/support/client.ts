@@ -1,0 +1,47 @@
+// A client for the Worker under test: every call goes through the gateway's fetch, as a real request would.
+import { exports } from "cloudflare:workers";
+import { array, json, object, oneOf, str } from "../../src/core/decode.ts";
+import type { Decoder } from "../../src/core/decode.ts";
+import { andThen, getOr, map, none, option, some } from "../../src/core/option.ts";
+import type { Option } from "../../src/core/option.ts";
+import type { Touched } from "../../src/core/types.ts";
+import { TEST_MAGIC_TOKEN } from "./fixtures.ts";
+
+// touched is none when the response carried no readable X-Touched header.
+export type Got = Readonly<{ status: number; body: Option<unknown>; headers: Headers; touched: Option<Touched> }>;
+type Headers_ = Readonly<Record<string, string>>;
+
+const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "ns", "shard", "config"]), name: str, via: oneOf(["direct", "cache_miss"]) }));
+
+export const call = async (token: string, method: string, path: string, body: Option<unknown>, headers: Headers_): Promise<Got> => {
+  const init = { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers } };
+  const res = await exports.default.fetch(new Request(`https://issues.test${path}`, body.t === "some" ? { ...init, body: JSON.stringify(body.value) } : init));
+  const text = await res.text();
+  return { status: res.status, body: json(text), headers: res.headers, touched: andThen(andThen(option(res.headers.get("x-touched")), json), touchedOf) };
+};
+
+export const get = (token: string, path: string, headers: Headers_ = {}): Promise<Got> => call(token, "GET", path, none, headers);
+export const send = (token: string, method: string, path: string, body: unknown, headers: Headers_ = {}): Promise<Got> =>
+  call(token, method, path, some(body), headers);
+
+export const header = (got: Got, name: string): string => getOr(option(got.headers.get(name)), "");
+export const read = <T>(got: Got, d: Decoder<T>): Option<T> => andThen(got.body, d);
+export const errorCode = (got: Got): string => getOr(map(read(got, object({ error: object({ code: str }) })), (b) => b.error.code), "");
+
+const tokenOf = (got: Got): string => getOr(map(read(got, object({ token: str })), (b) => b.token), "");
+
+// Mint from the magic token: an account-wide token for `acc`.
+export const mint = async (acc: string): Promise<string> =>
+  tokenOf(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { acc, scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 }));
+// Mint a narrower token from one already held.
+export const narrow = async (token: string, scope: string, act: readonly string[]): Promise<string> =>
+  tokenOf(await send(token, "POST", "/v1/tokens", { scope, act, ttl_seconds: 60 }));
+
+export type World = Readonly<{ token: string; name: string; ns: string }>;
+// A token and a fresh namespace. Each test names its own, so tests do not depend on each other.
+export const world = async (name: string): Promise<World> => {
+  const token = await mint("acme");
+  const ns = `/v1/namespaces/${name}`;
+  await call(token, "PUT", ns, none, { "idempotency-key": name });
+  return { token, name, ns };
+};
