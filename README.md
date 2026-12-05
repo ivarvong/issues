@@ -454,7 +454,7 @@ There is no request rate limit today.
 - **A `500` is a bug.** The service is built never to answer one.
 - **A `503` means part of the service did not answer within its time bound** (5 seconds at most for a write, 10 for a list), so a request never hangs. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
 - **Alpha: the data is reset without notice.** Until release, a deploy may empty the service and invalidate every token. Each reset is announced on [issue #6](https://github.com/ivarvong/issues/issues/6) after the fact. Do not keep anything here you cannot recreate.
-- **Objective:** 99.99% of requests answered without a server error.
+- **Objective:** 99.9% of requests answered without a server error while the service is in alpha, and 99.99% at release.
 - **Typical latency** inside the service: read 15 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 500 ms for the list index, and normally hears back in about 70 ms). Reuse connections: a new connection adds about 120 ms.
 
 Current figures, the measurement method and the design are in [docs/internals.md](docs/internals.md).

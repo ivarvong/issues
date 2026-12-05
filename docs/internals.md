@@ -60,7 +60,7 @@ The state machines themselves are checked separately by the model checker, where
 | | |
 |---|---|
 | **Indicator** | The share of requests answered without a server error. A `4xx` is the client's and counts as good; any `5xx` counts as bad |
-| **Objective** | 99.99% over a rolling 7 days |
+| **Objective** | 99.9% over a rolling 7 days while in alpha; 99.99% at release |
 | **Error budget** | The remaining 0.01%: 1 request in 10,000 |
 | **Alerts** | Burn rate over two windows: page above 14.4x over 1 hour and 5 minutes; ticket above 6x over 6 hours and 30 minutes |
 | **Policy** | While the budget is overspent, reliability work comes before features |

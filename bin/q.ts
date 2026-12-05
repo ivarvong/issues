@@ -73,10 +73,10 @@ const broken = zero.map(([claim, filters]) => {
 
 // ---- the SLO -----------------------------------------------------------------------------------------
 // SLI: the share of requests the service answered without a server error. A 4xx is the client's and counts
-// as good; any 5xx is bad. SLO: 99.99% over a rolling 7 days (the telemetry's retention). The error budget
+// as good; any 5xx is bad. SLO: 99.9% while in alpha (set 2026-12-05; 99.99% is the target at release) over a rolling 7 days (the telemetry's retention). The error budget
 // is the 0.01% that may fail. Burn rate is how fast it is being spent: 1 means exactly on budget.
 // Alerts are the standard multi-window pair: page when a long and a short window both burn fast.
-const SLO = 0.9999;
+const SLO = 0.999;
 const DAY = 1440;
 const REQUESTS: readonly Filter[] = [{ key: "status", operation: "exists", type: "number" }, { key: "op", operation: "exists", type: "string" }];
 const sli = (mins: number): Readonly<{ all: number; bad: number; burn: number }> => {
