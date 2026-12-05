@@ -22,6 +22,7 @@ export type EntityReply = Readonly<{
   indexed: boolean;
   rehomed: boolean;
   index_lag_ms: Option<number>;
+  pool_version: number; // the newest pool version a shard echoed during this request (0: none heard)
   loads: Loads; // what the shards said about their load, for the gateway's two-choice placement
   touched: Touched;
 }>;
@@ -47,7 +48,7 @@ export type AuditReply = Readonly<{ verdict: AuditVerdict; revision: number; ind
 
 // `since`: the number of shard calls sent before this request began. A request owns only the calls sent
 // after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
-type Watch = { since: number; touched: Touch[]; rehomed: boolean; loads: Loads };
+type Watch = { since: number; touched: Touch[]; rehomed: boolean; loads: Loads; pool_version: number };
 
 export abstract class EntityDO extends DurableObject {
   protected abstract kind(): Kind;
@@ -127,6 +128,7 @@ export abstract class EntityDO extends DurableObject {
     [...this.watches].filter((w) => seq > w.since).forEach((w) => {
       w.touched.push({ cls: "shard", name: e.shard, via: "direct" });
       w.rehomed = w.rehomed || (e.op === "put" && e.role === "rehome");
+      w.pool_version = Math.max(w.pool_version, getOr(map(answer, (a) => a.pool_version), 0));
       w.loads = match(answer, { some: (a) => ({ ...w.loads, [e.shard]: a.load }), none: () => w.loads });
     });
     this.dispatch({ t: "shard_reply", op: e.op, shard: e.shard, revision: e.op === "put" ? e.row.revision : e.revision, result });
@@ -180,7 +182,7 @@ export abstract class EntityDO extends DurableObject {
   }
 
   protected async request(m: E.Msg): Promise<EntityReply> {
-    const watch: Watch = { since: this.sent, touched: [this.self()], rehomed: false, loads: {} };
+    const watch: Watch = { since: this.sent, touched: [this.self()], rehomed: false, loads: {}, pool_version: 0 };
     this.watches.add(watch);
     const started = Date.now();
     const reply = this.dispatch(m);
@@ -191,7 +193,7 @@ export abstract class EntityDO extends DurableObject {
     });
     this.watches.delete(watch);
     const fresh = this.current().entity;
-    const base = { rehomed: watch.rehomed, loads: watch.loads, touched: watch.touched };
+    const base = { rehomed: watch.rehomed, loads: watch.loads, pool_version: watch.pool_version, touched: watch.touched };
     const failed = (outcome: Fail): EntityReply => ({ ...base, outcome, entity: none, created: false, indexed: false, index_lag_ms: none });
     switch (reply.t) {
       case "entity":

@@ -13,7 +13,7 @@ import { cursorOf } from "../core/query.ts";
 import * as names from "../core/names.ts";
 import type { Acc, Key, Ns } from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, last, map, match, none, nullable, option, some } from "../core/option.ts";
+import { andThen, getOr, head, last, map, match, none, nullable, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import * as T from "../core/token.ts";
 import type { Load, Outcome, Touched } from "../core/types.ts";
@@ -25,7 +25,7 @@ import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
-import { noteNamespace, noteRevocations, purgeConfig, readNamespace, readPool } from "./config.ts";
+import { followPool, noteNamespace, noteRevocations, purgeConfig, readNamespace, readPool, readPoolVersion } from "./config.ts";
 import { commentJson, errorJson, issueJson, namespaceJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
@@ -138,6 +138,8 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
     some: (r) => {
       const touched = [...shown.touched, ...r.touched];
       noteLoads(r, c.now);
+      // Version echo: a shard that answered knows the pool's version. Learn a newer one, off the request path.
+      map(andThen(head(Object.keys(r.loads)), names.parseShard), (ref) => c.ctx.waitUntil(followPool(c.ctx, ref.pool, r.pool_version, c.now)));
       return match(r.entity, {
         none: () => failed(r.outcome, touched),
         some: (live) => {
@@ -574,8 +576,15 @@ const audit = async (c: Call, ns: Ns): Promise<Answer> => {
   const limit = Math.min(AUDIT_PAGE, Math.max(1, getOr(andThen(q("limit"), intOf), AUDIT_PAGE)));
   const after = andThen(q("after"), decodeCursor);
   const pool = names.issuePool(c.acc, ns);
-  const record = await readPool(c.ctx, pool, c.now);
-  const shards = record.value.listable;
+  // Shard 0 always exists and echoes the pool's version: follow it, so the walk covers shards added by growth.
+  const first = await readPool(c.ctx, pool, c.now);
+  const probe = await bounded(
+    Promise.resolve(c.ctx.exports.IndexShard.getByName(names.shardName(pool, 0), within(P.LIMITS.rpc_shard_read_ms)).summary({ shard: names.shardName(pool, 0) })),
+    P.LIMITS.rpc_shard_read_ms,
+  );
+  const echoed = getOr(map(probe, (p) => p.pool_version), 0);
+  const newer = echoed > first.value.version ? await readPoolVersion(c.ctx, pool, echoed, c.now) : none;
+  const shards = getOr(map(newer, (n) => n.value), first.value).listable;
   const shard = getOr(option(shards[index]), "");
   const top =
     shard === ""

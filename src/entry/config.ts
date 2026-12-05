@@ -132,14 +132,24 @@ export type Read<T> = Readonly<{ value: T; touched: Touched }>;
 // Pool record: memory, then the cached entrypoint, then stale memory, then the built-in default.
 // A stale record is always safe for writers, and the version echo makes it safe for listers.
 const pools = memo<P.PoolRecord>(2_000);
+const newest = (a: Option<P.PoolRecord>, b: Option<P.PoolRecord>): Option<P.PoolRecord> =>
+  a.t === "some" && b.t === "some" ? some(a.value.version >= b.value.version ? a.value : b.value) : a.t === "some" ? a : b;
+
+// The version echo, for writers: a shard said the pool is at `version`. If this isolate holds less, read that
+// version (its own cache key, so a stale entry for the unversioned path cannot answer).
+export const followPool = async (ctx: Ctx, pool: string, version: number, now: number): Promise<void> => {
+  const held = getOr(map(pools.get(pool, now), (h) => h.value.version), 0);
+  await (version > held ? readPoolVersion(ctx, pool, version, now) : Promise.resolve(none));
+};
 export const readPool = async (ctx: Ctx, pool: string, now: number): Promise<Read<P.PoolRecord>> => {
   const held = pools.get(pool, now);
   const recent = fresh(held, 60_000);
   const fetched = recent.t === "some" ? none : await read(ctx, `/pool/${seg(pool)}`, poolRecordOf);
-  const value = andThen(fetched, (f) => f.value);
+  // The cached entry may be older than what the version echo already taught this isolate. Never go back.
+  const value = newest(andThen(fetched, (f) => f.value), map(held, (h) => h.value));
   map(value, (record) => pools.set(pool, record, now));
   return {
-    value: getOr(recent.t === "some" ? recent : value.t === "some" ? value : map(held, (h) => h.value), P.defaultRecord(pool)),
+    value: getOr(recent.t === "some" ? recent : value, P.defaultRecord(pool)),
     touched: getOr(map(fetched, (f) => f.touched), []),
   };
 };
@@ -147,7 +157,7 @@ export const readPool = async (ctx: Ctx, pool: string, now: number): Promise<Rea
 export const readPoolVersion = async (ctx: Ctx, pool: string, version: number, now: number): Promise<Option<Read<P.PoolRecord>>> => {
   const fetched = await read(ctx, `/pool/${seg(pool)}/${version}`, poolRecordOf);
   const value = andThen(fetched, (f) => f.value);
-  map(value, (record) => pools.set(pool, record, now));
+  map(newest(value, map(pools.get(pool, now), (h) => h.value)), (record) => pools.set(pool, record, now));
   return map(value, (record) => ({ value: record, touched: getOr(map(fetched, (f) => f.touched), []) }));
 };
 
