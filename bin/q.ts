@@ -25,13 +25,17 @@ const count: Calc = { operator: "count", alias: "n" };
 let failures = 0;
 const result = object({ calculations: array(object({ alias: str, aggregates: array(object({ groupKey: maybe(str), value: num })) })) });
 
-const run = ({ filters, calculations, groupBy, since }: Readonly<{ filters: readonly Filter[]; calculations: readonly Calc[]; groupBy: readonly string[]; since: number }>): ReadonlyMap<string, number> => {
+type Query = Readonly<{ filters: readonly Filter[]; calculations: readonly Calc[]; groupBy: readonly string[]; since: number }>;
+// Most figures come from request spans. A line written after its request has answered (an event-stream send,
+// an alarm) is a log, not a span attribute, and is counted with `logged`.
+const LOGS = [f("$metadata.service", "eq", "issues")];
+const query = (base: readonly Filter[], { filters, calculations, groupBy, since }: Query): ReadonlyMap<string, number> => {
   const body = {
     queryId: "adhoc",
     timeframe: { from: since, to },
     view: "calculations",
     limit: 100,
-    parameters: { filters: [...SPANS, ...filters], calculations, groupBys: groupBy.map((value) => ({ type: "string", value })) },
+    parameters: { filters: [...base, ...filters], calculations, groupBys: groupBy.map((value) => ({ type: "string", value })) },
   };
   const out = execFileSync("npx", ["cf", "o11y", "telemetry", "query", "--body", JSON.stringify(body)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   const parsed = andThen(json(out), result);
@@ -43,6 +47,9 @@ const run = ({ filters, calculations, groupBy, since }: Readonly<{ filters: read
     ),
   );
 };
+
+const run = (q: Query): ReadonlyMap<string, number> => query(SPANS, q);
+const logged = (q: Query): ReadonlyMap<string, number> => query(LOGS, q);
 
 const total = (m: ReadonlyMap<string, number>): number => [...m.values()].reduce((a, b) => a + b, 0);
 const one = (m: ReadonlyMap<string, number>, alias: string): number => getOr(head([...m].filter(([k]) => k.startsWith(alias)).map(([, v]) => v)), 0);
@@ -128,7 +135,7 @@ const fanouts = run({
 });
 const cache = run({ filters: [f("op", "eq", "issue.list")], calculations: [count], groupBy: ["cache.status"], since: from });
 const canary = run({ filters: [f("op", "eq", "canary")], calculations: [count], groupBy: ["result", "failed"], since: from });
-const stream = run({ filters: [f("method", "eq", "send")], calculations: [count], groupBy: ["outcome"], since: from });
+const stream = logged({ filters: [f("span", "eq", "stream.send")], calculations: [count], groupBy: ["outcome"], since: from });
 const puts = run({ filters: [f("method", "eq", "put")], calculations: [count], groupBy: ["cloudflare.durable_object.id"], since: from });
 
 console.log(`
