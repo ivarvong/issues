@@ -25,10 +25,10 @@ const count: Calc = { operator: "count", alias: "n" };
 let failures = 0;
 const result = object({ calculations: array(object({ alias: str, aggregates: array(object({ groupKey: maybe(str), value: num })) })) });
 
-const run = (filters: readonly Filter[], calculations: readonly Calc[], groupBy: readonly string[]): ReadonlyMap<string, number> => {
+const run = (filters: readonly Filter[], calculations: readonly Calc[], groupBy: readonly string[], since: number = from): ReadonlyMap<string, number> => {
   const body = {
     queryId: "adhoc",
-    timeframe: { from, to },
+    timeframe: { from: since, to },
     view: "calculations",
     limit: 100,
     parameters: { filters: [...SPANS, ...filters], calculations, groupBys: groupBy.map((value) => ({ type: "string", value })) },
@@ -71,16 +71,37 @@ const broken = zero.map(([claim, filters]) => {
   return n;
 });
 
-// The SLO: 99.9% of requests are answered without a 503. Every 503 burns it.
-const SLO = 0.999;
-const answered = total(run([{ key: "status", operation: "exists", type: "number" }, { key: "op", operation: "exists", type: "string" }], [count], []));
-const unavailable = run([f("status", "eq", 503)], [count], ["op"]);
-const burned = total(unavailable);
-const availability = answered === 0 ? 1 : 1 - burned / answered;
-const budget = Math.floor(answered * (1 - SLO));
+// ---- the SLO -----------------------------------------------------------------------------------------
+// SLI: the share of requests the service answered without a server error. A 4xx is the client's and counts
+// as good; any 5xx is bad. SLO: 99.99% over a rolling 7 days (the telemetry's retention). The error budget
+// is the 0.01% that may fail. Burn rate is how fast it is being spent: 1 means exactly on budget.
+// Alerts are the standard multi-window pair: page when a long and a short window both burn fast.
+const SLO = 0.9999;
+const DAY = 1440;
+const REQUESTS: readonly Filter[] = [{ key: "status", operation: "exists", type: "number" }, { key: "op", operation: "exists", type: "string" }];
+const sli = (mins: number): Readonly<{ all: number; bad: number; burn: number }> => {
+  const since = to - mins * 60_000;
+  const all = total(run(REQUESTS, [count], [], since));
+  const bad = total(run([...REQUESTS, f("status", "gte", 500)], [count], [], since));
+  return { all, bad, burn: all === 0 ? 0 : bad / all / (1 - SLO) };
+};
+const week = sli(7 * DAY);
+const budget = week.all * (1 - SLO);
+const alerts: readonly (readonly [string, number, number, number])[] = [
+  ["page  ", 60, 5, 14.4], // 2% of a 30-day budget in an hour
+  ["ticket", 360, 30, 6], // 5% in six hours
+];
+const fired = alerts.map(([name, long, short, limit]) => {
+  const [l, sh] = [sli(long), sli(short)];
+  const on = l.burn > limit && sh.burn > limit;
+  console.log(`${on ? "FIRE" : "ok  "} ${name} burn ${l.burn.toFixed(1)}x over ${long} min, ${sh.burn.toFixed(1)}x over ${short} min (fires above ${limit}x on both)`);
+  return on;
+});
+const availability = week.all === 0 ? 1 : 1 - week.bad / week.all;
+const by = run([...REQUESTS, f("status", "gte", 500)], [count], ["op"], to - 7 * DAY * 60_000);
 console.log(`
-${availability >= SLO ? "ok  " : "FAIL"} availability ${(availability * 100).toFixed(3)}% (target ${SLO * 100}%): ${burned} of ${answered} requests answered 503; budget ${budget}`);
-console.log(`     503 by op: ${[...unavailable].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}`);
+${week.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% over 7 days: ${(availability * 100).toFixed(4)}%   ${week.bad} bad of ${week.all}   budget ${budget.toFixed(1)}, ${((week.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent
+     bad by op: ${[...by].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}`);
 
 const lag = run([has("index_lag_ms")], [
   { operator: "median", alias: "p50", key: "index_lag_ms", keyType: "number" },
@@ -110,4 +131,4 @@ events        stream sends: ${[...stream].map(([k, v]) => `${k.replace("n ", "")
 canary        ${[...canary].map(([k, v]) => `${k.replace("n ", "")}: ${v}`).join("  ")}`);
 
 console.log(failures === 0 ? "" : `\nERROR: ${failures} queries failed to decode; nothing above is trustworthy`);
-process.exitCode = broken.some((n) => n > 0) || failures > 0 || availability < SLO ? 1 : 0;
+process.exitCode = broken.some((n) => n > 0) || failures > 0 || fired.some((x) => x) ? 1 : 0;

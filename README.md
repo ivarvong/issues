@@ -418,11 +418,20 @@ Every response carries `Cache-Control: private, no-cache` (`no-store` when it ho
 
 ## Reliability
 
-- **A `500` is a bug.** The service is built never to answer one. Each is recorded and fixed. Last 24 hours: 0.
-- **A `503` means a part of the service did not answer within its time bound.** Every internal call has one (5 seconds at most for a write, 10 for a list), so a request never hangs. A `503` on a write does not tell you whether the write happened: retry it with the same `Idempotency-Key` and the answer is exact.
-- **Objective: 99.9% of requests answered without a `503`.** Every `503` counts against it. Last 24 hours, load tests included: 46 of 141,649 requests (99.968%).
+| | |
+|---|---|
+| **Indicator** | The share of requests answered without a server error. A `4xx` is the client's and counts as good; any `5xx` counts as bad |
+| **Objective** | 99.99% over a rolling 7 days |
+| **Error budget** | The remaining 0.01%: 1 request in 10,000 |
+| **Alerts** | Burn rate over two windows: page above 14.4x over 1 hour and 5 minutes; ticket above 6x over 6 hours and 30 minutes |
+| **Policy** | While the budget is overspent, reliability work comes before features |
 
-[`bin/q.ts`](bin/q.ts) computes these from production traces, together with the design's invariants (a read touches no index shard, a write touches one issue and at most one shard, and so on). It exits non-zero when any of them fails.
+- **A `500` is a bug.** The service is built never to answer one; each is recorded and fixed. To date: 0.
+- **A `503` means a part of the service did not answer within its time bound.** Every internal call has one (5 seconds at most for a write, 10 for a list), so a request never hangs. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
+
+**Where it stands (2026-12-05):** 99.9675% since launch, 46 bad requests of 141,683 against a budget of 14. The budget is overspent 3.2 times, so the objective is not being met. 34 of the 46 are creates, most from a deliberate overload test; the last 30 minutes of customer traffic had 1 bad request in 10,673.
+
+[`bin/q.ts`](bin/q.ts) computes all of this from production traces, together with the design's invariants (a read touches no index shard, a write touches one issue and at most one shard, no `5xx` other than `503`). It exits non-zero when an invariant fails or an alert fires.
 
 ## Performance
 
@@ -496,7 +505,7 @@ bin/ship.sh            # every gate, then deploy, then smoke-test production
 | [`bin/examples.ts`](bin/examples.ts) | Runs this document's examples against the live service and prints the exchanges |
 | [`bin/smoke.ts`](bin/smoke.ts) | End-to-end check of a deployment |
 | [`bin/trace.ts`](bin/trace.ts) | Renders a production trace to a picture |
-| [`bin/q.ts`](bin/q.ts) | Checks the invariants and the availability objective against production traces |
+| [`bin/q.ts`](bin/q.ts) | Checks the invariants, the SLO and its burn-rate alerts against production traces |
 | [`bin/audit.ts`](bin/audit.ts), [`bin/repair.ts`](bin/repair.ts) | Compare the index with the issues, and re-list anything missing |
 
 Telemetry is Workers Observability traces plus one wide event per write to a Cloudflare Pipeline. Neither carries tokens, titles or bodies.
