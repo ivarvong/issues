@@ -68,3 +68,29 @@ export const unb64url = (s: string): Option<string> => {
     return none;
   }
 };
+
+// A JSON document stored as text (a SQL column, a path segment).
+export const jsonOf =
+  <T>(d: Decoder<T>): Decoder<T> =>
+  (u) =>
+    andThen(andThen(str(u), json), d);
+
+export const intOf = (s: string): Option<number> => (/^-?(0|[1-9][0-9]*)$/.test(s) ? some(Number(s)) : none);
+
+export const record =
+  <T>(d: Decoder<T>): Decoder<Readonly<Record<string, T>>> =>
+  (u) => {
+    const entries = typeof u === "object" && u !== null && !Array.isArray(u) ? Object.entries(u) : [];
+    const values = somes(entries.map(([k, v]) => map(d(v), (x) => [k, x] as const)));
+    return typeof u === "object" && u !== null && values.length === entries.length ? some(Object.fromEntries(values)) : none;
+  };
+
+// A PATCH field with three meanings: missing (leave it), null (clear it), a value (set it).
+export const tri =
+  <T>(d: Decoder<T>): Decoder<Option<Option<T>>> =>
+  (u) =>
+    u === undefined ? some(none) : u === null ? some(some(none)) : map(d(u), (v) => some(some(v)));
+
+export const bytesOf = (binary: string): Uint8Array<ArrayBuffer> => Uint8Array.from(binary, (c) => c.charCodeAt(0));
+export const binaryOf = (bytes: Uint8Array): string => Array.from(bytes, (b) => String.fromCharCode(b)).join("");
+export const hexOf = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");

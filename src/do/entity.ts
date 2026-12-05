@@ -1,0 +1,204 @@
+// The shell shared by IssueDO and NamespaceDO. It loads state, calls core/entity.ts, applies the effects
+// and replies. No decision is made here: every branch below is plumbing.
+//
+//   request -> step() -> store effects in ONE synchronous transaction -> shard calls leave -> reply
+//   shard answer or timeout -> step(shard_reply) -> same again
+import { DurableObject } from "cloudflare:workers";
+import type { Decoder } from "../core/decode.ts";
+import * as E from "../core/entity.ts";
+import type { Option } from "../core/option.ts";
+import { getOr, match, none, option, some } from "../core/option.ts";
+import { LIMITS } from "../core/pool.ts";
+import type { Loads } from "../core/pool.ts";
+import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
+import { bounded, within } from "../rpc.ts";
+import { transition } from "../telemetry.ts";
+import { all, hasTable, one } from "./sql.ts";
+
+export type EntityReply = Readonly<{
+  outcome: Outcome;
+  entity: Option<E.Live>;
+  created: boolean;
+  indexed: boolean;
+  rehomed: boolean;
+  index_lag_ms: Option<number>;
+  loads: Loads; // what the shards said about their load, for the gateway's two-choice placement
+  touched: Touched;
+}>;
+export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; touched: Touched }>;
+export type CommentsReply = Readonly<{ outcome: Outcome; comments: readonly E.Comment[]; touched: Touched }>;
+
+// What differs between an issue and a namespace: its table, its own name, and how its row is stored.
+export type Kind = Readonly<{
+  cls: "issue" | "ns";
+  ddl: readonly string[];
+  selfName: (i: Omit<E.Identity, "created_at">) => Option<string>;
+  load: (sql: SqlStorage, identity: E.Identity) => Option<E.Live>;
+  save: (sql: SqlStorage, live: E.Live) => void;
+}>;
+
+const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  acc TEXT NOT NULL, ns TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
+  create_token TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
+
+type Watch = { touched: Touch[]; rehomed: boolean; loads: Loads };
+
+export abstract class EntityDO extends DurableObject {
+  protected abstract kind(): Kind;
+  protected abstract identityOf(): Decoder<E.Identity>;
+  protected abstract isSelf(name: string): boolean;
+
+  private state: Option<E.State> = none;
+  private changed = Promise.withResolvers<boolean>();
+  private readonly watches = new Set<Watch>();
+
+  private current(): E.State {
+    const sql = this.ctx.storage.sql;
+    return match(this.state, {
+      some: (s) => s,
+      none: () => {
+        // A read of a missing name writes nothing: no table is created until a create succeeds.
+        const identity = hasTable(sql, "identity") ? one(sql, this.identityOf(), "SELECT * FROM identity") : none;
+        const live = match(identity, { some: (i) => this.kind().load(sql, i), none: () => none });
+        const s = E.recover(getOr<E.Entity>(live, E.absent));
+        this.state = some(s);
+        return s;
+      },
+    });
+  }
+
+  private persist(e: E.Effect): void {
+    const sql = this.ctx.storage.sql;
+    switch (e.t) {
+      case "store_identity": {
+        [IDENTITY_DDL, ...this.kind().ddl].forEach((ddl) => sql.exec(ddl));
+        const i = e.identity;
+        sql.exec(
+          "INSERT INTO identity (one, acc, ns, key, display_key, create_token, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+          ...[i.acc, i.ns, i.id, i.display, i.create_token, i.creator, i.created_at],
+        );
+        break;
+      }
+      case "store":
+        this.kind().save(sql, e.live);
+        break;
+      case "store_comment": {
+        const c = e.comment;
+        sql.exec(
+          "INSERT OR REPLACE INTO comment (seq, op, author, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          ...[c.seq, c.op, c.author, c.body, c.created_at, c.updated_at],
+        );
+        break;
+      }
+      case "delete_comment":
+        sql.exec("DELETE FROM comment WHERE seq = ?", e.seq);
+        break;
+      case "call_shard":
+        break;
+    }
+  }
+
+  // One transition: decide, commit, then let the calls leave.
+  private dispatch(m: E.Msg): E.Reply {
+    const step = E.step(this.current(), m, { now: Date.now() });
+    this.ctx.storage.transactionSync(() => step.effects.forEach((e) => this.persist(e)));
+    this.state = some(step.state);
+    step.effects.forEach((e) => (e.t === "call_shard" ? this.ctx.waitUntil(this.callShard(e)) : none));
+    transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity);
+    return step.reply;
+  }
+
+  private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
+    const stub = this.ctx.exports.IndexShard.getByName(e.shard, within(LIMITS.rpc_shard_write_ms));
+    const answer =
+      e.op === "put"
+        ? await bounded(stub.put({ shard: e.shard, row: e.row }), LIMITS.rpc_shard_write_ms)
+        : await bounded(stub.remove({ shard: e.shard, id: e.id, revision: e.revision }), LIMITS.rpc_shard_write_ms);
+    const result: E.ShardResult = match(answer, { some: (a) => a.outcome, none: () => "error" });
+    this.watches.forEach((w) => {
+      w.touched.push({ cls: "shard", name: e.shard });
+      w.rehomed = w.rehomed || (e.op === "put" && e.role === "rehome");
+      w.loads = match(answer, { some: (a) => ({ ...w.loads, [e.shard]: a.load }), none: () => w.loads });
+    });
+    this.dispatch({ t: "shard_reply", op: e.op, shard: e.shard, revision: e.op === "put" ? e.row.revision : e.revision, result });
+    const waiting = this.changed;
+    this.changed = Promise.withResolvers<boolean>();
+    waiting.resolve(true);
+  }
+
+  private indexedNow(revision: number): boolean {
+    const entity = this.current().entity;
+    return entity.t === "live" && E.isIndexed(entity, revision);
+  }
+
+  // The awaited put: wait until `revision` is acknowledged by a shard, or the bound passes.
+  private async indexedWithin(revision: number, deadline: number): Promise<boolean> {
+    const left = deadline - Date.now();
+    const wait = !this.indexedNow(revision) && left > 0;
+    const again = wait ? await bounded(this.changed.promise, left) : none;
+    return again.t === "some" ? this.indexedWithin(revision, deadline) : this.indexedNow(revision);
+  }
+
+  protected self(): Touch {
+    return { cls: this.kind().cls, name: getOr(option(this.ctx.id.name), "") };
+  }
+
+  protected async request(m: E.Msg): Promise<EntityReply> {
+    const watch: Watch = { touched: [this.self()], rehomed: false, loads: {} };
+    this.watches.add(watch);
+    const started = Date.now();
+    const reply = this.dispatch(m);
+    const wait = reply.t === "entity" ? reply.wait : none;
+    const indexed = await match(wait, {
+      some: (revision) => this.indexedWithin(revision, started + LIMITS.awaited_put_ms),
+      none: () => Promise.resolve(reply.t === "entity" && this.indexedNow(reply.live.sync.revision)),
+    });
+    this.watches.delete(watch);
+    const fresh = this.current().entity;
+    const base = { rehomed: watch.rehomed, loads: watch.loads, touched: watch.touched };
+    const failed = (outcome: Fail): EntityReply => ({ ...base, outcome, entity: none, created: false, indexed: false, index_lag_ms: none });
+    switch (reply.t) {
+      case "entity":
+        return {
+          ...base,
+          outcome: "ok",
+          // The reply's own revision, with sync progress as of now.
+          entity: some(fresh.t === "live" ? { ...reply.live, sync: { ...fresh.sync, revision: reply.live.sync.revision } } : reply.live),
+          created: reply.created,
+          indexed,
+          index_lag_ms: indexed && wait.t === "some" ? some(Date.now() - started) : none,
+        };
+      case "fail":
+        return failed(reply.outcome);
+      case "none":
+      case "comment":
+      case "removed":
+        return failed("conflict");
+    }
+  }
+
+  protected commentRequest(m: E.Msg): CommentReply {
+    const reply = this.dispatch(m);
+    const touched = [this.self()];
+    switch (reply.t) {
+      case "comment":
+        return { outcome: "ok", comment: some(reply.comment), touched };
+      case "removed":
+        return { outcome: "ok", comment: none, touched };
+      case "fail":
+        return { outcome: reply.outcome, comment: none, touched };
+      case "none":
+      case "entity":
+        return { outcome: "conflict", comment: none, touched };
+    }
+  }
+
+  protected exists(): boolean {
+    return this.current().entity.t === "live";
+  }
+
+  protected comments(d: Decoder<E.Comment>, query: string, ...bindings: readonly SqlStorageValue[]): readonly E.Comment[] {
+    return this.exists() ? all(this.ctx.storage.sql, d, query, ...bindings) : [];
+  }
+}

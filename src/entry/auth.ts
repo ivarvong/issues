@@ -1,0 +1,91 @@
+// Token verification at the edge of core/token.ts: hashing and the MAC need WebCrypto, everything
+// decided about a token is decided in core. Verifying a token on a warm isolate performs no I/O;
+// only the revocation record is read, through the cache.
+import { memo, fresh } from "../cache.ts";
+import { binaryOf, b64url, bytesOf, hexOf, object, str, unb64url } from "../core/decode.ts";
+import * as names from "../core/names.ts";
+import type { Option } from "../core/option.ts";
+import { andThen, map, match, none, some } from "../core/option.ts";
+import * as T from "../core/token.ts";
+import type { Touched } from "../core/types.ts";
+import { readRevocations } from "./config.ts";
+
+const text = new TextEncoder();
+
+export const sha256Hex = async (s: string): Promise<string> => hexOf(new Uint8Array(await crypto.subtle.digest("SHA-256", text.encode(s))));
+
+// Keys are Worker secrets TOKEN_KEY_{kid}.
+const keyFor = async (env: Cloudflare.Env, kid: string): Promise<Option<CryptoKey>> => {
+  const name = `TOKEN_KEY_${kid}`;
+  const secret = map(object({ [name]: str })(env), (e) => String(e[name]));
+  return secret.t === "some"
+    ? some(await crypto.subtle.importKey("raw", text.encode(secret.value), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]))
+    : none;
+};
+
+export const sign = async (env: Cloudflare.Env, kid: string, claims: T.Claims): Promise<Option<string>> => {
+  const key = await keyFor(env, kid);
+  const input = T.signingInput(kid, claims);
+  return key.t === "some"
+    ? some(`${input}.${b64url(binaryOf(new Uint8Array(await crypto.subtle.sign("HMAC", key.value, text.encode(input)))))}`)
+    : none;
+};
+
+// crypto.subtle.verify compares the MAC in constant time.
+const macOk = async (env: Cloudflare.Env, p: T.Parsed): Promise<boolean> => {
+  const key = await keyFor(env, p.kid);
+  const mac = unb64url(p.mac);
+  return key.t === "some" && mac.t === "some" ? crypto.subtle.verify("HMAC", key.value, bytesOf(mac.value), text.encode(p.signing_input)) : false;
+};
+
+// A magic token is one of a fixed list of admin tokens, held as SHA-256 hashes. Compared in constant time.
+const isMagic = (env: Cloudflare.Env, hash: string): boolean =>
+  env.MAGIC_TOKEN_HASHES.split(",")
+    .map((h) => h.trim().toLowerCase())
+    .map((h) => h.length === hash.length && crypto.subtle.timingSafeEqual(text.encode(h), text.encode(hash)))
+    .some((hit) => hit);
+
+export type Principal = Readonly<{ t: "magic" }> | Readonly<{ t: "token"; claims: T.Claims; acc: names.Acc }>;
+export type Authn =
+  | Readonly<{ t: "ok"; principal: Principal; touched: Touched }>
+  | Readonly<{ t: "denied"; status: 401 | 503; code: string; touched: Touched }>;
+
+// Verified claims, keyed by the token's hash, for at most 5 minutes. Expiry and revocation are still
+// checked on every request.
+const verified = memo<T.Claims>(10_000);
+
+const claimsOf = async (env: Cloudflare.Env, token: string, hash: string, now: number): Promise<Option<T.Claims>> => {
+  const held = fresh(verified.get(hash, now), 5 * 60_000);
+  const parsed = held.t === "some" ? none : T.parse(token);
+  const good = parsed.t === "some" && (await macOk(env, parsed.value)) ? some(parsed.value.claims) : none;
+  map(good, (claims) => verified.set(hash, claims, now));
+  return held.t === "some" ? held : good;
+};
+
+export const authenticate = async (ctx: ExecutionContext, env: Cloudflare.Env, header: Option<string>, now: number): Promise<Authn> => {
+  const token = andThen(header, (h) => (h.startsWith("Bearer ") ? some(h.slice(7).trim()) : none));
+  const hash = token.t === "some" ? await sha256Hex(token.value) : "";
+  const magic = token.t === "some" && isMagic(env, hash);
+  const claims = token.t === "some" && !magic ? await claimsOf(env, token.value, hash, now) : none;
+  const acc = andThen(claims, (c) => names.acc(c.acc));
+  const revocations = acc.t === "some" ? await readRevocations(ctx, acc.value, now) : none;
+  const denied = (status: 401 | 503, code: string): Authn => ({ t: "denied", status, code, touched: [] });
+  return magic
+    ? { t: "ok", principal: { t: "magic" }, touched: [] }
+    : claims.t === "none" || acc.t === "none"
+      ? denied(401, "invalid_token")
+      : match(revocations, {
+          // Unreadable and no copy under an hour old: fail closed.
+          none: () => denied(503, "revocations_unavailable"),
+          some: (r): Authn => {
+            switch (T.validity(claims.value, Math.floor(now / 1000), r.value)) {
+              case "valid":
+                return { t: "ok", principal: { t: "token", claims: claims.value, acc: acc.value }, touched: r.touched };
+              case "expired":
+                return denied(401, "token_expired");
+              case "revoked":
+                return denied(401, "token_revoked");
+            }
+          },
+        });
+};

@@ -1,0 +1,155 @@
+// ListEntry: the cached fan-out (scatter-gather) for one canonical list request. The path IS the cache
+// key: the gateway builds it, there is no query string and no Authorization header.
+//
+//   /list/{pool}/{order}/{dir}/{state}/{label}/{assignee}/{creator}/{since}/{per_page}/{cursor}/{read_token}
+//
+// A shell over the machine in core/merge.ts: each round performs the machine's reads in parallel, each
+// with its own bound, and feeds the answers back. One failed shard fails the request (never a partial
+// list); stale-if-error then serves the last good page.
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { intOf, oneOf } from "../core/decode.ts";
+import * as M from "../core/merge.ts";
+import type { Option } from "../core/option.ts";
+import { andThen, getOr, head, map, match, none, some } from "../core/option.ts";
+import { LIMITS } from "../core/pool.ts";
+import type { Touch, Touched } from "../core/types.ts";
+import { bounded, within } from "../rpc.ts";
+import { annotate } from "../telemetry.ts";
+import { readPool, readPoolVersion } from "./config.ts";
+import { issueRowJson, namespaceRowJson } from "./http.ts";
+
+type Ctx = ExecutionContext;
+type Answered = Readonly<{ msg: M.ListMsg; touched: Touched }>;
+
+const perform = async (ctx: Ctx, pool: string, e: M.ListEffect): Promise<Answered> => {
+  const shard = (name: string) => ctx.exports.IndexShard.getByName(name, within(LIMITS.rpc_shard_read_ms));
+  const touch = (name: string): Touched => [{ cls: "shard", name }];
+  switch (e.t) {
+    case "top": {
+      const a = await bounded(Promise.resolve(shard(e.shard).top({ shard: e.shard, q: e.q })), LIMITS.rpc_shard_read_ms);
+      return { msg: { t: "read", shard: e.shard, result: a }, touched: touch(e.shard) };
+    }
+    case "summary": {
+      const a = await bounded(Promise.resolve(shard(e.shard).summary({ shard: e.shard })), LIMITS.rpc_shard_read_ms);
+      return { msg: { t: "read", shard: e.shard, result: map(a, (s) => ({ ...s, rows: [] })) }, touched: touch(e.shard) };
+    }
+    case "fetch_pool": {
+      const r = await readPoolVersion(ctx, pool, e.version, Date.now());
+      return { msg: { t: "pool", record: map(r, (x) => x.value) }, touched: getOr(map(r, (x) => x.touched), []) };
+    }
+  }
+};
+
+type Ran = Readonly<{ reply: M.ListReply; stats: M.Stats; touched: Touched }>;
+
+const run = async (ctx: Ctx, pool: string, st: M.ListStep, touched: Touched): Promise<Ran> => {
+  const answers = st.reply.t === "pending" ? await Promise.all(st.effects.map((e) => perform(ctx, pool, e))) : [];
+  // Feed every answer through the machine; the first decisive reply stands.
+  const next = answers.reduce<M.ListStep>(
+    (acc, a) => {
+      const s = M.listStep(acc.state, a.msg);
+      return { state: s.state, effects: [...acc.effects, ...s.effects], reply: acc.reply.t === "pending" ? s.reply : acc.reply };
+    },
+    { state: st.state, effects: [], reply: st.reply },
+  );
+  const all: Touched = [...touched, ...answers.flatMap((a) => a.touched)];
+  return next.reply.t === "pending" && answers.length > 0 ? run(ctx, pool, next, all) : { reply: next.reply, stats: next.state.stats, touched: all };
+};
+
+const dash = (s: string): Option<string> => (s === "-" || s === "" ? none : some(s));
+
+const parse = (parts: readonly string[]): Option<Readonly<{ pool: string; q: M.ListQ }>> => {
+  const at = (i: number): string => getOr(head(parts.slice(i)), "");
+  const order = oneOf(["created", "updated"])(at(1));
+  const dir = oneOf(["asc", "desc"])(at(2));
+  const per_page = intOf(at(8));
+  const since = map(dash(at(7)), intOf);
+  const after = map(dash(at(9)), M.decodeCursor);
+  const valid =
+    parts.length === 11 &&
+    order.t === "some" &&
+    dir.t === "some" &&
+    per_page.t === "some" &&
+    per_page.value >= 0 &&
+    per_page.value <= 100 &&
+    getOr(map(since, (s) => s.t === "some"), true) &&
+    getOr(map(after, (c) => c.t === "some"), true);
+  return valid
+    ? some({
+        pool: at(0),
+        q: {
+          order: order.value,
+          dir: dir.value,
+          filter: { state: dash(at(3)), label: dash(at(4)), assignee: dash(at(5)), creator: dash(at(6)), since: andThen(since, (s) => s) },
+          after: andThen(after, (c) => c),
+          per_page: per_page.value,
+        },
+      })
+    : none;
+};
+
+// Stated bounds. k <= 8: at most one fan-out behind. k > 8: at most 10 seconds behind.
+const cacheControl = (k: number): string =>
+  k <= LIMITS.cache_switch_k ? "max-age=0, stale-if-error=60" : "max-age=5, stale-while-revalidate=5, stale-if-error=60";
+
+const noStore = (status: number, code: string, touched: Touched): Response =>
+  new Response(JSON.stringify({ error: { code, message: code } }), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store", "x-touched": JSON.stringify(touched) },
+  });
+
+export class ListEntry extends WorkerEntrypoint {
+  override async fetch(request: Request): Promise<Response> {
+    const parts = new URL(request.url).pathname.split("/").slice(2).map(decodeURIComponent);
+    const parsed = parse(parts);
+    const now = Date.now();
+    const ran: Option<Readonly<{ pool: string; ran: Option<Ran>; config: Touched }>> =
+      parsed.t === "some"
+        ? await (async () => {
+            const record = await readPool(this.ctx, parsed.value.pool, now);
+            const work = run(this.ctx, parsed.value.pool, M.listStart(parsed.value.q, record.value), []);
+            return some({ pool: parsed.value.pool, ran: await bounded(work, LIMITS.list_ms), config: record.touched });
+          })()
+        : none;
+    return match(ran, {
+      none: () => noStore(400, "bad_list_path", []),
+      some: ({ pool, ran: r, config }) =>
+        match(r, {
+          none: () => noStore(503, "list_timeout", config),
+          some: (done) => {
+            const touched: readonly Touch[] = [...config, ...done.touched];
+            const reply = done.reply;
+            const namespace = getOr(head(pool.split("/").slice(1)), "");
+            annotate("list", {
+              "pool.k": reply.t === "page" ? reply.page.k : 0,
+              "shards.read": done.stats.shards_read,
+              "rows.fetched": done.stats.rows_fetched,
+              "rows.returned": reply.t === "page" ? reply.page.rows.length : 0,
+              refills: done.stats.refills,
+              "pool.refetched": done.stats.refetched,
+              outcome: reply.t,
+            });
+            return reply.t === "page"
+              ? new Response(
+                  JSON.stringify({
+                    items: reply.page.rows.map((row) => (namespace === "" ? namespaceRowJson(row) : issueRowJson(namespace, row))),
+                    counts: reply.page.counts,
+                  }),
+                  {
+                    headers: {
+                      "content-type": "application/json",
+                      "cache-control": cacheControl(reply.page.k),
+                      etag: reply.page.etag,
+                      "cache-tag": pool,
+                      "x-touched": JSON.stringify(touched),
+                      "x-next": getOr(map(reply.page.next, M.encodeCursor), ""),
+                      "x-list": JSON.stringify({ k: reply.page.k, pool_version: reply.page.pool_version, ...done.stats, rows_returned: reply.page.rows.length }),
+                    },
+                  },
+                )
+              : noStore(503, "list_incomplete", touched);
+          },
+        }),
+    });
+  }
+}

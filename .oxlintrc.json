@@ -17,7 +17,10 @@
     ".wrangler/**",
     "dist/**",
     "worker-configuration.d.ts",
-    "tools/lint/**"
+    "tools/lint/**",
+    "src/env.d.ts",
+    ".cloudflare/**",
+    "cloudflare.config.ts"
   ],
   "rules": {
     "eqeqeq": "error",
@@ -70,7 +73,11 @@
     "house/no-early-return": "error",
     "typescript/consistent-return": "off",
     "oxc/no-accumulating-spread": "off",
-    "oxc/no-map-spread": "off"
+    "oxc/no-map-spread": "off",
+    "unicorn/no-useless-spread": "off",
+    "typescript/unbound-method": "off",
+    "unicorn/consistent-function-scoping": "off",
+    "unicorn/prefer-set-has": "off"
   },
   "overrides": [
     {

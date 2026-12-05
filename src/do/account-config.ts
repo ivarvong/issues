@@ -1,0 +1,157 @@
+// AccountConfigDO: the control plane for one account. Pool records and the revocation record.
+// Request paths never call it directly: they read it through ConfigEntry's cache, with defaults.
+// A thin shell over core/pool.ts. Every method is idempotent and marked retryable.
+import { DurableObject } from "cloudflare:workers";
+import { retryable } from "cloudflare:durable-objects";
+import type { Decoder } from "../core/decode.ts";
+import { array, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts";
+import type { Option } from "../core/option.ts";
+import { andThen, getOr, map, none, option, some } from "../core/option.ts";
+import * as P from "../core/pool.ts";
+import type { Revocations } from "../core/token.ts";
+import type { Outcome, Touch, Touched } from "../core/types.ts";
+import { bounded, limitsOf, within } from "../rpc.ts";
+import { annotate } from "../telemetry.ts";
+import { all, hasTable, one } from "./sql.ts";
+
+const DDL = [
+  "CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS revoked (tid TEXT PRIMARY KEY, exp INTEGER NOT NULL) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL)",
+];
+const MAX_REVOKED = 10_000; // bounds the revocation record
+
+const growthOf: Decoder<P.Growth> = (u) =>
+  andThen(object({ t: oneOf(["stable", "announcing", "opening"]), fresh: maybe(array(str)), pending: maybe(array(str)) })(u), (g): Option<P.Growth> => {
+    const fresh = getOr(g.fresh, []);
+    const pending = getOr(g.pending, []);
+    switch (g.t) {
+      case "stable":
+        return some({ t: "stable" });
+      case "announcing":
+        return some({ t: "announcing", fresh, pending });
+      case "opening":
+        return some({ t: "opening", fresh, pending });
+    }
+  });
+export const poolRecordOf: Decoder<P.PoolRecord> = object({ version: int, listable: array(str), writable: array(str), growth: growthOf });
+
+export type PoolReply = Readonly<{ outcome: Outcome; record: P.PoolRecord; touched: Touched }>;
+export type RevocationsReply = Readonly<{ outcome: Outcome; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
+export type Revoke = Readonly<{ t: "token"; tid: string; exp: number }> | Readonly<{ t: "before"; before: number }>;
+
+type Run = Readonly<{ record: P.PoolRecord; touched: Touched; purge: boolean }>;
+
+export class AccountConfigDO extends DurableObject {
+  private self(): Touch {
+    return { cls: "config", name: getOr(option(this.ctx.id.name), "") };
+  }
+
+  private stored(pool: string): P.PoolRecord {
+    const sql = this.ctx.storage.sql;
+    const found = hasTable(sql, "pool") ? one(sql, object({ record: jsonOf(poolRecordOf) }), "SELECT record FROM pool WHERE name = ?", pool) : none;
+    return getOr(map(found, (f) => f.record), P.defaultRecord(pool));
+  }
+
+  // Apply a step's effects: store version changes, send every setPool with a bound, feed the acks back.
+  private async drive(pool: string, st: P.ConfigStep, touched: Touched, purge: boolean): Promise<Run> {
+    const sql = this.ctx.storage.sql;
+    const limits = limitsOf(this.env);
+    this.ctx.storage.transactionSync(() =>
+      st.effects.forEach((e) => {
+        switch (e.t) {
+          case "store":
+            DDL.forEach((ddl) => sql.exec(ddl));
+            sql.exec("INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)", pool, JSON.stringify(e.record));
+            break;
+          case "set_pool":
+          case "purge":
+            break;
+        }
+      }),
+    );
+    const calls = st.effects.flatMap((e) => (e.t === "set_pool" ? [e] : []));
+    const answers = await Promise.all(
+      calls.map(async (c) => {
+        const stub = this.ctx.exports.IndexShard.getByName(c.shard, within(P.LIMITS.rpc_shard_write_ms));
+        const answer = await bounded(Promise.resolve(stub.setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable })), P.LIMITS.rpc_shard_write_ms);
+        return { call: c, acked: answer.t === "some" };
+      }),
+    );
+    // Fold every ack through the machine; a version change it produces is driven in turn.
+    const folded = answers
+      .filter((a) => a.acked)
+      .reduce<Readonly<{ record: P.PoolRecord; effects: readonly P.ConfigEffect[] }>>(
+        (acc, a) => {
+          const next = P.poolStep(pool, acc.record, { t: "ack", shard: a.call.shard, version: a.call.pool_version }, limits);
+          return { record: next.record, effects: [...acc.effects, ...next.effects] };
+        },
+        { record: st.record, effects: [] },
+      );
+    const all_touched = [...touched, ...calls.map((c): Touch => ({ cls: "shard", name: c.shard }))];
+    const purged = purge || st.effects.some((e) => e.t === "purge");
+    return folded.effects.length > 0
+      ? this.drive(pool, folded, all_touched, purged)
+      : { record: folded.record, touched: all_touched, purge: purged || folded.effects.some((e) => e.t === "purge") };
+  }
+
+  private async step(pool: string, m: P.ConfigMsg): Promise<PoolReply> {
+    const before = this.stored(pool);
+    const run = await this.drive(pool, P.poolStep(pool, before, m, limitsOf(this.env)), [this.self()], false);
+    annotate("config.transition", { method: m.t, outcome: "ok", "pool.version": run.record.version, "pool.k": run.record.listable.length, growth: run.record.growth.t });
+    return { outcome: "ok", record: run.record, touched: run.touched };
+  }
+
+  getPool(i: Readonly<{ pool: string }>): Promise<PoolReply> {
+    return this.step(i.pool, { t: "get" });
+  }
+
+  grow(i: Readonly<{ pool: string; seen_version: number }>): Promise<PoolReply> {
+    return this.step(i.pool, { t: "grow", seen_version: i.seen_version });
+  }
+
+  seal(i: Readonly<{ pool: string; shard: string }>): Promise<PoolReply> {
+    return this.step(i.pool, { t: "seal", shard: i.shard });
+  }
+
+  private revocations(): Revocations {
+    const sql = this.ctx.storage.sql;
+    const exists = hasTable(sql, "revoked");
+    return {
+      revoked_before: exists ? getOr(map(one(sql, object({ revoked_before: int }), "SELECT revoked_before FROM revocation"), (r) => r.revoked_before), 0) : 0,
+      revoked: exists ? all(sql, object({ tid: str }), "SELECT tid FROM revoked ORDER BY exp DESC LIMIT ?", MAX_REVOKED).map((r) => r.tid) : [],
+    };
+  }
+
+  getRevocations(): RevocationsReply {
+    return { outcome: "ok", ...this.revocations(), touched: [this.self()] };
+  }
+
+  revoke(i: Revoke): RevocationsReply {
+    const sql = this.ctx.storage.sql;
+    const now_s = Math.floor(Date.now() / 1000);
+    this.ctx.storage.transactionSync(() => {
+      DDL.forEach((ddl) => sql.exec(ddl));
+      sql.exec("DELETE FROM revoked WHERE exp <= ?", now_s); // expired entries are dropped on later writes
+      switch (i.t) {
+        case "token":
+          sql.exec("INSERT OR REPLACE INTO revoked (tid, exp) VALUES (?, ?)", i.tid, i.exp);
+          break;
+        case "before":
+          sql.exec(
+            "INSERT INTO revocation (one, revoked_before) VALUES (1, ?) ON CONFLICT (one) DO UPDATE SET revoked_before = max(revoked_before, excluded.revoked_before)",
+            i.before,
+          );
+          break;
+      }
+    });
+    annotate("config.transition", { method: "revoke", outcome: "ok" });
+    return this.getRevocations();
+  }
+
+  // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.
+  static {
+    const p = this.prototype;
+    retryable(p.getPool, p.grow, p.seal, p.getRevocations, p.revoke);
+  }
+}

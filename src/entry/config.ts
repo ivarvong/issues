@@ -1,0 +1,188 @@
+// ConfigEntry: the cached read path to the control plane (static stability). Pool records, namespace
+// records and revocation records are read here through Workers Cache, never by calling a per-account or
+// per-namespace object from a request path. Every header is derived from a written staleness bound.
+//
+//   GET  /pool/{pool}             current record        max-age=3600, swr=86400, sie=604800 (version echo corrects it)
+//   GET  /pool/{pool}/{version}   that version or newer max-age=31536000, immutable
+//   GET  /ns/{acc}/{ns}           namespace record      max-age=60, swr=300, sie=3600; not found: max-age=5
+//   GET  /revocations/{acc}       revocation record     max-age=30, swr=30, sie=3600
+//   POST /purge/{tag}             purge this entrypoint's cache by tag (purge is per entrypoint), best effort
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { memo, fresh } from "../cache.ts";
+import type { Decoder } from "../core/decode.ts";
+import { array, bool, int, intOf, json, object, str } from "../core/decode.ts";
+import * as names from "../core/names.ts";
+import type { Option } from "../core/option.ts";
+import { andThen, getOr, head, map, match, none, option, some } from "../core/option.ts";
+import * as P from "../core/pool.ts";
+import type { Revocations } from "../core/token.ts";
+import type { Touched } from "../core/types.ts";
+import { poolRecordOf } from "../do/account-config.ts";
+import { bounded, within } from "../rpc.ts";
+import { annotate } from "../telemetry.ts";
+
+const POOL_CURRENT = "max-age=3600, stale-while-revalidate=86400, stale-if-error=604800";
+const POOL_VERSION = "max-age=31536000, immutable";
+const NS_FOUND = "max-age=60, stale-while-revalidate=300, stale-if-error=3600";
+const NS_MISSING = "max-age=5";
+const REVOCATIONS = "max-age=30, stale-while-revalidate=30, stale-if-error=3600";
+
+const reply = (status: number, body: unknown, cache: string, tag: string, touched: Touched): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": cache, "cache-tag": tag, "x-touched": JSON.stringify(touched) },
+  });
+// An error must say no-store: a response without Cache-Control is cached heuristically.
+const unavailable = (): Response => new Response("{}", { status: 503, headers: { "cache-control": "no-store" } });
+
+type Ctx = ExecutionContext;
+const config = (ctx: Ctx, acc: names.Acc) => ctx.exports.AccountConfigDO.getByName(names.accountName(acc), within(P.LIMITS.rpc_config_ms));
+
+const servePool = async (ctx: Ctx, pool: string, version: Option<number>): Promise<Response> => {
+  const acc = names.poolAcc(pool);
+  const answer = acc.t === "some" ? await bounded(config(ctx, acc.value).getPool({ pool }), P.LIMITS.rpc_config_ms) : none;
+  return match(answer, {
+    none: unavailable,
+    some: (a) =>
+      match(version, {
+        none: () => reply(200, a.record, POOL_CURRENT, `pool:${pool}`, a.touched),
+        // A versioned read answers with that version or a newer one, and then never changes.
+        some: (v) => (a.record.version >= v ? reply(200, a.record, POOL_VERSION, `pool:${pool}`, a.touched) : unavailable()),
+      }),
+  });
+};
+
+const serveNamespace = async (ctx: Ctx, acc: Option<names.Acc>, ns: Option<names.Ns>): Promise<Response> => {
+  const name = andThen(acc, (a) => map(ns, (n) => names.nsName(a, n)));
+  const answer =
+    name.t === "some"
+      ? await bounded(ctx.exports.NamespaceDO.getByName(name.value, within(P.LIMITS.rpc_entity_ms)).get(), P.LIMITS.rpc_entity_ms)
+      : none;
+  const tag = `ns:${getOr(name, "")}`;
+  return match(answer, {
+    none: unavailable,
+    some: (a) =>
+      a.entity.t === "some" && a.entity.value.data.t === "ns"
+        ? reply(200, { exists: true, archived: a.entity.value.data.archived }, NS_FOUND, tag, a.touched)
+        : reply(404, { exists: false, archived: false }, NS_MISSING, tag, a.touched),
+  });
+};
+
+const serveRevocations = async (ctx: Ctx, acc: Option<names.Acc>): Promise<Response> => {
+  const answer = acc.t === "some" ? await bounded(Promise.resolve(config(ctx, acc.value).getRevocations()), P.LIMITS.rpc_config_ms) : none;
+  return match(answer, {
+    none: unavailable,
+    some: (a) => reply(200, { revoked_before: a.revoked_before, revoked: a.revoked }, REVOCATIONS, `revocations:${getOr<string>(acc, "")}`, a.touched),
+  });
+};
+
+export class ConfigEntry extends WorkerEntrypoint {
+  override async fetch(request: Request): Promise<Response> {
+    const parts = new URL(request.url).pathname.split("/").slice(1).map(decodeURIComponent);
+    const at = (i: number): string => getOr(head(parts.slice(i)), "");
+    const route = `${request.method} ${at(0)} ${parts.length}`;
+    annotate("config.read", { route });
+    switch (route) {
+      case "GET pool 2":
+        return servePool(this.ctx, at(1), none);
+      case "GET pool 3":
+        return servePool(this.ctx, at(1), intOf(at(2)));
+      case "GET ns 3":
+        return serveNamespace(this.ctx, names.acc(at(1)), names.ns(at(2)));
+      case "GET revocations 2":
+        return serveRevocations(this.ctx, names.acc(at(1)));
+      case "POST purge 2": {
+        const cache = option(this.ctx.cache);
+        const done = cache.t === "some" ? await bounded(cache.value.purge({ tags: [at(1)] }), P.LIMITS.rpc_config_ms) : none;
+        return new Response(JSON.stringify({ purged: done.t === "some" }), { headers: { "cache-control": "no-store" } });
+      }
+      default:
+        return new Response("{}", { status: 404, headers: { "cache-control": "no-store" } });
+    }
+  }
+}
+
+// ---- the client side: how request paths read config ------------------------------------------------------
+
+type Fetched<T> = Readonly<{ status: number; value: Option<T>; touched: Touched }>;
+const touchOf: Decoder<Touched> = array(object({ cls: (u) => map(str(u), (s) => (s === "ns" ? "ns" : "config")), name: str }));
+
+// A response served from cache touched nothing: its recorded touches belong to the request that filled it.
+const CACHED = ["HIT", "STALE", "UPDATING"];
+
+const read = async <T>(ctx: Ctx, path: string, d: Decoder<T>): Promise<Option<Fetched<T>>> => {
+  const res = await bounded(ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal${path}`)), P.LIMITS.rpc_config_ms);
+  const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.rpc_config_ms) : none;
+  return res.t === "some" && text.t === "some" && res.value.status !== 503
+    ? some({
+        status: res.value.status,
+        value: andThen(json(text.value), d),
+        touched: CACHED.includes(getOr(option(res.value.headers.get("cf-cache-status")), ""))
+          ? []
+          : getOr(andThen(andThen(option(res.value.headers.get("x-touched")), json), touchOf), []),
+      })
+    : none;
+};
+
+const seg = encodeURIComponent;
+export type Read<T> = Readonly<{ value: T; touched: Touched }>;
+
+// Pool record: memory, then the cached entrypoint, then stale memory, then the built-in default.
+// A stale record is always safe for writers, and the version echo makes it safe for listers.
+const pools = memo<P.PoolRecord>(2_000);
+export const readPool = async (ctx: Ctx, pool: string, now: number): Promise<Read<P.PoolRecord>> => {
+  const held = pools.get(pool, now);
+  const recent = fresh(held, 60_000);
+  const fetched = recent.t === "some" ? none : await read(ctx, `/pool/${seg(pool)}`, poolRecordOf);
+  const value = andThen(fetched, (f) => f.value);
+  map(value, (record) => pools.set(pool, record, now));
+  return {
+    value: getOr(recent.t === "some" ? recent : value.t === "some" ? value : map(held, (h) => h.value), P.defaultRecord(pool)),
+    touched: getOr(map(fetched, (f) => f.touched), []),
+  };
+};
+
+export const readPoolVersion = async (ctx: Ctx, pool: string, version: number, now: number): Promise<Option<Read<P.PoolRecord>>> => {
+  const fetched = await read(ctx, `/pool/${seg(pool)}/${version}`, poolRecordOf);
+  const value = andThen(fetched, (f) => f.value);
+  map(value, (record) => pools.set(pool, record, now));
+  return map(value, (record) => ({ value: record, touched: getOr(map(fetched, (f) => f.touched), []) }));
+};
+
+// Namespace record. "unknown": config is unreachable and nothing recent is held.
+export type NsStatus = "active" | "archived" | "missing" | "unknown";
+const namespaces = memo<NsStatus>(10_000);
+const nsRecord = object({ exists: bool, archived: bool });
+export const readNamespace = async (ctx: Ctx, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsStatus>> => {
+  const key = names.nsName(acc, ns);
+  const held = namespaces.get(key, now);
+  const recent = held.t === "some" && held.value.age_ms <= (held.value.value === "missing" ? 5_000 : 60_000) ? some(held.value.value) : none;
+  const fetched = recent.t === "some" ? none : await read(ctx, `/ns/${seg(acc)}/${seg(ns)}`, nsRecord);
+  const status = andThen(fetched, (f) => map(f.value, (r): NsStatus => (!r.exists ? "missing" : r.archived ? "archived" : "active")));
+  map(status, (s) => namespaces.set(key, s, now));
+  return {
+    value: getOr(recent.t === "some" ? recent : status.t === "some" ? status : fresh(held, 3_600_000), "unknown"),
+    touched: getOr(map(fetched, (f) => f.touched), []),
+  };
+};
+export const noteNamespace = (acc: names.Acc, ns: names.Ns, status: NsStatus, now: number): void => namespaces.set(names.nsName(acc, ns), status, now);
+
+// Revocation record. none: unreadable and no copy under an hour old, so the caller answers 503.
+const revocations = memo<Revocations>(10_000);
+const revocationRecord: Decoder<Revocations> = object({ revoked_before: int, revoked: array(str) });
+export const readRevocations = async (ctx: Ctx, acc: names.Acc, now: number): Promise<Option<Read<Revocations>>> => {
+  const held = revocations.get(acc, now);
+  const recent = fresh(held, 30_000);
+  const fetched = recent.t === "some" ? none : await read(ctx, `/revocations/${seg(acc)}`, revocationRecord);
+  const value = andThen(fetched, (f) => f.value);
+  map(value, (r) => revocations.set(acc, r, now));
+  return map(recent.t === "some" ? recent : value.t === "some" ? value : fresh(held, 3_600_000), (r) => ({
+    value: r,
+    touched: getOr(map(fetched, (f) => f.touched), []),
+  }));
+};
+export const noteRevocations = (acc: names.Acc, r: Revocations, now: number): void => revocations.set(acc, r, now);
+
+export const purgeConfig = async (ctx: Ctx, tag: string): Promise<void> => {
+  await bounded(ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal/purge/${seg(tag)}`, { method: "POST" })), P.LIMITS.rpc_config_ms);
+};

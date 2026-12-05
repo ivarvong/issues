@@ -1,0 +1,179 @@
+// IssueDO: one Durable Object per issue (virtual actor), the system of record for its fields and comments.
+// A thin shell over core/entity.ts. Every method is idempotent and marked retryable.
+import { retryable } from "cloudflare:durable-objects";
+import type { Decoder } from "../core/decode.ts";
+import { array, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts";
+import * as E from "../core/entity.ts";
+import * as names from "../core/names.ts";
+import type { Option } from "../core/option.ts";
+import { andThen, map, match, none, nullable } from "../core/option.ts";
+import type { CommentReply, CommentsReply, EntityReply, Kind } from "./entity.ts";
+import { EntityDO } from "./entity.ts";
+import { one } from "./sql.ts";
+
+const DDL = [
+  `CREATE TABLE IF NOT EXISTS issue (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
+    labels TEXT NOT NULL, assignee TEXT,
+    comment_count INTEGER NOT NULL DEFAULT 0, next_comment_seq INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0, pending_remove TEXT,
+    last_op TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS comment (
+    seq INTEGER PRIMARY KEY, op TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)",
+];
+
+const identityRow: Decoder<E.Identity> = (u) =>
+  map(object({ acc: str, ns: str, key: str, display_key: str, create_token: str, creator: str, created_at: int })(u), (r) => ({
+    acc: r.acc,
+    ns: r.ns,
+    id: r.key,
+    display: r.display_key,
+    create_token: r.create_token,
+    creator: r.creator,
+    created_at: r.created_at,
+  }));
+
+const issueRow = object({
+  updated_at: int,
+  title: str,
+  body: str,
+  state: oneOf(["open", "closed"]),
+  labels: jsonOf(array(str)),
+  assignee: maybe(str),
+  comment_count: int,
+  next_comment_seq: int,
+  revision: int,
+  shard: maybe(str),
+  indexed_revision: int,
+  pending_remove: maybe(str),
+  last_op: str,
+});
+
+const commentRow: Decoder<E.Comment> = object({ seq: int, op: str, author: str, body: str, created_at: int, updated_at: int });
+
+const kind: Kind = {
+  cls: "issue",
+  ddl: DDL,
+  selfName: (i) =>
+    andThen(names.acc(i.acc), (a) => andThen(names.ns(i.ns), (n) => map(names.key(i.id), (k) => names.issueName(a, n, k)))),
+  load: (sql, identity) =>
+    map(one(sql, issueRow, "SELECT * FROM issue"), (r) => ({
+      t: "live",
+      identity,
+      data: {
+        t: "issue",
+        title: r.title,
+        body: r.body,
+        state: r.state,
+        labels: r.labels,
+        assignee: r.assignee,
+        comment_count: r.comment_count,
+        next_comment_seq: r.next_comment_seq,
+      },
+      updated_at: r.updated_at,
+      last_op: r.last_op,
+      sync: { revision: r.revision, indexed_revision: r.indexed_revision, placement: E.placement(r.shard, r.pending_remove) },
+    })),
+  save: (sql, l) => {
+    const p = l.sync.placement;
+    switch (l.data.t) {
+      case "issue":
+        sql.exec(
+          `INSERT OR REPLACE INTO issue (one, updated_at, title, body, state, labels, assignee, comment_count,
+             next_comment_seq, revision, shard, indexed_revision, pending_remove, last_op)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...[l.updated_at, l.data.title, l.data.body, l.data.state, JSON.stringify(l.data.labels)],
+          ...[nullable(l.data.assignee), l.data.comment_count, l.data.next_comment_seq, l.sync.revision],
+          ...[nullable(E.homeOf(p)), l.sync.indexed_revision, nullable(E.strayOf(p)), l.last_op],
+        );
+        break;
+      case "ns":
+        break;
+    }
+  },
+};
+
+export type CreateIssue = Readonly<{
+  acc: string;
+  ns: string;
+  key: string;
+  display_key: string;
+  create_token: string;
+  creator: string;
+  title: string;
+  body: string;
+  labels: readonly string[];
+  assignee: Option<string>;
+  shards: readonly string[];
+}>;
+export type PatchIssue = Readonly<{ op: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[] }>;
+
+export class IssueDO extends EntityDO {
+  protected kind(): Kind {
+    return kind;
+  }
+  protected identityOf(): Decoder<E.Identity> {
+    return identityRow;
+  }
+  protected isSelf(name: string): boolean {
+    return this.ctx.id.equals(this.ctx.exports.IssueDO.idFromName(name));
+  }
+
+  private comment(seq: number): Option<E.Comment> {
+    return this.exists() ? one(this.ctx.storage.sql, commentRow, "SELECT * FROM comment WHERE seq = ?", seq) : none;
+  }
+
+  create(i: CreateIssue): Promise<EntityReply> {
+    const identity = { acc: i.acc, ns: i.ns, id: i.key, display: i.display_key, create_token: i.create_token, creator: i.creator };
+    return this.request({
+      t: "create",
+      // The object recomputes its own name from the fields it is asked to store, and refuses a mismatch.
+      address_ok: match(kind.selfName(identity), { some: (name) => this.isSelf(name), none: () => false }),
+      identity,
+      data: { t: "issue", title: i.title, body: i.body, state: "open", labels: i.labels, assignee: i.assignee, comment_count: 0, next_comment_seq: 1 },
+      shards: i.shards,
+    });
+  }
+
+  get(): Promise<EntityReply> {
+    return this.request({ t: "get" });
+  }
+
+  patch(i: PatchIssue): Promise<EntityReply> {
+    return this.request({ t: "patch", op: i.op, if_revision: i.if_revision, change: i.change, shards: i.shards });
+  }
+
+  ensureIndexed(i: Readonly<{ shards: readonly string[] }>): Promise<EntityReply> {
+    return this.request({ t: "ensure_indexed", shards: i.shards });
+  }
+
+  addComment(i: Readonly<{ op: string; author: string; body: string }>): CommentReply {
+    const replay = this.exists() ? one(this.ctx.storage.sql, commentRow, "SELECT * FROM comment WHERE op = ?", i.op) : none;
+    return this.commentRequest({ t: "comment_add", op: i.op, author: i.author, body: i.body, replay });
+  }
+
+  editComment(i: Readonly<{ op: string; seq: number; body: string }>): CommentReply {
+    return this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) });
+  }
+
+  removeComment(i: Readonly<{ op: string; seq: number }>): CommentReply {
+    return this.commentRequest({ t: "comment_remove", op: i.op, existing: this.comment(i.seq) });
+  }
+
+  listComments(i: Readonly<{ after: number; limit: number }>): CommentsReply {
+    return {
+      outcome: this.exists() ? "ok" : "not_found",
+      comments: this.comments(commentRow, "SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT ?", i.after, i.limit),
+      touched: [this.self()],
+    };
+  }
+
+  // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.
+  static {
+    const p = this.prototype;
+    retryable(p.create, p.get, p.patch, p.addComment, p.editComment, p.removeComment, p.listComments, p.ensureIndexed);
+  }
+}

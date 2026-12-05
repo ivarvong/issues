@@ -1,0 +1,69 @@
+// Smoke the API end to end and print one line per call: status, time, what it touched.
+//   node --env-file=.env bin/smoke.ts [base-url]       (default: ISSUES_URL from .env)
+import { array, int, json, object, str } from "../src/core/decode.ts";
+import { andThen, getOr, map, none, option, some } from "../src/core/option.ts";
+import type { Option } from "../src/core/option.ts";
+
+const base = getOr(option(process.argv[2]), getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787"));
+const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
+const run = `smoke-${Date.now().toString(36)}`;
+
+type Got = Readonly<{ status: number; body: Option<unknown>; headers: Headers; ms: number }>;
+let failures = 0;
+
+const call = async (token: string, method: string, path: string, body: Option<unknown>, headers: Readonly<Record<string, string>>, want: number): Promise<Got> => {
+  const started = performance.now();
+  const init = { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers } };
+  const res = await fetch(`${base}${path}`, body.t === "some" ? { ...init, body: JSON.stringify(body.value) } : init);
+  const text = await res.text();
+  const ms = Math.round(performance.now() - started);
+  const ok = res.status === want;
+  failures += ok ? 0 : 1;
+  const extra = ["x-indexed", "etag", "x-touched"].flatMap((h) => getOr(map(option(res.headers.get(h)), (v) => [`${h}=${v}`]), []));
+  console.log(`${ok ? "ok  " : "FAIL"} ${String(res.status).padEnd(4)} ${String(ms).padStart(5)}ms ${method.padEnd(6)} ${path} ${extra.join(" ")}${ok ? "" : ` (wanted ${want}) ${text.slice(0, 300)}`}`);
+  return { status: res.status, body: json(text), headers: res.headers, ms };
+};
+
+const minted = await call(magic, "POST", "/v1/tokens", some({ acc: "smoke", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), {}, 201);
+const token = getOr(map(andThen(minted.body, object({ token: str })), (b) => b.token), "");
+const ns = `/v1/namespaces/${run}`;
+
+await call(token, "GET", `${ns}/issues/nope`, none, {}, 404);
+await call(token, "POST", `${ns}/issues`, some({ title: "no namespace yet" }), { "idempotency-key": "x" }, 404);
+await call(token, "PUT", ns, none, { "idempotency-key": run }, 201);
+await call(token, "PUT", ns, none, { "idempotency-key": run }, 200);
+await call(token, "PUT", ns, none, { "idempotency-key": "another" }, 409);
+const created = await call(token, "PUT", `${ns}/issues/Fix-Login`, some({ title: "Fix login", labels: ["bug"], body: "It is broken." }), { "idempotency-key": run }, 201);
+await call(token, "PUT", `${ns}/issues/fix-login`, some({ title: "Fix login" }), { "idempotency-key": run }, 200);
+await call(token, "PUT", `${ns}/issues/FIX-LOGIN`, some({ title: "Fix login" }), { "idempotency-key": "another" }, 409);
+await call(token, "PUT", `${ns}/issues/bad:name`, some({ title: "x" }), { "idempotency-key": run }, 400);
+const got = await call(token, "GET", `${ns}/issues/FIX-login`, none, {}, 200);
+await call(token, "GET", `${ns}/issues/fix-login`, none, { "if-none-match": getOr(option(got.headers.get("etag")), "") }, 304);
+await call(token, "PATCH", `${ns}/issues/fix-login`, some({ title: "Fix the login" }), { "if-match": '"1"' }, 200);
+await call(token, "PATCH", `${ns}/issues/fix-login`, some({ title: "stale" }), { "if-match": '"1"' }, 412);
+await call(token, "PATCH", `${ns}/issues/fix-login`, some({ body: "Body only." }), {}, 200);
+await call(token, "POST", `${ns}/issues/fix-login/comments`, some({ body: "first" }), {}, 201);
+await call(token, "PATCH", `${ns}/issues/fix-login/comments/1`, some({ body: "first, edited" }), {}, 200);
+await call(token, "GET", `${ns}/issues/fix-login/comments`, none, {}, 200);
+const posted = await call(token, "POST", `${ns}/issues`, some({ title: "Generated key" }), { "idempotency-key": `${run}-2` }, 201);
+const read_token = getOr(option(posted.headers.get("x-read-token")), "");
+const listed = await call(token, "GET", `${ns}/issues?per_page=10`, none, { "x-read-token": read_token }, 200);
+const keys = getOr(map(andThen(listed.body, object({ items: array(object({ key: str, revision: int })) })), (b) => b.items.map((i) => `${i.key}@${i.revision}`)), []);
+console.log(`     listed: ${keys.join(", ")}`);
+await call(token, "GET", `${ns}/issues?per_page=0&state=all`, none, {}, 200);
+await call(token, "GET", `${ns}/issues?per_page=10`, none, { "if-none-match": getOr(option(listed.headers.get("etag")), "") }, 304);
+await call(token, "DELETE", `${ns}/issues/fix-login/comments/1`, none, {}, 204);
+await call(token, "PATCH", `${ns}/issues/fix-login`, some({ state: "closed" }), {}, 200);
+await call(token, "GET", "/v1/namespaces", none, {}, 200);
+await call(token, "PATCH", ns, some({ archived: true }), {}, 200);
+await call(token, "POST", `${ns}/issues`, some({ title: "archived" }), { "idempotency-key": `${run}-3` }, 409);
+await call("garbage", "GET", `${ns}/issues/fix-login`, none, {}, 401);
+const narrow = await call(token, "POST", "/v1/tokens", some({ scope: `${run}/fix-login`, act: ["read"], ttl_seconds: 60 }), {}, 201);
+const narrowToken = getOr(map(andThen(narrow.body, object({ token: str })), (b) => b.token), "");
+await call(narrowToken, "GET", `${ns}/issues/fix-login`, none, {}, 200);
+await call(narrowToken, "GET", `${ns}/issues`, none, {}, 403);
+await call(narrowToken, "PATCH", `${ns}/issues/fix-login`, some({ title: "no" }), {}, 403);
+await call(token, "POST", "/v1/tokens", some({ scope: "*", act: ["read"], ttl_seconds: 6000 }), {}, 403);
+
+console.log(`${failures === 0 ? "PASS" : `FAILED ${failures}`} against ${base}; created=${created.status}`);
+process.exitCode = failures === 0 ? 0 : 1;
