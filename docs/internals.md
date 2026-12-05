@@ -24,6 +24,17 @@ A few rules hold the design together:
 
 The full design is in [`spec.md`](../spec.md). The build log, with every production measurement and every mistake, is in [`notebook/`](../notebook/).
 
+## Data location
+
+A token's claims carry the account's place: a jurisdiction (`eu`, `us`, `fedramp`) and a location hint. One function, `stubOf` in [`src/rpc.ts`](../src/rpc.ts), is the only way an object is reached. It takes the place, so no call can forget it.
+
+- **The gateway** addresses objects with the place from the token.
+- **An object** addresses its peers (an issue its shard, a shard the pool record, the pool record its shards) with the jurisdiction of its own id (`ctx.id.jurisdiction`). Nothing is stored, and an object cannot reach outside its own jurisdiction. This holds in alarm handlers too.
+- **The cached entrypoints** (config, list) take the place in their URL, so it is part of the cache key, and what an isolate remembers is keyed by jurisdiction.
+- **Every object line in telemetry carries `jurisdiction`**, read from the object's own id: it says where the object is, not where it was asked to be.
+
+The local runtime does not implement jurisdictions, so they are checked in production by `bin/smoke.ts`: the same account name minted in `eu` and with no place must be two separate accounts, and the EU one must create, index, list, audit and archive. Verified on 2026-12-05: for EU-token requests the issue, namespace and shard objects all reported `jurisdiction=eu`.
+
 ## Fault injection
 
 Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`. In production the door does nothing. [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).

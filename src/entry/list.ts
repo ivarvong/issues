@@ -13,7 +13,8 @@ import type { Option } from "../core/option.ts";
 import { andThen, getOr, head, map, match, none, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Touch, Touched } from "../core/types.ts";
-import { bounded, call, within } from "../rpc.ts";
+import type { Place } from "../core/token.ts";
+import { bounded, call, placeFrom, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import { readPool, readPoolVersion } from "./config.ts";
 import { issueRowJson, namespaceRowJson } from "./http.ts";
@@ -21,8 +22,8 @@ import { issueRowJson, namespaceRowJson } from "./http.ts";
 type Ctx = ExecutionContext;
 type Answered = Readonly<{ msg: M.ListMsg; touched: Touched }>;
 
-const perform = async (ctx: Ctx, pool: string, e: M.ListEffect): Promise<Answered> => {
-  const shard = (name: string) => ctx.exports.IndexShard.getByName(name, within(LIMITS.rpc_shard_read_ms));
+const perform = async (ctx: Ctx, place: Place, pool: string, e: M.ListEffect): Promise<Answered> => {
+  const shard = (name: string) => stubOf(ctx.exports.IndexShard, place, name, LIMITS.rpc_shard_read_ms);
   const touch = (name: string): Touched => [{ cls: "shard", name, via: "direct" }];
   switch (e.t) {
     case "top": {
@@ -34,7 +35,7 @@ const perform = async (ctx: Ctx, pool: string, e: M.ListEffect): Promise<Answere
       return { msg: { t: "read", shard: e.shard, result: map(a, (s) => ({ ...s, rows: [] })) }, touched: touch(e.shard) };
     }
     case "fetch_pool": {
-      const r = await readPoolVersion(ctx, pool, e.version, Date.now());
+      const r = await readPoolVersion(ctx, place, pool, e.version, Date.now());
       return { msg: { t: "pool", record: map(r, (x) => x.value) }, touched: getOr(map(r, (x) => x.touched), []) };
     }
   }
@@ -42,8 +43,8 @@ const perform = async (ctx: Ctx, pool: string, e: M.ListEffect): Promise<Answere
 
 type Ran = Readonly<{ reply: M.ListReply; stats: M.Stats; touched: Touched }>;
 
-const run = async (ctx: Ctx, pool: string, st: M.ListStep, touched: Touched): Promise<Ran> => {
-  const answers = st.reply.t === "pending" ? await Promise.all(st.effects.map((e) => perform(ctx, pool, e))) : [];
+const run = async (ctx: Ctx, place: Place, pool: string, st: M.ListStep, touched: Touched): Promise<Ran> => {
+  const answers = st.reply.t === "pending" ? await Promise.all(st.effects.map((e) => perform(ctx, place, pool, e))) : [];
   // Feed every answer through the machine; the first decisive reply stands.
   const next = answers.reduce<M.ListStep>(
     (acc, a) => {
@@ -53,7 +54,7 @@ const run = async (ctx: Ctx, pool: string, st: M.ListStep, touched: Touched): Pr
     { state: st.state, effects: [], reply: st.reply },
   );
   const all: Touched = [...touched, ...answers.flatMap((a) => a.touched)];
-  return next.reply.t === "pending" && answers.length > 0 ? run(ctx, pool, next, all) : { reply: next.reply, stats: next.state.stats, touched: all };
+  return next.reply.t === "pending" && answers.length > 0 ? run(ctx, place, pool, next, all) : { reply: next.reply, stats: next.state.stats, touched: all };
 };
 
 const dash = (s: string): Option<string> => (s === "-" || s === "" ? none : some(s));
@@ -105,15 +106,17 @@ const noStore = (status: number, code: string, touched: Touched): Response =>
 
 export class ListEntry extends WorkerEntrypoint {
   override async fetch(request: Request): Promise<Response> {
-    const parts = new URL(request.url).pathname.split("/").slice(2).map(decodeURIComponent);
+    const url = new URL(request.url);
+    const place = placeFrom(url);
+    const parts = url.pathname.split("/").slice(2).map(decodeURIComponent);
     const parsed = parse(parts);
     const max_age = Math.min(LIMITS.list_max_age_cap_s, Math.max(0, getOr(andThen(head(parts.slice(11)), intOf), 0)));
     const now = Date.now();
     const ran: Option<Readonly<{ pool: string; ran: Option<Ran>; config: Touched }>> =
       parsed.t === "some"
         ? await (async () => {
-            const record = await readPool(this.ctx, parsed.value.pool, now);
-            const work = run(this.ctx, parsed.value.pool, M.listStart(parsed.value.q, record.value), []);
+            const record = await readPool(this.ctx, place, parsed.value.pool, now);
+            const work = run(this.ctx, place, parsed.value.pool, M.listStart(parsed.value.q, record.value), []);
             return some({ pool: parsed.value.pool, ran: await bounded(work, LIMITS.list_ms), config: record.touched });
           })()
         : none;

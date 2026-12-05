@@ -11,7 +11,7 @@ import { getOr, map, match, none, option, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
 import { object, str } from "../core/decode.ts";
-import { bounded, call, door, within } from "../rpc.ts";
+import { bounded, call, door, placeOf, stubOf } from "../rpc.ts";
 import { annotate, transition } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
@@ -208,7 +208,7 @@ export abstract class EntityDO extends DurableObject {
     const committed = after.t === "live" && after.sync.revision > (before.t === "live" ? before.sync.revision : 0);
     const calling = step.effects.some((e) => e.t === "call_shard");
     (after.t === "live" && committed && !calling ? [after] : []).forEach((live) => this.emit(live, none));
-    transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity);
+    transition(this.kind().cls, m.t, step.reply.t === "fail" ? step.reply.outcome : "ok", step.effects.map((e) => e.t), step.state.entity, placeOf(this.ctx.id).jur);
     return step.reply;
   }
 
@@ -228,7 +228,7 @@ export abstract class EntityDO extends DurableObject {
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
     this.sent += 1;
     const seq = this.sent;
-    const stub = this.ctx.exports.IndexShard.getByName(e.shard, within(LIMITS.rpc_shard_write_ms));
+    const stub = stubOf(this.ctx.exports.IndexShard, placeOf(this.ctx.id), e.shard, LIMITS.rpc_shard_write_ms);
     // The row is filed under this object's own name, so the shard's row leads straight back here.
     const row = { ...e.row, id: getOr(option(this.ctx.id.name), e.row.id) };
     const answer = await call("shard.put", () => stub.put({ shard: e.shard, row }), LIMITS.rpc_shard_write_ms);

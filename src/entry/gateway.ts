@@ -21,7 +21,7 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { bounded, call, within } from "../rpc.ts";
+import { bounded, call, placeQuery, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
@@ -51,6 +51,7 @@ type Call = Readonly<{
   url: URL;
   now: number;
   acc: Acc;
+  where: T.Place; // the account's jurisdiction and location hint, from the token
   tid: string;
   touched: Touched; // what authentication touched
 }>;
@@ -136,7 +137,7 @@ const readToken = (): Headers_ => ({ "x-read-token": randomHex(16) });
 // One writable shard of the pool, at random: the home a new entity will keep for life.
 type Placed = Readonly<{ shards: readonly string[]; attrs: Attrs; touched: Touched }>;
 const place = async (c: Call, pool: string): Promise<Placed> => {
-  const record = await readPool(c.ctx, pool, c.now);
+  const record = await readPool(c.ctx, c.where, pool, c.now);
   return {
     shards: match(P.choose(record.value.writable, Math.random()), { some: (s) => [s], none: () => [] }),
     attrs: { "pool.k": record.value.listable.length, "pool.version": record.value.version },
@@ -147,8 +148,8 @@ const place = async (c: Call, pool: string): Promise<Placed> => {
 // ---- entities ----------------------------------------------------------------------------------------
 
 const issueStub = (c: Call, ns: Ns, key: Key) =>
-  c.ctx.exports.IssueDO.getByName(names.issueName(c.acc, ns, key), within(P.LIMITS.rpc_entity_ms));
-const nsStub = (c: Call, ns: Ns) => c.ctx.exports.NamespaceDO.getByName(names.nsName(c.acc, ns), within(P.LIMITS.rpc_entity_ms));
+  stubOf(c.ctx.exports.IssueDO, c.where, names.issueName(c.acc, ns, key), P.LIMITS.rpc_entity_ms);
+const nsStub = (c: Call, ns: Ns) => stubOf(c.ctx.exports.NamespaceDO, c.where, names.nsName(c.acc, ns), P.LIMITS.rpc_entity_ms);
 
 type Shown = Readonly<{ noun: Noun; created_status: number; write: "read" | "write"; touched: Touched; attrs: Attrs }>;
 
@@ -158,7 +159,7 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
     some: (r) => {
       const touched = [...shown.touched, ...r.touched];
       // Version echo: a shard that answered knows the pool's version. Learn a newer one, off the request path.
-      map(andThen(andThen(r.entity, (live) => live.sync.home), names.parseShard), (ref) => c.ctx.waitUntil(followPool(c.ctx, ref.pool, r.pool_version, c.now)));
+      map(andThen(andThen(r.entity, (live) => live.sync.home), names.parseShard), (ref) => c.ctx.waitUntil(followPool(c.ctx, c.where, ref.pool, r.pool_version, c.now)));
       return match(r.entity, {
         none: () => failed(r.outcome, touched, shown.noun),
         some: (live) => {
@@ -262,6 +263,8 @@ const mintSpec = fields({
   scope: required(str, 'must be "*", "{namespace}" or "{namespace}/{key}", in lower case'),
   act: required(array(oneOf(T.ACTIONS)), `must be a non-empty list drawn from ${T.ACTIONS.join(", ")}`, (a) => a.length > 0),
   ttl_seconds: required(int, "must be a whole number of seconds from 1 to 7,776,000 (90 days)", (n) => n >= 1 && n <= MAX_TTL_S),
+  jurisdiction: optional(oneOf(T.JURISDICTIONS), `must be one of ${T.JURISDICTIONS.join(", ")}`),
+  location_hint: optional(oneOf(T.LOCATIONS), `must be one of ${T.LOCATIONS.join(", ")}`),
 });
 const revokeSpec = fields({
   tid: optional(str, "must be a token id"),
@@ -322,7 +325,7 @@ const derivedUuid = async (seed: string): Promise<string> => {
 // new write there, and still answers the replay of one that already happened.
 type Gate = Readonly<{ t: "open"; archived: boolean; touched: Touched }> | Readonly<{ t: "shut"; answer: Answer }>;
 const gate = async (c: Call, ns: Ns): Promise<Gate> => {
-  const record = await readNamespace(c.ctx, c.acc, ns, c.now);
+  const record = await readNamespace(c.ctx, c.where, c.acc, ns, c.now);
   // What this request believed about the namespace, where the belief came from and how old it was.
   // Without it, a write accepted after an archive cannot be told from a write accepted before it.
   annotate("gate", { "gate.ns": record.value.status, "gate.source": record.source, "gate.age_ms": record.age_ms });
@@ -529,12 +532,12 @@ const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "ns", "s
 //   - a client that needs its own write still gets it: a list sent with X-Read-Token has its own cache entry.
 // Lists of namespaces have no namespace record to read and use 0.
 const list = async (c: Call, pool: string, kind: "issues" | "namespaces", default_state: string, of: Option<Ns>): Promise<Answer> => {
-  const view = of.t === "some" ? some(await readNamespace(c.ctx, c.acc, of.value, c.now)) : none;
+  const view = of.t === "some" ? some(await readNamespace(c.ctx, c.where, c.acc, of.value, c.now)) : none;
   const max_age = getOr(map(view, (v) => v.value.list_max_age), 0);
   const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
   const made = await listing(c, pool, kind, default_state, max_age);
   // Called through ctx.exports with no Authorization header, so Workers Cache can serve and coalesce it.
-  const res = made.t === "ok" && !missing ? await call("list", () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), P.LIMITS.list_ms) : none;
+  const res = made.t === "ok" && !missing ? await call("list", () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}${placeQuery(c.where)}`)), P.LIMITS.list_ms) : none;
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.list_ms) : none;
   return made.t === "err"
     ? invalid(made.error)
@@ -592,7 +595,7 @@ const createNamespace = async (c: Call, ns: Ns, display_name: string): Promise<A
           P.LIMITS.rpc_entity_ms,
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
-        map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.acc, ns, { status: "active", list_max_age: 0 }, c.now) : none));
+        map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.where, c.acc, ns, { status: "active", list_max_age: 0 }, c.now) : none));
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
@@ -616,7 +619,7 @@ const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
           andThen(answer, (r) => r.entity),
           (live) =>
             live.data.t === "ns"
-              ? noteNamespace(c.acc, ns, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age }, c.now)
+              ? noteNamespace(c.where, c.acc, ns, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age }, c.now)
               : none,
         );
         return showEntity(c, answer, { noun: "namespace", created_status: 200, write: "write", touched: placed.touched, attrs: placed.attrs });
@@ -624,6 +627,12 @@ const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
 };
 
 // ---- tokens ------------------------------------------------------------------------------------------
+
+// A token says where its account lives, when that was set.
+const placeJson = (c: T.Claims): Readonly<Record<string, string>> => ({
+  ...(c.jur === "" ? {} : { jurisdiction: c.jur }),
+  ...(c.loc === "" ? {} : { location_hint: c.loc }),
+});
 
 // Minting writes nothing and touches nothing. Authority is judged here, on the decoded request: a token may
 // mint within its own scope, whatever that scope is.
@@ -644,12 +653,12 @@ const mintToken = async (env: Cloudflare.Env, request: Request, principal: Princ
       : minted.value.t === "err"
         ? minted.value.error === "invalid"
           ? invalid({ reason: "scope or acc malformed", message: '`scope` must be "*", "{namespace}" or "{namespace}/{key}" in lower case, and `acc` a lower-case name' })
-          : insufficient("a token cannot mint more than it holds: it needs the mint action, and the new token must stay in its account and scope, use only its actions, and expire no later")
+          : insufficient("a token cannot mint more than it holds: it needs the mint action, and the new token must stay in its account, jurisdiction, location hint and scope, use only its actions, and expire no later")
         : token.t === "none"
           ? refuse(503, "unavailable", "signing key unavailable")
           : jsonOk(
               201,
-              { token: token.value, tid: minted.value.value.tid, acc: minted.value.value.acc, scope: minted.value.value.scope, act: minted.value.value.act, exp: minted.value.value.exp },
+              { token: token.value, tid: minted.value.value.tid, acc: minted.value.value.acc, ...placeJson(minted.value.value), scope: minted.value.value.scope, act: minted.value.value.act, exp: minted.value.value.exp },
               { "cache-control": "no-store" }, // a response that carries a credential is never stored
               "ok",
               [],
@@ -660,7 +669,7 @@ const mintToken = async (env: Cloudflare.Env, request: Request, principal: Princ
 const revokeToken = async (c: Call): Promise<Answer> => {
   const sent = await readBody(c);
   const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
-  const config = c.ctx.exports.AccountConfigDO.getByName(names.accountName(c.acc), within(P.LIMITS.rpc_config_ms));
+  const config = stubOf(c.ctx.exports.AccountConfigDO, c.where, names.accountName(c.acc), P.LIMITS.rpc_config_ms);
   // Exactly one form: {tid, exp} for one token, or {before} for every token issued earlier.
   const revoke: Option<Revoke> =
     body.t === "err"
@@ -680,7 +689,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
           none: () => unavailable([]),
           some: (r) => {
             // Even when refused the record is the current one: note it.
-            noteRevocations(c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
+            noteRevocations(c.where, c.acc, { revoked_before: r.revoked_before, revoked: r.revoked }, c.now);
             return r.full
               ? refuse(409, "revocation_limit", `this account already holds ${r.revoked.length} single-token revocations, the most it can: revoke by time with {"before": <unix seconds>}`, r.touched)
               : jsonOk(200, { revoked_before: r.revoked_before, revoked: r.revoked.length }, {}, "ok", r.touched, {});
@@ -745,20 +754,20 @@ const audit = async (c: Call, ns: Ns): Promise<Answer> => {
   const after = andThen(q("after"), decodeCursor);
   const pool = names.issuePool(c.acc, ns);
   // Shard 0 always exists and echoes the pool's version: follow it, so the walk covers shards added by growth.
-  const first = await readPool(c.ctx, pool, c.now);
+  const first = await readPool(c.ctx, c.where, pool, c.now);
   const probe = await bounded(
-    Promise.resolve(c.ctx.exports.IndexShard.getByName(names.shardName(pool, 0), within(P.LIMITS.rpc_shard_read_ms)).summary({ shard: names.shardName(pool, 0) })),
+    Promise.resolve(stubOf(c.ctx.exports.IndexShard, c.where, names.shardName(pool, 0), P.LIMITS.rpc_shard_read_ms).summary({ shard: names.shardName(pool, 0) })),
     P.LIMITS.rpc_shard_read_ms,
   );
   const echoed = getOr(map(probe, (p) => p.pool_version), 0);
-  const newer = echoed > first.value.version ? await readPoolVersion(c.ctx, pool, echoed, c.now) : none;
+  const newer = echoed > first.value.version ? await readPoolVersion(c.ctx, c.where, pool, echoed, c.now) : none;
   const shards = getOr(map(newer, (n) => n.value), first.value).listable;
   const shard = getOr(option(shards[index]), "");
   const top =
     shard === ""
       ? none
       : await bounded(
-          c.ctx.exports.IndexShard.getByName(shard, within(P.LIMITS.rpc_shard_read_ms)).top({
+          stubOf(c.ctx.exports.IndexShard, c.where, shard, P.LIMITS.rpc_shard_read_ms).top({
             shard,
             q: { order: "created", dir: "asc", filter: noFilter, after, limit },
           }),
@@ -770,7 +779,7 @@ const audit = async (c: Call, ns: Ns): Promise<Answer> => {
       // The row's id is its entity's name: ask that entity directly.
       const answer = await call(
         "entity",
-        () => c.ctx.exports.IssueDO.getByName(row.id, within(P.LIMITS.rpc_entity_ms)).audit({ shard, revision: row.revision }),
+        () => stubOf(c.ctx.exports.IssueDO, c.where, row.id, P.LIMITS.rpc_entity_ms).audit({ shard, revision: row.revision }),
         P.LIMITS.rpc_entity_ms,
       );
       return {
@@ -823,8 +832,8 @@ const authorized = async (ctx: Ctx, env: Cloudflare.Env, request: Request, r: Kn
         ? { answer: await mintToken(env, request, principal, now), attrs: base }
         : { answer: insufficient("a magic token only mints tokens"), attrs: base };
     case "token": {
-      const attrs: Attrs = { ...base, acc: principal.acc, "token.tid": principal.claims.tid, ...(n.resource.t === "account" ? {} : { ns: n.resource.ns }) };
-      const c: Call = { ctx, env, request, url: new URL(request.url), now, acc: principal.acc, tid: principal.claims.tid, touched: authn.touched };
+      const attrs: Attrs = { ...base, acc: principal.acc, jurisdiction: principal.claims.jur, location_hint: principal.claims.loc, "token.tid": principal.claims.tid, ...(n.resource.t === "account" ? {} : { ns: n.resource.ns }) };
+      const c: Call = { ctx, env, request, url: new URL(request.url), now, acc: principal.acc, where: { jur: principal.claims.jur, loc: principal.claims.loc }, tid: principal.claims.tid, touched: authn.touched };
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace.
       return r.t === "token_mint"

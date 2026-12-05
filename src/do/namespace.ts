@@ -9,6 +9,7 @@ import type { Option } from "../core/option.ts";
 import { andThen, map, match, nullable } from "../core/option.ts";
 import type { EntityReply, Kind } from "./entity.ts";
 import { EntityDO } from "./entity.ts";
+import { placeOf, spaceOf } from "../rpc.ts";
 import { one } from "./sql.ts";
 
 const DDL = [
@@ -95,7 +96,7 @@ export class NamespaceDO extends EntityDO {
     return identityRow;
   }
   protected isSelf(name: string): boolean {
-    return this.ctx.id.equals(this.ctx.exports.NamespaceDO.idFromName(name));
+    return this.ctx.id.equals(spaceOf(this.ctx.exports.NamespaceDO, placeOf(this.ctx.id)).idFromName(name));
   }
 
   create(i: CreateNamespace): Promise<EntityReply> {

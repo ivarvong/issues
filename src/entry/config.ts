@@ -17,7 +17,8 @@ import * as P from "../core/pool.ts";
 import type { Revocations } from "../core/token.ts";
 import type { Touched } from "../core/types.ts";
 import { poolRecordOf } from "../do/account-config.ts";
-import { bounded, call, within } from "../rpc.ts";
+import type { Place } from "../core/token.ts";
+import { bounded, call, placeFrom, placeQuery, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 
 const POOL_VERSION = "max-age=31536000, immutable";
@@ -34,11 +35,11 @@ const reply = (status: number, body: unknown, cache: string, tag: string, touche
 const unavailable = (): Response => new Response("{}", { status: 503, headers: { "cache-control": "no-store" } });
 
 type Ctx = ExecutionContext;
-const config = (ctx: Ctx, acc: names.Acc) => ctx.exports.AccountConfigDO.getByName(names.accountName(acc), within(P.LIMITS.rpc_config_ms));
+const config = (ctx: Ctx, place: Place, acc: names.Acc) => stubOf(ctx.exports.AccountConfigDO, place, names.accountName(acc), P.LIMITS.rpc_config_ms);
 
-const servePool = async (ctx: Ctx, pool: string, version: Option<number>): Promise<Response> => {
+const servePool = async (ctx: Ctx, place: Place, pool: string, version: Option<number>): Promise<Response> => {
   const acc = names.poolAcc(pool);
-  const answer = acc.t === "some" ? await call("config.source", () => config(ctx, acc.value).getPool({ pool }), P.LIMITS.rpc_config_ms) : none;
+  const answer = acc.t === "some" ? await call("config.source", () => config(ctx, place, acc.value).getPool({ pool }), P.LIMITS.rpc_config_ms) : none;
   return match(answer, {
     none: unavailable,
     some: (a) =>
@@ -50,11 +51,11 @@ const servePool = async (ctx: Ctx, pool: string, version: Option<number>): Promi
   });
 };
 
-const serveNamespace = async (ctx: Ctx, acc: Option<names.Acc>, ns: Option<names.Ns>): Promise<Response> => {
+const serveNamespace = async (ctx: Ctx, place: Place, acc: Option<names.Acc>, ns: Option<names.Ns>): Promise<Response> => {
   const name = andThen(acc, (a) => map(ns, (n) => names.nsName(a, n)));
   const answer =
     name.t === "some"
-      ? await call("config.source", () => ctx.exports.NamespaceDO.getByName(name.value, within(P.LIMITS.rpc_entity_ms)).get(), P.LIMITS.rpc_entity_ms)
+      ? await call("config.source", () => stubOf(ctx.exports.NamespaceDO, place, name.value, P.LIMITS.rpc_entity_ms).get(), P.LIMITS.rpc_entity_ms)
       : none;
   const tag = `ns:${getOr(name, "")}`;
   return match(answer, {
@@ -66,8 +67,8 @@ const serveNamespace = async (ctx: Ctx, acc: Option<names.Acc>, ns: Option<names
   });
 };
 
-const serveRevocations = async (ctx: Ctx, acc: Option<names.Acc>): Promise<Response> => {
-  const answer = acc.t === "some" ? await call("config.source", () => config(ctx, acc.value).getRevocations(), P.LIMITS.rpc_config_ms) : none;
+const serveRevocations = async (ctx: Ctx, place: Place, acc: Option<names.Acc>): Promise<Response> => {
+  const answer = acc.t === "some" ? await call("config.source", () => config(ctx, place, acc.value).getRevocations(), P.LIMITS.rpc_config_ms) : none;
   return match(answer, {
     none: unavailable,
     some: (a) => reply(200, { revoked_before: a.revoked_before, revoked: a.revoked }, REVOCATIONS, `revocations:${getOr<string>(acc, "")}`, a.touched),
@@ -76,17 +77,19 @@ const serveRevocations = async (ctx: Ctx, acc: Option<names.Acc>): Promise<Respo
 
 export class ConfigEntry extends WorkerEntrypoint {
   override async fetch(request: Request): Promise<Response> {
-    const parts = new URL(request.url).pathname.split("/").slice(1).map(decodeURIComponent);
+    const url = new URL(request.url);
+    const place = placeFrom(url);
+    const parts = url.pathname.split("/").slice(1).map(decodeURIComponent);
     const at = (i: number): string => getOr(head(parts.slice(i)), "");
     const route = `${request.method} ${at(0)} ${parts.length}`;
     annotate("config.read", { route });
     switch (route) {
       case "GET pool 3":
-        return servePool(this.ctx, at(1), intOf(at(2)));
+        return servePool(this.ctx, place, at(1), intOf(at(2)));
       case "GET ns 3":
-        return serveNamespace(this.ctx, names.acc(at(1)), names.ns(at(2)));
+        return serveNamespace(this.ctx, place, names.acc(at(1)), names.ns(at(2)));
       case "GET revocations 2":
-        return serveRevocations(this.ctx, names.acc(at(1)));
+        return serveRevocations(this.ctx, place, names.acc(at(1)));
       default:
         return new Response("{}", { status: 404, headers: { "cache-control": "no-store" } });
     }
@@ -103,8 +106,8 @@ const touchOf: Decoder<Touched> = (u) =>
 // A response served from cache touched nothing: its recorded touches belong to the request that filled it.
 const CACHED = ["HIT", "STALE", "UPDATING"];
 
-const read = async <T>(ctx: Ctx, path: string, d: Decoder<T>): Promise<Option<Fetched<T>>> => {
-  const res = await call("config", () => ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal${path}`)), P.LIMITS.rpc_config_ms);
+const read = async <T>(ctx: Ctx, place: Place, path: string, d: Decoder<T>): Promise<Option<Fetched<T>>> => {
+  const res = await call("config", () => ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal${path}${placeQuery(place)}`)), P.LIMITS.rpc_config_ms);
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.rpc_config_ms) : none;
   return res.t === "some" && text.t === "some" && res.value.status !== 503
     ? some({
@@ -118,6 +121,8 @@ const read = async <T>(ctx: Ctx, path: string, d: Decoder<T>): Promise<Option<Fe
 };
 
 const seg = encodeURIComponent;
+// What this isolate remembers is remembered per jurisdiction: the same name elsewhere is another thing.
+const inPlace = (place: Place, key: string): string => `${place.jur}|${key}`;
 // `source`: where the value came from. memory: this isolate's copy, within the staleness bound. config: read
 // now (through the edge cache). stale: config was unreadable and an older copy was used. default: nothing held.
 export type Source = "memory" | "config" | "stale" | "default";
@@ -132,25 +137,25 @@ const newest = (a: Option<P.PoolRecord>, b: Option<P.PoolRecord>): Option<P.Pool
 // The version echo, for writers: a shard said the pool is at `version`. If this isolate holds less, read that
 // version (its own cache key, so a stale entry for the unversioned path cannot answer).
 // Answers whether it learned a newer record.
-export const followPool = async (ctx: Ctx, pool: string, version: number, now: number): Promise<boolean> => {
-  const held = getOr(map(pools.get(pool, now), (h) => h.value.version), 0);
-  const newer = version > held ? await readPoolVersion(ctx, pool, version, now) : none;
+export const followPool = async (ctx: Ctx, place: Place, pool: string, version: number, now: number): Promise<boolean> => {
+  const held = getOr(map(pools.get(inPlace(place, pool), now), (h) => h.value.version), 0);
+  const newer = version > held ? await readPoolVersion(ctx, place, pool, version, now) : none;
   return newer.t === "some";
 };
-export const readPool = (_ctx: Ctx, pool: string, now: number): Promise<Read<P.PoolRecord>> => {
+export const readPool = (_ctx: Ctx, place: Place, pool: string, now: number): Promise<Read<P.PoolRecord>> => {
   // No read (#5). A pool that never grew has the default record, and a pool that grew says so: every shard
   // echoes the pool's version on every answer, and followPool reads that version. So this isolate holds
   // either what an echo taught it or the default, which is the oldest record and safe for the same reason
   // any stale record is: writers may use it, and listers are corrected by the echo.
-  const held = map(pools.get(pool, now), (h) => h.value);
-  map(held, (record) => pools.set(pool, record, now)); // keep what is in use from ageing out
+  const held = map(pools.get(inPlace(place, pool), now), (h) => h.value);
+  map(held, (record) => pools.set(inPlace(place, pool), record, now)); // keep what is in use from ageing out
   return Promise.resolve({ value: getOr(held, P.defaultRecord(pool)), touched: [], source: held.t === "some" ? "memory" : "default", age_ms: 0 });
 };
 
-export const readPoolVersion = async (ctx: Ctx, pool: string, version: number, now: number): Promise<Option<Read<P.PoolRecord>>> => {
-  const fetched = await read(ctx, `/pool/${seg(pool)}/${version}`, poolRecordOf);
+export const readPoolVersion = async (ctx: Ctx, place: Place, pool: string, version: number, now: number): Promise<Option<Read<P.PoolRecord>>> => {
+  const fetched = await read(ctx, place, `/pool/${seg(pool)}/${version}`, poolRecordOf);
   const value = andThen(fetched, (f) => f.value);
-  map(newest(value, map(pools.get(pool, now), (h) => h.value)), (record) => pools.set(pool, record, now));
+  map(newest(value, map(pools.get(inPlace(place, pool), now), (h) => h.value)), (record) => pools.set(inPlace(place, pool), record, now));
   return map(value, (record) => ({ value: record, touched: getOr(map(fetched, (f) => f.touched), []), source: "config", age_ms: 0 }));
 };
 
@@ -169,11 +174,11 @@ const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>):
 });
 const namespaces = memo<NsView>(10_000);
 const nsRecord = object({ exists: bool, archived: bool, list_max_age: int });
-export const readNamespace = async (ctx: Ctx, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsView>> => {
-  const key = names.nsName(acc, ns);
+export const readNamespace = async (ctx: Ctx, place: Place, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsView>> => {
+  const key = inPlace(place, names.nsName(acc, ns));
   const held = namespaces.get(key, now);
   const recent = held.t === "some" && held.value.age_ms <= STALE_MS ? some(held.value.value) : none;
-  const fetched = recent.t === "some" ? none : await read(ctx, `/ns/${seg(acc)}/${seg(ns)}`, nsRecord);
+  const fetched = recent.t === "some" ? none : await read(ctx, place, `/ns/${seg(acc)}/${seg(ns)}`, nsRecord);
   const view = andThen(fetched, (f) =>
     map(f.value, (r): NsView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", list_max_age: r.list_max_age })),
   );
@@ -184,17 +189,18 @@ export const readNamespace = async (ctx: Ctx, acc: names.Acc, ns: names.Ns, now:
     ...sourceOf(recent.t === "some", view.t === "some", held),
   };
 };
-export const noteNamespace = (acc: names.Acc, ns: names.Ns, view: NsView, now: number): void => namespaces.set(names.nsName(acc, ns), view, now);
+export const noteNamespace = (place: Place, acc: names.Acc, ns: names.Ns, view: NsView, now: number): void =>
+  namespaces.set(inPlace(place, names.nsName(acc, ns)), view, now);
 
 // Revocation record. none: unreadable and no copy under an hour old, so the caller answers 503.
 const revocations = memo<Revocations>(10_000);
 const revocationRecord: Decoder<Revocations> = object({ revoked_before: int, revoked: array(str) });
-export const readRevocations = async (ctx: Ctx, acc: names.Acc, now: number): Promise<Option<Read<Revocations>>> => {
-  const held = revocations.get(acc, now);
+export const readRevocations = async (ctx: Ctx, place: Place, acc: names.Acc, now: number): Promise<Option<Read<Revocations>>> => {
+  const held = revocations.get(inPlace(place, acc), now);
   const recent = fresh(held, STALE_MS);
-  const fetched = recent.t === "some" ? none : await read(ctx, `/revocations/${seg(acc)}`, revocationRecord);
+  const fetched = recent.t === "some" ? none : await read(ctx, place, `/revocations/${seg(acc)}`, revocationRecord);
   const value = andThen(fetched, (f) => f.value);
-  map(value, (r) => revocations.set(acc, r, now));
+  map(value, (r) => revocations.set(inPlace(place, acc), r, now));
   const checked = map(recent.t === "some" ? recent : value.t === "some" ? value : fresh(held, 3_600_000), (r): Read<Revocations> => ({
     value: r,
     touched: getOr(map(fetched, (f) => f.touched), []),
@@ -207,4 +213,4 @@ export const readRevocations = async (ctx: Ctx, acc: names.Acc, now: number): Pr
   }));
   return checked;
 };
-export const noteRevocations = (acc: names.Acc, r: Revocations, now: number): void => revocations.set(acc, r, now);
+export const noteRevocations = (place: Place, acc: names.Acc, r: Revocations, now: number): void => revocations.set(inPlace(place, acc), r, now);

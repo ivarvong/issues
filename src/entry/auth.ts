@@ -5,7 +5,7 @@ import { memo, fresh } from "../cache.ts";
 import { binaryOf, b64url, bytesOf, hexOf, object, str, unb64url } from "../core/decode.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, map, match, none, some } from "../core/option.ts";
+import { andThen, getOr, map, match, none, some } from "../core/option.ts";
 import * as T from "../core/token.ts";
 import type { Touched } from "../core/types.ts";
 import { readRevocations } from "./config.ts";
@@ -70,7 +70,7 @@ export const authenticate = async (ctx: ExecutionContext, env: Cloudflare.Env, h
   const magic = token.t === "some" && isMagic(env, hash);
   const claims = token.t === "some" && !magic ? await claimsOf(env, token.value, hash, now) : none;
   const acc = andThen(claims, (c) => names.acc(c.acc));
-  const revocations = acc.t === "some" ? await readRevocations(ctx, acc.value, now) : none;
+  const revocations = acc.t === "some" ? await readRevocations(ctx, getOr(map(claims, (c): T.Place => ({ jur: c.jur, loc: c.loc })), T.ANYWHERE), acc.value, now) : none;
   const denied = (status: 401 | 503, code: string): Authn => ({ t: "denied", status, code, touched: [] });
   return magic
     ? { t: "ok", principal: { t: "magic" }, touched: [] }

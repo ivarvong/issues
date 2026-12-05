@@ -5,6 +5,7 @@ import { array, int, json, object, str } from "../../src/core/decode.ts";
 import { getOr, map, none, some } from "../../src/core/option.ts";
 import { call, errorCode, get, header, idem, mint, narrow, read, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
+import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
 const issue = object({ key: str, title: str, body: str, state: str, revision: int, comment_count: int });
 
@@ -360,4 +361,35 @@ test("the body survives writes that do not touch it, and an eviction", async () 
   await send(w.token, "PATCH", at, { body: "second" }, idem("p2"));
   await evictAllDurableObjects();
   expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: "second", revision: 4 });
+});
+
+// ---- jurisdiction and location hint ----
+
+// The local runtime does not implement jurisdictions ("not implemented in workerd"), so what a jurisdiction
+// does to objects is checked in production by bin/smoke.ts. Here: the location hint end to end, and
+// everything about a place that is decided before an object is reached.
+test("a place is set at mint, shown on the token, inherited, and cannot be changed by a minted token", async () => {
+  const minted = object({ token: str, location_hint: str });
+  const unset = { token: "", location_hint: "" };
+  const ask = { acc: "placed", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600 };
+  const hinted = getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, location_hint: "weur" }), minted), unset);
+  expect(hinted.location_hint).toBe("weur");
+  const ns = "/v1/namespaces/home";
+  expect((await call(hinted.token, "PUT", ns, none, idem("n"))).status).toBe(201);
+  const made = await send(hinted.token, "PUT", `${ns}/issues/a`, { title: "a", labels: ["bug"] }, idem("a"));
+  expect([made.status, header(made, "x-indexed")]).toEqual([201, "true"]);
+  const keys = object({ items: array(object({ key: str })) });
+  expect(getOr(map(read(await get(hinted.token, `${ns}/issues?labels=bug`), keys), (b) => b.items.map((i) => i.key)), [])).toEqual(["a"]);
+  // a hint is not part of an object's address: the same account without it sees the same data
+  expect((await get(await mint("placed"), `${ns}/issues/a`)).status).toBe(200);
+  // inherited; may be repeated; may not be changed
+  const child = getOr(read(await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, location_hint: "weur" }), minted), unset);
+  expect([child.location_hint, (await get(child.token, `${ns}/issues/a`)).status]).toEqual(["weur", 200]);
+  expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, location_hint: "apac" })).status).toBe(403);
+  expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", act: ["read"], ttl_seconds: 60, jurisdiction: "eu" })).status).toBe(403);
+  // a jurisdiction is accepted at mint and shown; an unknown one is refused by name
+  const eu = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, jurisdiction: "eu" });
+  expect([eu.status, JSON.stringify(eu.body).includes('"jurisdiction":"eu"')]).toEqual([201, true]);
+  const bad = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, jurisdiction: "mars" });
+  expect([bad.status, JSON.stringify(bad.body).includes("eu, us, fedramp")]).toEqual([400, true]);
 });

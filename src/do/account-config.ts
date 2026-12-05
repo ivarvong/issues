@@ -10,7 +10,7 @@ import { andThen, getOr, map, none, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import type { Revocations } from "../core/token.ts";
 import type { Outcome, Touch, Touched } from "../core/types.ts";
-import { call, limitsOf, within } from "../rpc.ts";
+import { call, limitsOf, placeOf, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
@@ -73,7 +73,7 @@ export class AccountConfigDO extends DurableObject {
     const calls = st.effects.flatMap((e) => (e.t === "set_pool" ? [e] : []));
     const answers = await Promise.all(
       calls.map(async (c) => {
-        const stub = this.ctx.exports.IndexShard.getByName(c.shard, within(P.LIMITS.rpc_shard_write_ms));
+        const stub = stubOf(this.ctx.exports.IndexShard, placeOf(this.ctx.id), c.shard, P.LIMITS.rpc_shard_write_ms);
         const answer = await call("shard.pool", () => stub.setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable }), P.LIMITS.rpc_shard_write_ms);
         return { call: c, acked: answer.t === "some" };
       }),
@@ -98,7 +98,7 @@ export class AccountConfigDO extends DurableObject {
   private async step(pool: string, m: P.ConfigMsg): Promise<PoolReply> {
     const before = this.stored(pool);
     const run = await this.drive(pool, P.poolStep(pool, before, m, limitsOf(this.env)), [this.self()]);
-    annotate("config.transition", { method: m.t, outcome: "ok", "pool.version": run.record.version, "pool.k": run.record.listable.length, growth: run.record.growth.t });
+    annotate("config.transition", { method: m.t, jurisdiction: placeOf(this.ctx.id).jur, outcome: "ok", "pool.version": run.record.version, "pool.k": run.record.listable.length, growth: run.record.growth.t });
     return { outcome: "ok", record: run.record, touched: run.touched };
   }
 
@@ -148,7 +148,7 @@ export class AccountConfigDO extends DurableObject {
           return false;
       }
     });
-    annotate("config.transition", { method: "revoke", outcome: full ? "full" : "ok" });
+    annotate("config.transition", { method: "revoke", jurisdiction: placeOf(this.ctx.id).jur, outcome: full ? "full" : "ok" });
     return { ...this.getRevocations(), full };
   }
 

@@ -5,9 +5,11 @@
 // Every RPC takes ONE plain-data argument and returns plain data, and changes to either are additive.
 import { json, num, record } from "./core/decode.ts";
 import type { Option } from "./core/option.ts";
-import { andThen, getOr, none, some } from "./core/option.ts";
+import { andThen, getOr, none, option, some } from "./core/option.ts";
+import { JURISDICTIONS, LOCATIONS } from "./core/token.ts";
 import { LIMITS } from "./core/pool.ts";
 import type { Limits } from "./core/pool.ts";
+import type { Place } from "./core/token.ts";
 import { annotate } from "./telemetry.ts";
 
 // none: the call failed or outlived its bound. Either way the outcome is unknown.
@@ -57,6 +59,28 @@ export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number
 // Stub options: the runtime may retry a retryable method, but starts no retry after our bound has passed.
 export const within = (ms: number): DurableObjectNamespaceGetDurableObjectOptions => ({
   retry: { maxRetries: 2, timeoutMs: Math.min(60_000, Math.max(500, ms)) },
+});
+
+// ---- addressing --------------------------------------------------------------------------------------
+// The one way to reach an object. An account's objects all live in its jurisdiction, so the jurisdiction is
+// part of every address: the same name in another jurisdiction is another object. The location hint counts
+// only the first time an object is reached, which is when it is created.
+type Class = Rpc.DurableObjectBranded;
+export const spaceOf = <T extends Class>(ns: DurableObjectNamespace<T>, place: Place): DurableObjectNamespace<T> => (place.jur === "" ? ns : ns.jurisdiction(place.jur));
+export const stubOf = <T extends Class>(ns: DurableObjectNamespace<T>, place: Place, name: string, ms: number): DurableObjectStub<T> =>
+  spaceOf(ns, place).getByName(name, { ...within(ms), ...(place.loc === "" ? {} : { locationHint: place.loc }) });
+// An object's own place: the jurisdiction of its id. Every object it calls is in the same one. It passes no
+// hint: an object it creates is placed near itself.
+export const placeOf = (id: DurableObjectId): Place => {
+  const jur = JURISDICTIONS.find((j) => j === id.jurisdiction);
+  return { jur: getOr(option(jur), ""), loc: "" };
+};
+
+// A place as it travels in an internal URL (the cached config and list entrypoints): part of the cache key.
+export const placeQuery = (place: Place): string => `?jur=${place.jur}&loc=${place.loc}`;
+export const placeFrom = (url: URL): Place => ({
+  jur: getOr(option(JURISDICTIONS.find((j) => j === url.searchParams.get("jur"))), ""),
+  loc: getOr(option(LOCATIONS.find((l) => l === url.searchParams.get("loc"))), ""),
 });
 
 // Test builds may shrink limits (a row cap of 3 is easier to reach than 1,000,000).

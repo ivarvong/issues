@@ -30,8 +30,10 @@ export const touchCounts = (touched: Touched): Attrs => {
 };
 
 // One line per transition: class, message type, outcome, the effects the core returned.
-export const transition = (cls: string, message: string, outcome: string, effects: readonly string[], entity: Entity): void =>
+// `jurisdiction`: read from the object's own id, so it is where the object is, not where it was asked to be.
+export const transition = (cls: string, message: string, outcome: string, effects: readonly string[], entity: Entity, jurisdiction: string): void =>
   annotate(`${cls}.transition`, {
+    jurisdiction,
     method: message,
     outcome,
     effects: effects.join(","),

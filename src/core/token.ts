@@ -3,21 +3,35 @@
 //
 //   iss_v2.{kid}.{claims}.{mac}    mac = HMAC-SHA256 over "iss_v2.{kid}.{claims}"
 
-import { array, b64url, int, json, object, oneOf, str, unb64url } from "./decode.ts";
+import { array, b64url, int, json, maybe, object, oneOf, str, unb64url } from "./decode.ts";
 import type { Decoder } from "./decode.ts";
 import * as names from "./names.ts";
 import type { Option } from "./option.ts";
-import { andThen, isSome, map, none, some } from "./option.ts";
+import { andThen, getOr, isSome, map, none, some } from "./option.ts";
 import type { Result } from "./types.ts";
 import { err, ok } from "./types.ts";
 
 export const ACTIONS = ["read", "write", "admin", "mint"] as const;
 export type Action = (typeof ACTIONS)[number];
 
+// Where an account's Durable Objects live. Fixed when an operator mints for the account and inherited by
+// every token minted from that one. "" means not set.
+//   jur: a jurisdiction. Every object of the account is created in it and never leaves it. The same account
+//        name in another jurisdiction is a different, separate account.
+//   loc: a location hint, used when an object is first created. Best effort.
+export const JURISDICTIONS = ["eu", "us", "fedramp"] as const;
+export const LOCATIONS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"] as const;
+export type Jurisdiction = (typeof JURISDICTIONS)[number] | "";
+export type Location = (typeof LOCATIONS)[number] | "";
+export type Place = Readonly<{ jur: Jurisdiction; loc: Location }>;
+export const ANYWHERE: Place = { jur: "", loc: "" };
+
 export type Claims = Readonly<{
   tid: string; // token id, a v4 UUID
   anc: readonly string[]; // the ids of the tokens it descends from, oldest first: revoking any of them revokes it
   acc: string;
+  jur: Jurisdiction;
+  loc: Location;
   scope: string; // "*", "{ns}" or "{ns}/{key}", normalized
   act: readonly Action[];
   iat: number; // seconds
@@ -38,7 +52,19 @@ const validScope = (scope: string): boolean => {
   );
 };
 
-const claimsShape: Decoder<Claims> = object({ tid: str, anc: array(str), acc: str, scope: str, act: array(oneOf(ACTIONS)), iat: int, exp: int });
+// A token minted before places existed has neither field: it is placed nowhere in particular.
+const orUnset = <T extends string>(d: Decoder<T>): Decoder<T | ""> => (u) => (u === "" ? some("") : map(maybe(d)(u), (o) => getOr<T | "">(o, "")));
+const claimsShape: Decoder<Claims> = object({
+  tid: str,
+  anc: array(str),
+  acc: str,
+  jur: orUnset(oneOf(JURISDICTIONS)),
+  loc: orUnset(oneOf(LOCATIONS)),
+  scope: str,
+  act: array(oneOf(ACTIONS)),
+  iat: int,
+  exp: int,
+});
 
 export const decodeClaims = (u: unknown): Option<Claims> =>
   andThen(claimsShape(u), (c) =>
@@ -85,25 +111,35 @@ export const allows = (c: Claims, action: Action, path: string): boolean => c.ac
 
 // A magic token is one of a fixed list of admin tokens: it may mint any token for any account.
 export type Minter = Readonly<{ t: "magic" }> | Readonly<{ t: "token"; claims: Claims }>;
-export type MintRequest = Readonly<{ acc: Option<string>; scope: string; act: readonly Action[]; ttl_seconds: number }>;
+// `jurisdiction` and `location_hint`: only an operator sets them. A token may repeat its own; it cannot change them.
+export type MintRequest = Readonly<{
+  acc: Option<string>;
+  scope: string;
+  act: readonly Action[];
+  ttl_seconds: number;
+  jurisdiction: Option<Jurisdiction>;
+  location_hint: Option<Location>;
+}>;
 export type MintError = "invalid" | "forbidden";
 export type MintEnv = Readonly<{ now_s: number; tid: string }>;
 
-const drafted = (acc: string, anc: readonly string[], r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
-  const claims: Claims = { tid: env.tid, anc, acc, scope: r.scope, act: r.act, iat: env.now_s, exp: env.now_s + r.ttl_seconds };
+const drafted = (acc: string, place: Place, anc: readonly string[], r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
+  const claims: Claims = { tid: env.tid, anc, acc, jur: place.jur, loc: place.loc, scope: r.scope, act: r.act, iat: env.now_s, exp: env.now_s + r.ttl_seconds };
   return isSome(decodeClaims(claims)) && r.act.length > 0 ? ok(claims) : err("invalid");
 };
 
 export const mint = (minter: Minter, r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
   switch (minter.t) {
     case "magic":
-      return r.acc.t === "some" ? drafted(r.acc.value, [], r, env) : err("invalid");
+      return r.acc.t === "some" ? drafted(r.acc.value, { jur: getOr(r.jurisdiction, ""), loc: getOr(r.location_hint, "") }, [], r, env) : err("invalid");
     case "token": {
       const m = minter.claims;
-      const draft = drafted(m.acc, [...m.anc, m.tid], r, env);
+      const draft = drafted(m.acc, { jur: m.jur, loc: m.loc }, [...m.anc, m.tid], r, env);
       const allowed =
         m.act.includes("mint") &&
         (r.acc.t === "none" || r.acc.value === m.acc) &&
+        getOr(r.jurisdiction, m.jur) === m.jur &&
+        getOr(r.location_hint, m.loc) === m.loc &&
         within(r.scope === "*" ? "" : r.scope, m.scope) &&
         r.act.every((a) => m.act.includes(a)) &&
         env.now_s + r.ttl_seconds <= m.exp;

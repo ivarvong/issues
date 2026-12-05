@@ -19,7 +19,7 @@ test("names: validate first, then fold; reserved and non-ASCII characters are re
   expect(names.parseShard("idx:acme/main#12")).toEqual(some({ pool: "idx:acme/main", n: 12 }));
 });
 
-const claims: T.Claims = { tid: "t", anc: [], acc: "acme", scope: "main", act: ["read", "write", "mint"], iat: 100, exp: 1000 };
+const claims: T.Claims = { tid: "t", anc: [], acc: "acme", jur: "", loc: "", scope: "main", act: ["read", "write", "mint"], iat: 100, exp: 1000 };
 
 test("tokens: scope levels and actions", () => {
   expect(T.allows(claims, "read", "main")).toBe(true);
@@ -49,15 +49,15 @@ test("tokens: a token cannot mint wider scope, more actions, a later expiry or a
   const minter: T.Minter = { t: "token", claims };
   const env = { now_s: 200, tid: "new" };
   const ask = (over: Partial<T.MintRequest>): string =>
-    T.mint(minter, { acc: none, scope: "main/k1", act: ["read"], ttl_seconds: 100, ...over }, env).t;
+    T.mint(minter, { acc: none, scope: "main/k1", act: ["read"], ttl_seconds: 100, jurisdiction: none, location_hint: none, ...over }, env).t;
   expect(ask({})).toBe("ok");
   expect(ask({ scope: "main" })).toBe("ok");
   expect([ask({ scope: "*" }), ask({ scope: "other" }), ask({ act: ["admin"] }), ask({ ttl_seconds: 801 }), ask({ acc: some("evil") })]).toEqual(
     Array(5).fill("err"),
   );
-  expect(T.mint({ t: "token", claims: { ...claims, act: ["read"] } }, { acc: none, scope: "main", act: ["read"], ttl_seconds: 1 }, env).t).toBe("err");
-  expect(T.mint({ t: "magic" }, { acc: some("any"), scope: "*", act: ["admin", "mint"], ttl_seconds: T.MAX_TTL_S }, env).t).toBe("ok");
-  expect(T.mint({ t: "magic" }, { acc: some("any"), scope: "*", act: ["admin"], ttl_seconds: T.MAX_TTL_S + 1 }, env).t).toBe("err");
+  expect(T.mint({ t: "token", claims: { ...claims, act: ["read"] } }, { acc: none, scope: "main", act: ["read"], ttl_seconds: 1, jurisdiction: none, location_hint: none }, env).t).toBe("err");
+  expect(T.mint({ t: "magic" }, { acc: some("any"), scope: "*", act: ["admin", "mint"], ttl_seconds: T.MAX_TTL_S, jurisdiction: none, location_hint: none }, env).t).toBe("ok");
+  expect(T.mint({ t: "magic" }, { acc: some("any"), scope: "*", act: ["admin"], ttl_seconds: T.MAX_TTL_S + 1, jurisdiction: none, location_hint: none }, env).t).toBe("err");
 });
 
 // 1,000 rows spread over 2 shards with ties in the sort value; walk every page through the real list machine.
@@ -136,4 +136,20 @@ test("index retries are bounded without a counter: waits grow with the change's 
   const wait = (age: number): number => getOr(map(E.retryAt(live(0), age), (at) => at - age - LIMITS.rpc_shard_write_ms), -1);
   expect([0, 500, 4_000, 60_000, LIMITS.retry_horizon_ms].map(wait)).toEqual([1_000, 1_000, 4_000, 60_000, LIMITS.retry_horizon_ms]);
   expect(E.retryAt(live(0), LIMITS.retry_horizon_ms + 1)).toEqual(none);
+});
+
+test("tokens: a place is set by an operator, inherited by every minted token, and never changed", () => {
+  const env = { now_s: 200, tid: "new" };
+  const ask = { acc: some("acme"), scope: "*", act: ["read", "mint"] as const, ttl_seconds: 100 };
+  const root = T.mint({ t: "magic" }, { ...ask, jurisdiction: some("eu"), location_hint: some("weur") }, env);
+  const rootClaims = root.t === "ok" ? root.value : claims;
+  expect([rootClaims.jur, rootClaims.loc]).toEqual(["eu", "weur"]);
+  const child = (jurisdiction: Option<T.Jurisdiction>, location_hint: Option<T.Location>) =>
+    T.mint({ t: "token", claims: rootClaims }, { acc: none, scope: "*", act: ["read"], ttl_seconds: 10, jurisdiction, location_hint }, { now_s: 201, tid: "c" });
+  const inherited = child(none, none);
+  expect(inherited.t === "ok" ? [inherited.value.jur, inherited.value.loc] : []).toEqual(["eu", "weur"]);
+  expect([child(some("eu"), some("weur")).t, child(some("us"), none).t, child(none, some("apac")).t, child(some(""), none).t]).toEqual(["ok", "err", "err", "err"]);
+  // a token from before places existed decodes as placed nowhere
+  expect(map(T.decodeClaims({ tid: "t", anc: [], acc: "acme", scope: "*", act: ["read"], iat: 1, exp: 2 }), (c) => [c.jur, c.loc])).toEqual(some(["", ""]));
+  expect(T.decodeClaims({ tid: "t", anc: [], acc: "acme", jur: "mars", scope: "*", act: ["read"], iat: 1, exp: 2 })).toEqual(none);
 });

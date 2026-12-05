@@ -12,7 +12,7 @@ import { LIMITS } from "../core/pool.ts";
 import type { ShardQ } from "../core/query.ts";
 import * as S from "../core/shard.ts";
 import type { Load, Outcome, Row, Touched } from "../core/types.ts";
-import { call, limitsOf, within } from "../rpc.ts";
+import { call, limitsOf, placeOf, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
@@ -179,11 +179,11 @@ export class IndexShard extends DurableObject {
       ? call(
           "config.ask",
           () => e.t === "ask_grow"
-            ? this.ctx.exports.AccountConfigDO.getByName(names.accountName(account.value), within(LIMITS.rpc_config_ms)).grow({
+            ? stubOf(this.ctx.exports.AccountConfigDO, placeOf(this.ctx.id), names.accountName(account.value), LIMITS.rpc_config_ms).grow({
                 pool: ref.value.pool,
                 seen_version: e.seen_version,
               })
-            : this.ctx.exports.AccountConfigDO.getByName(names.accountName(account.value), within(LIMITS.rpc_config_ms)).seal({
+            : stubOf(this.ctx.exports.AccountConfigDO, placeOf(this.ctx.id), names.accountName(account.value), LIMITS.rpc_config_ms).seal({
                 pool: ref.value.pool,
                 shard: name,
               }),
@@ -203,6 +203,7 @@ export class IndexShard extends DurableObject {
     const rows = this.rows();
     annotate("shard.put", {
       method: "put",
+      jurisdiction: placeOf(this.ctx.id).jur,
       outcome: st.reply.outcome,
       id: i.row.id,
       revision: i.row.revision,

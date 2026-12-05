@@ -73,5 +73,29 @@ await call(narrowToken, "GET", `${ns}/issues`, none, {}, 403);
 await call(narrowToken, "PATCH", `${ns}/issues/fix-login`, some({ title: "no" }), {}, 403);
 await call(token, "POST", "/v1/tokens", some({ scope: "*", act: ["read"], ttl_seconds: 6000 }), {}, 403);
 
+// ---- jurisdiction (only production can check it: the local runtime does not implement jurisdictions) ----
+// One account name, minted twice: once in the EU with a hint, once with no place. They must be two separate
+// accounts, and inside the EU one the issue, its shard, the pool record and the revocations must find each
+// other: created, indexed, listed by label, archived, revoked.
+const placed = (extra: Readonly<Record<string, string>>) =>
+  call(magic, "POST", "/v1/tokens", some({ acc: "smoke-resident", scope: "*", act: ["read", "write", "admin", "mint"], ttl_seconds: 600, ...extra }), {}, 201);
+const tokenIn = async (extra: Readonly<Record<string, string>>): Promise<string> => getOr(map(andThen((await placed(extra)).body, object({ token: str })), (b) => b.token), "");
+const eu = await tokenIn({ jurisdiction: "eu", location_hint: "weur" });
+const plain = await tokenIn({});
+const home = `/v1/namespaces/${run}-eu`;
+await call(eu, "PUT", home, none, { "idempotency-key": run }, 201);
+const resident = await call(eu, "PUT", `${home}/issues/resident`, some({ title: "Lives in the EU", labels: ["eu"] }), { "idempotency-key": run }, 201);
+const readEu = { "x-read-token": getOr(option(resident.headers.get("x-read-token")), "") };
+const euList = await call(eu, "GET", `${home}/issues?labels=eu`, none, readEu, 200);
+const euKeys = getOr(map(andThen(euList.body, object({ items: array(object({ key: str })) })), (b) => b.items.map((i) => i.key)), []);
+failures += euKeys.join() === "resident" ? 0 : 1;
+console.log(`     eu listed: ${euKeys.join(", ")}`);
+await call(eu, "PATCH", `${home}/issues/resident`, some({ state: "closed" }), {}, 200);
+await call(eu, "GET", `${home}/audit?shard=0`, none, {}, 200);
+await call(plain, "GET", home, none, {}, 404);
+await call(plain, "GET", `${home}/issues/resident`, none, {}, 404);
+await call(eu, "POST", "/v1/tokens", some({ scope: "*", act: ["read"], ttl_seconds: 60, jurisdiction: "us" }), {}, 403);
+await call(eu, "PATCH", home, some({ archived: true }), {}, 200);
+
 console.log(`${failures === 0 ? "PASS" : `FAILED ${failures}`} against ${base}; created=${created.status}`);
 process.exitCode = failures === 0 ? 0 : 1;

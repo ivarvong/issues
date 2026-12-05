@@ -324,11 +324,27 @@ Cache-Control: no-store
 | `scope` | required. `*` (the whole account), `{ns}` (one namespace) or `{ns}/{key}` (one issue), in lower case |
 | `act` | required. A non-empty list from `read`, `write`, `admin`, `mint` |
 | `ttl_seconds` | required. 1 to 7,776,000 (90 days). There is no default |
+| `jurisdiction` | optional, operator token only. `eu`, `us` or `fedramp`. See [Data location](#data-location) |
+| `location_hint` | optional, operator token only. `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me` |
 | `acc` | only with an operator token, where it is required: the account to mint for |
 
 - Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`.
 - The namespace or issue named by the scope need not exist yet.
 - Keep `tid` and `exp` from the response: you need both to revoke the token.
+
+### Data location
+
+An account can be pinned to a jurisdiction and given a location hint. Both are set by the operator when it mints for the account, are shown on the minted token (`jurisdiction`, `location_hint`), and are inherited by every token minted from it. A minted token may repeat them; asking for different ones is `403`.
+
+- **`jurisdiction`** is a guarantee about storage. Every issue, comment, namespace, list index and revocation of the account is stored and processed by objects inside that jurisdiction, and never moves out of it.
+- **A jurisdiction is part of the account's identity.** `acme` in `eu` and `acme` with no jurisdiction are two separate accounts that share nothing. Mint for an account with the same jurisdiction every time.
+- **`location_hint`** asks for objects to be created near a region. It is used when an object is first created, it is best effort, and three regions (`sam`, `afr`, `me`) currently place objects in a neighbouring region. It does not change which account a token addresses.
+
+What a jurisdiction does **not** cover:
+
+- Requests are received and answered at whichever edge location is nearest the caller, anywhere in the world.
+- List responses, which include titles, are held in edge caches for the namespace's list lifetime (0 seconds by default, which means revalidated on every request, but still stored).
+- Telemetry and the per-write event record leave the jurisdiction. They carry account, namespace and issue names, labels, assignee and creator, never titles, bodies or comments.
 
 ### Your first token
 
