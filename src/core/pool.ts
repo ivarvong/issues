@@ -29,7 +29,6 @@ export const LIMITS = {
   // absence from a list is most visible (the issue is not there at all), and its first put may open a shard.
   awaited_put_ms: 200,
   awaited_create_ms: 500,
-  max_shards: 256, // bounds the pool record
   // Every RPC has an explicit bound. A call that exceeds it is an unknown outcome, never a hang.
   rpc_entity_ms: 5_000,
   // An entity call not answered within this is sent once more, and the first answer wins.
@@ -129,8 +128,8 @@ const begin = (pool: string, r: PoolRecord): ConfigStep => {
   return moved({ ...r, version: r.version + 1, listable, growth: { t: "announcing", fresh, pending: listable } }, []);
 };
 
-const canGrow = (r: PoolRecord, limits: Limits): boolean =>
-  r.growth.t === "stable" && r.listable.length * 2 <= limits.max_shards;
+// A pool has no maximum size: it doubles whenever a shard asks and no growth is under way.
+const canGrow = (r: PoolRecord): boolean => r.growth.t === "stable";
 
 const onAck = (r: PoolRecord, shard: string, version: number): ConfigStep => {
   const g = r.growth;
@@ -175,20 +174,20 @@ const sealed = (r: PoolRecord, shard: string): PoolRecord => {
   }
 };
 
-export const poolStep = (pool: string, r: PoolRecord, m: ConfigMsg, limits: Limits): ConfigStep => {
+export const poolStep = (pool: string, r: PoolRecord, m: ConfigMsg): ConfigStep => {
   switch (m.t) {
     case "get":
       // Every call first resumes unfinished growth: this is what drives it to completion without an alarm.
       return { record: r, effects: announce(r) };
     case "grow":
-      return canGrow(r, limits) && r.version <= m.seen_version ? begin(pool, r) : { record: r, effects: announce(r) };
+      return canGrow(r) && r.version <= m.seen_version ? begin(pool, r) : { record: r, effects: announce(r) };
     case "ack":
       return onAck(r, m.shard, m.version);
     case "seal": {
       const next = sealed(r, m.shard);
       return !r.writable.includes(m.shard)
         ? { record: r, effects: announce(r) }
-        : next.writable.length < 2 && canGrow(next, limits)
+        : next.writable.length < 2 && canGrow(next)
           ? begin(pool, next) // rule 7: a pool is never one shard
           : moved(next, []);
     }

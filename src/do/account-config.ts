@@ -57,7 +57,6 @@ export class AccountConfigDO extends DurableObject {
   // Apply a step's effects: store version changes, send every setPool with a bound, feed the acks back.
   private async drive(pool: string, st: P.ConfigStep, touched: Touched): Promise<Run> {
     const sql = this.ctx.storage.sql;
-    const limits = limitsOf(this.env);
     this.ctx.storage.transactionSync(() =>
       st.effects.forEach((e) => {
         switch (e.t) {
@@ -83,7 +82,7 @@ export class AccountConfigDO extends DurableObject {
       .filter((a) => a.acked)
       .reduce<Readonly<{ record: P.PoolRecord; effects: readonly P.ConfigEffect[] }>>(
         (sum, a) => {
-          const next = P.poolStep(pool, sum.record, { t: "ack", shard: a.call.shard, version: a.call.pool_version }, limits);
+          const next = P.poolStep(pool, sum.record, { t: "ack", shard: a.call.shard, version: a.call.pool_version });
           return { record: next.record, effects: [...sum.effects, ...next.effects] };
         },
         // Folded onto the record as stored NOW, not as it was before the calls: another request may have
@@ -97,7 +96,7 @@ export class AccountConfigDO extends DurableObject {
 
   private async step(pool: string, m: P.ConfigMsg): Promise<PoolReply> {
     const before = this.stored(pool);
-    const run = await this.drive(pool, P.poolStep(pool, before, m, limitsOf(this.env)), [this.self()]);
+    const run = await this.drive(pool, P.poolStep(pool, before, m), [this.self()]);
     annotate("config.transition", { method: m.t, jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome: "ok", "pool.version": run.record.version, "pool.k": run.record.listable.length, growth: run.record.growth.t });
     return { outcome: "ok", record: run.record, touched: run.touched };
   }

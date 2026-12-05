@@ -230,8 +230,8 @@ const asks = (name: string, effects: readonly S.ShardEffect[]): readonly Wire[] 
 // The control plane is not where the interesting races are: a message to AccountConfigDO is applied
 // at once, and a setPool is acknowledged in the same event. What stays interleaved is WHICH shards
 // have heard of a pool version, against every put, remove and read.
-const configure = (w: World, core: Core, sc: Scenario, msg: P.ConfigMsg): World => {
-  const st = core.poolStep(POOL, w.config, msg, sc.limits);
+const configure = (w: World, core: Core, msg: P.ConfigMsg): World => {
+  const st = core.poolStep(POOL, w.config, msg);
   return {
     ...w,
     config: st.record,
@@ -245,9 +245,9 @@ const configure = (w: World, core: Core, sc: Scenario, msg: P.ConfigMsg): World 
   };
 };
 
-const settleConfig = (w: World, core: Core, sc: Scenario): World =>
+const settleConfig = (w: World, core: Core): World =>
   w.wire.reduce<World>(
-    (sum, m) => (m.t === "config" ? configure(sum, core, sc, m.msg) : sum),
+    (sum, m) => (m.t === "config" ? configure(sum, core, m.msg) : sum),
     { ...w, wire: w.wire.filter((m) => m.t !== "config") },
   );
 
@@ -297,11 +297,11 @@ const deliver = (w0: World, core: Core, sc: Scenario, i: number): World => {
           };
         }
         case "config":
-          return configure(w, core, sc, msg.msg);
+          return configure(w, core, msg.msg);
       }
     },
   });
-  return next.wire.some((m) => m.t === "config") ? settleConfig(next, core, sc) : next;
+  return next.wire.some((m) => m.t === "config") ? settleConfig(next, core) : next;
 };
 
 // ---- lists ---------------------------------------------------------------------------------------
@@ -564,7 +564,7 @@ export const initialWorld = (sc: Scenario): World => {
     case "fresh":
       return fresh;
     case "grown":
-      return drain(configure(fresh, realCore, sc, { t: "grow", seen_version: 0 }), realCore, sc, 500);
+      return drain(configure(fresh, realCore, { t: "grow", seen_version: 0 }), realCore, sc, 500);
   }
 };
 

@@ -1,7 +1,7 @@
 import { LIMITS } from "../../src/core/pool.ts";
 import type { Scenario } from "./world.ts";
 
-const roomy = { ...LIMITS, max_shards: 4 };
+const roomy = LIMITS;
 
 // One issue, every fault: lost calls, lost answers, a crash, a retried create, a rival create.
 export const sync: Scenario = {
