@@ -31,7 +31,7 @@ export const growth: Scenario = {
       { t: "create", id: "b", token: "t2" },
     ],
   ],
-  limits: { ...roomy, row_cap: 2, growth_fraction: 0.5 },
+  limits: { ...roomy, byte_cap: 2, growth_fraction: 0.5 },
   budget: { lose: 1, crash: 0, lists: 0 },
   op_views: ["current"],
   list_views: ["default"],

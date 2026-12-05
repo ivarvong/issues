@@ -34,7 +34,7 @@ export type Row = Readonly<{
   labels: readonly string[];
 }>;
 
-export type Load = Readonly<{ writes_per_s: number; rows: number }>;
+export type Load = Readonly<{ writes_per_s: number; bytes: number }>;
 
 export type Result<T, E> = Readonly<{ t: "ok"; value: T }> | Readonly<{ t: "err"; error: E }>;
 export const ok = <T>(value: T): Result<T, never> => ({ t: "ok", value });

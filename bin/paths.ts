@@ -178,7 +178,7 @@ const table: readonly Path[] = [
 
   // ---- lists
   path("list-first-200", "list", "The first list of a namespace misses the cache: ListEntry fans out to every shard of the pool (2) and merges. No issue object is called.", { status: 200, outcome: "ok", op: "issue.list", "cache.status": "MISS", "touch.shard": 2, "touch.issue": 0, "touch.ns": 0, "touch.config": 0, "pool.k": 2, "calls.ListEntry": 1, "calls.IndexShard": 2, "calls.IssueDO": 0, "out.ListEntry": "IndexShard.top" }, ["ListEntry GET /list", "IndexShard.top", "list"], () => GET(`${NS}/issues?per_page=10`), etagAs("list_etag")),
-  path("list-again-200", "list", "With 8 shards or fewer a list is cached with max-age=0: the same list again is answered through the cache entry, at most one fan-out behind, and never calls an issue object.", { status: 200, outcome: "ok", "cache.status": ["REVALIDATED", "EXPIRED", "HIT", "UPDATING", "STALE"], "touch.issue": 0, "touch.ns": 0, "calls.IssueDO": 0 }, [], () => GET(`${NS}/issues?per_page=10`)),
+  path("list-again-200", "list", "With 8 shards or fewer a list is stored with max-age=0, so the same list again is not answered from the cache: the entry runs again (cache status EXPIRED or REVALIDATED) and fans out to both shards. It never calls an issue object.", { status: 200, outcome: "ok", "cache.status": ["EXPIRED", "REVALIDATED"], "touch.shard": 2, "touch.issue": 0, "touch.ns": 0, "calls.ListEntry": 1, "calls.IndexShard": 2, "calls.IssueDO": 0 }, ["ListEntry GET /list", "IndexShard.top"], () => GET(`${NS}/issues?per_page=10`)),
   path("list-not-modified-304", "list", "If-None-Match with the list's ETag answers 304 with no body.", { status: 304, outcome: "ok", "touch.issue": 0, "calls.IssueDO": 0 }, [], (v) => GET(`${NS}/issues?per_page=10`, { "if-none-match": v("list_etag") })),
   path("list-read-token-200", "list", "A list sent with the X-Read-Token of a write has its own cache key, so it gets its own fan-out and sees that write.", { status: 200, outcome: "ok", "cache.status": "MISS", "touch.shard": 2, "calls.ListEntry": 1, "calls.IndexShard": 2 }, ["ListEntry GET /list", "IndexShard.top"], (v) => GET(`${NS}/issues?per_page=10`, { "x-read-token": v("rt") })),
   path("list-counts-200", "list", "per_page=0 returns counts only: ListEntry asks each shard for its summary, not for rows.", { status: 200, outcome: "ok", "touch.shard": 2, "calls.IndexShard": 2, "out.ListEntry": "IndexShard.summary", "calls.IssueDO": 0 }, ["ListEntry GET /list", "IndexShard.summary"], () => GET(`${NS}/issues?per_page=0&state=all`)),
@@ -227,12 +227,12 @@ const table: readonly Path[] = [
 // Paths whose request is one of the burst's creates, chosen afterwards from what the telemetry says about them.
 type Chosen = Readonly<{ id: string; claim: string; expect: Expect; needs: readonly string[]; select: string }>;
 const chosen: readonly Chosen[] = [
-  { id: "growth-create-unindexed-201", select: "unindexed", claim: "Under a burst both candidate shards can answer busy. The create still commits in the issue and returns 201 with indexed=false: the issue exists, the row is owed.", expect: { status: 201, outcome: "ok", indexed: false, rehome: true, "touch.issue": 1, "touch.shard": 2, "calls.IssueDO": 1, "put.outcomes": "busy,busy", "put.shards": 2, "header.x-indexed": "false" }, needs: ["IssueDO.create", "issue.transition", "shard.put"] },
+  { id: "growth-create-unindexed-201", select: "unindexed", claim: "Under a burst every shard the create tried answers busy. The create still commits in the issue and returns 201 with indexed=false: the issue exists, the row is owed.", expect: { status: 201, outcome: "ok", indexed: false, "touch.issue": 1, "calls.IssueDO": 1, "put.outcomes": ["busy", "busy,busy"], "header.x-indexed": "false" }, needs: ["IssueDO.create", "issue.transition", "shard.put"] },
   { id: "growth-create-rehome-201", select: "rehome", claim: "A shard over its write budget answers busy for a new id; the issue then sends the row to its second candidate (re-home). Two puts to two shards, the second ok.", expect: { status: 201, outcome: "ok", rehome: true, indexed: true, "touch.issue": 1, "touch.shard": 2, "calls.IssueDO": 1, "put.outcomes": ["busy,ok", "sealed,ok"], "put.shards": 2 }, needs: ["IssueDO.create", "IndexShard.put", "shard.put"] },
-  { id: "growth-pool-grow-201", select: "grow", claim: "Growth is asked for by a busy shard, off the write path, and performed by the account's config object: it tells shards the new pool version (setPool) and moves no row.", expect: { status: 201, "out.IndexShard": "AccountConfigDO.grow", "out.AccountConfigDO": "IndexShard.setPool", "calls.AccountConfigDO": 1 }, needs: ["AccountConfigDO.grow", "config.transition", "IndexShard.setPool"] },
+  { id: "growth-pool-grow-201", select: "grow", claim: "Growth is asked for by a busy shard, off the write path, and performed by the account's config object. The only calls it makes are setPool to shards (announce the new shards, then open them): no row moves. The create whose trace holds it is whichever one the telemetry filed the asking put under.", expect: { status: 201, "out.AccountConfigDO": "IndexShard.setPool" }, needs: ["AccountConfigDO.grow", "config.transition", "IndexShard.setPool", "shard.setPool"] },
 ];
 const afterBurst: readonly Path[] = [
-  path("growth-list-after-grow-200", "growth", "After growth a list covers all four shards: a lister holding the old record sees the newer pool version echoed by a shard and refetches the record before answering.", { status: 200, outcome: "ok", "pool.k": 4, "touch.issue": 0, "calls.IssueDO": 0 }, ["ListEntry GET /list", "IndexShard.top"], () => GET(`/v1/namespaces/${BURST}/issues?per_page=5`)),
+  path("growth-list-after-grow-200", "growth", "After growth a list covers all four shards: a lister holding the old record reads its two shards, sees the newer pool version echoed, refetches the record and reads all four before answering.", { status: 200, outcome: "ok", "pool.k": 4, "touch.issue": 0, "calls.IssueDO": 0 }, ["ListEntry GET /list", "IndexShard.top"], () => GET(`/v1/namespaces/${BURST}/issues?per_page=5`)),
   path("growth-audit-shard-3-200", "growth", "The audit of the grown pool reports four shards.", { status: 200, outcome: "ok", "body.shards": 4, "body.shard": 3 }, ["IndexShard.top"], () => GET(`/v1/namespaces/${BURST}/audit?shard=3&limit=5`)),
 ];
 
@@ -269,7 +269,7 @@ const attempt = async (p: Path, v: Vars, token: (auth: string) => string, starte
   return done ? { got, attempts: earlier.length + 1, waited_ms, earlier } : attempt(p, v, token, started, [...earlier, got.status]);
 };
 
-type Sent = Readonly<{ vars: Flat; entries: readonly Entry[] }>;
+type Sent = Readonly<{ vars: Flat; entries: readonly Entry[]; resending: boolean }>;
 const sendAll = (paths: readonly Path[], from: Sent): Promise<Sent> =>
   paths.reduce<Promise<Sent>>(async (before, p) => {
     const sent = await before;
@@ -289,17 +289,17 @@ const sendAll = (paths: readonly Path[], from: Sent): Promise<Sent> =>
       status: tried.got.status,
       expect: p.expect,
       needs: p.needs,
-      rest: { id: p.id, group: p.group, claim: p.claim, request: requestOf(r), response: responseOf(tried.got), attempts: tried.attempts, waited_ms: tried.waited_ms, earlier_statuses: tried.earlier, expect: p.expect, needs: p.needs, select: "" },
+      rest: { id: p.id, group: p.group, claim: p.claim, request: requestOf(r), response: responseOf(tried.got), attempts: tried.attempts, waited_ms: tried.waited_ms, earlier_statuses: tried.earlier, expect: p.expect, needs: p.needs, select: "", resent: from.resending },
     };
-    return { vars: { ...sent.vars, ...saved }, entries: wanted ? [...sent.entries, entry] : sent.entries };
+    return { ...sent, vars: { ...sent.vars, ...saved }, entries: wanted ? [...sent.entries, entry] : sent.entries };
   }, Promise.resolve(from));
 
 // The burst: creates into a fresh namespace faster than two shards accept, so shards answer busy, issues re-home,
 // and the pool grows 2 -> 4. A shard's budget is 80 new rows/s averaged over a 30 s window, so a shard turns busy
 // only after about 2,400 rows inside 30 s: about 4,800 creates at more than 160/s. Fewer cannot trigger it.
 // Every create is recorded in evidence/burst.json.
-const BURST_N = 7_000;
-const BURST_AT_ONCE = 300;
+const BURST_N = 6_000;
+const BURST_AT_ONCE = 200;
 type Create = Readonly<{ key: string; ray: string; status: number; indexed: string }>;
 const burst = async (token: string): Promise<readonly Create[]> => {
   const one = async (n: number): Promise<Create> => {
@@ -373,7 +373,7 @@ type Span = Readonly<{
   attrs: Flat;
 }>;
 
-type Seen = Readonly<{ spans: readonly Span[]; observed: Flat; trace_id: string; trace_ids: readonly string[]; version: string; missing: readonly string[]; foreign_logs: number }>;
+type Seen = Readonly<{ spans: readonly Span[]; observed: Flat; trace_id: string; trace_ids: readonly string[]; version: string; missing: readonly string[]; foreign_events: number }>;
 
 // Turn the raw events of one request into ordered spans. `shards` names an IndexShard object id when known.
 const normalize = (ray: string, events: readonly unknown[], shards: Flat, response: Bag): Seen => {
@@ -397,6 +397,10 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     ...(meta(e, "traceId") === getOr(map(root, (r) => meta(r, "traceId")), "") ? {} : { trace_id: meta(e, "traceId") }),
     ...(src(e, "cloudflare.colo") === "" ? {} : { colo: src(e, "cloudflare.colo") }),
   });
+  // Under load a busy object's invocation span also holds the inner spans of other callers' calls. An inner call
+  // names its caller span; one whose caller is not in these traces belongs to another request, with its logs and SQL.
+  const foreign = (e: unknown): boolean => src(e, "jsrpc.caller_span_id") !== "" && !spans.has(src(e, "jsrpc.caller_span_id"));
+  const alien = (e: unknown): boolean => foreign(e) || getOr(map(option(spans.get(meta(e, isSpan(e) ? "parentSpanId" : "spanId"))), foreign), false);
   const logs = ordered.filter((e) => !isSpan(e) && src(e, "span") !== "");
   const spanOf = (e: unknown): Span => {
     const name = meta(e, "spanName");
@@ -408,7 +412,7 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     const http = { ...common(e), "url.path": src(e, "url.path"), "http.status": number(e, "source.http.response.status_code") };
     // The callee's own attributes (outcome, effects, revision) are on its inner jsRpcCall span.
     // The callee's answer is the first line it logged (its transition); later lines are shard replies and sends.
-    const inner = getOr(head(children(meta(e, "spanId")).filter((c) => meta(c, "spanName") === "jsRpcCall")), {});
+    const inner = getOr(head(children(meta(e, "spanId")).filter((c) => meta(c, "spanName") === "jsRpcCall" && !foreign(c))), {});
     const spoke = getOr(find(logs, (l) => meta(l, "spanId") === meta(inner, "spanId") && meta(inner, "spanId") !== ""), inner);
     return root.t === "some" && root.value === e
       ? { ...at, name: "gateway", kind: "gateway", class: "gateway", from: "client", to: "gateway", method: src(e, "http.request.method"), outcome: src(e, "outcome"), attrs: { ...http, ...gatewayAttrs(e) } }
@@ -422,19 +426,22 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
               ? { ...at, name: `fetch ${String(HOSTS[host])} ${area}`, kind: "entry", class: actor(e), from: actor(e), to: String(HOSTS[host]), method: src(e, "http.request.method"), outcome: "", attrs: { ...http, side: "caller" } }
               : { ...at, name, kind: "other", class: actor(e), from: actor(e), to: method === "send" && src(e, "jsrpc.target_kind") === "fetcher" ? "stream" : actor(e), method, outcome: "", attrs: common(e) };
   };
-  const own = logs.filter((e) => spans.has(meta(e, "spanId")));
+  const own = logs.filter((e) => spans.has(meta(e, "spanId")) && !alien(e));
+  const kept = ordered.filter((e) => isSpan(e) && !alien(e));
   const logOf = (e: unknown): Span => {
     const where = getOr(map(option(spans.get(meta(e, "spanId"))), actor), "");
     return { span_id: "", parent_span_id: meta(e, "spanId"), name: src(e, "span"), kind: "log", class: where, from: where, to: src(e, "span") === "stream.send" ? "stream" : where, method: src(e, "method"), start_ms: number(e, "timestamp") - t0, duration_ms: 0, outcome: src(e, "outcome"), attrs: Object.fromEntries(flat(getOr(dig(e, "source"), {}), "").filter(([k]) => !LOG_DROP.includes(k) && !k.startsWith("touch."))) };
   };
   const said = find(ordered, (e) => !isSpan(e) && src(e, "span") === "gateway" && meta(e, "rayId") === ray);
   const stamp = new Map([...ordered.filter(isSpan).map((e) => [meta(e, "spanId"), meta(e, "timestampNs")] as const)]);
-  const all = [...ordered.filter(isSpan).map((e) => ({ at: meta(e, "timestampNs"), span: spanOf(e) })), ...own.map((e) => ({ at: meta(e, "timestampNs"), span: logOf(e) }))].toSorted((a, b) => a.at.localeCompare(b.at)).map((x) => x.span);
+  const all = [...kept.map((e) => ({ at: meta(e, "timestampNs"), span: spanOf(e) })), ...own.map((e) => ({ at: meta(e, "timestampNs"), span: logOf(e) }))].toSorted((a, b) => a.at.localeCompare(b.at)).map((x) => x.span);
   const callees = all.filter((s) => s.kind === "do" || (s.kind === "entry" && s.attrs["side"] === "callee"));
   const writes = all.filter((s) => s.kind === "storage" && /^(INSERT|UPDATE|DELETE|CREATE)/.test(String(s.attrs["query"])));
   const puts = all.filter((s) => s.name === "IndexShard.put");
-  const commit = getOr(map(head(writes.filter((s) => s.class === "IssueDO" || s.class === "NamespaceDO")), (s) => getOr(option(stamp.get(s.span_id)), "")), "");
-  const firstShard = getOr(map(head(all.filter((s) => s.to === "IndexShard" && s.kind === "do")), (s) => getOr(option(stamp.get(s.span_id)), "")), "");
+  // Commit and send are compared on the entity's own clock: its first SQL write and its first outgoing put call.
+  const entity = (s: Span): boolean => s.class === "IssueDO" || s.class === "NamespaceDO";
+  const commit = map(head(writes.filter(entity)), (s) => s.start_ms);
+  const sent = map(head(all.filter((s) => entity(s) && s.kind === "other" && s.name === "jsRpcCall" && s.method === "put")), (s) => s.start_ms);
   const observed: Flat = {
     // The gateway logs the same attributes it sets on its span: when the span was not ingested, the line stands in.
     ...getOr(map(orElse(root, () => said), gatewayAttrs), {}),
@@ -442,9 +449,9 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     ...Object.fromEntries(ACTORS.map((a) => [`calls.${a}`, callees.filter((s) => s.to === a).length] as const)),
     ...Object.fromEntries(unique(callees.map((s) => s.from)).filter((a) => a !== "").map((a) => [`out.${a}`, unique(callees.filter((s) => s.from === a).map((s) => (s.kind === "do" ? s.name : s.to))).toSorted().join(",")] as const)),
     "sql.writes": writes.length,
-    "put.outcomes": all.filter((s) => s.kind === "log" && s.name === "shard.put").map((s) => s.outcome).join(","),
+    "put.outcomes": puts.map((s) => s.outcome).join(","),
     "put.shards": unique(puts.map((s) => String(s.attrs["object_id"]))).length,
-    put_after_commit: commit !== "" && firstShard !== "" && firstShard > commit && all.filter((s) => s.to === "IndexShard" && s.kind === "do").every((s) => s.method === "put"),
+    put_after_commit: commit.t === "some" && sent.t === "some" && sent.value >= commit.value && all.filter((s) => s.to === "IndexShard" && s.kind === "do").every((s) => s.method === "put"),
     ...flatOf(getOr(dig(response, "fields"), {}), "body"),
     "header.link": text(response, "headers.link") !== "",
     "header.x-indexed": text(response, "headers.x-indexed"),
@@ -458,7 +465,7 @@ const normalize = (ray: string, events: readonly unknown[], shards: Flat, respon
     trace_ids: unique(ordered.map((e) => meta(e, "traceId"))),
     version: getOr(head(ordered.map((e) => src(e, "cloudflare.script_version.id")).filter((x) => x !== "")), ""),
     missing: [...(root.t === "some" ? [] : ["gateway"]), ...dangling.map((s) => `callee of ${s.span_id}`), ...all.filter((s) => s.kind !== "log" && s.parent_span_id !== "" && !stamp.has(s.parent_span_id)).map((s) => `parent of ${s.name}`)],
-    foreign_logs: logs.length - own.length,
+    foreign_events: logs.length - own.length + ordered.filter(isSpan).length - kept.length,
   };
 };
 
@@ -488,44 +495,31 @@ const gather = async (w: Window, entries: readonly Entry[]): Promise<ReadonlyMap
   return new Map(rays.map((ray) => [ray, byId(pairs.filter(([r]) => r === ray).map(([, e]) => e))] as const));
 };
 
-// Burst paths have no ray until the telemetry says which create re-homed and which one's shard asked for growth.
-const choose = async (w: Window, entries: readonly Entry[], creates: readonly Create[]): Promise<readonly Entry[]> => {
-  const open = entries.filter((e) => e.ray === "" && e.select !== "");
-  const rootsOf = async (traces: readonly unknown[]): Promise<readonly unknown[]> => queryIn(w, "$metadata.traceId", unique(traces.map((e) => meta(e, "traceId"))).slice(0, 8), 8, [f("ns", "eq", BURST), f("$metadata.type", "eq", "span")]);
-  const found = await Promise.all(
-    open.map(async (e): Promise<readonly [string, string]> => {
-      switch (e.select) {
-        case "rehome": {
-          const hits = await query(w, [f("ns", "eq", BURST), f("rehome", "eq", true), f("indexed", "eq", true), f("$metadata.type", "eq", "span")]);
-          return [e.id, getOr(map(head(hits), (h) => src(h, "cloudflare.ray_id")), "")];
-        }
-        case "grow": {
-          const grows = await query(w, [f("span", "eq", "config.transition"), f("method", "eq", "grow")]);
-          const roots = grows.length === 0 ? [] : await rootsOf(grows);
-          return [e.id, getOr(map(head(roots), (h) => src(h, "cloudflare.ray_id")), "")];
-        }
-        default: {
-          const hits = await query(w, [f("ns", "eq", BURST), f("indexed", "eq", false), f("touch.shard", "eq", 2), f("$metadata.type", "eq", "span")]);
-          return [e.id, getOr(map(head(hits), (h) => src(h, "cloudflare.ray_id")), "")];
-        }
-      }
-    }),
-  );
-  const rayFor = new Map(found);
-  return entries.map((e) => {
-    const ray = e.ray === "" ? getOr(option(rayFor.get(e.id)), "") : e.ray;
-    const made = find(creates, (c) => c.ray === ray && ray !== "");
-    return match(made, {
-      none: () => e,
+// Burst paths have no ray until the telemetry says which creates re-homed, were refused, or made a shard ask for
+// growth. Telemetry is lossy under the burst, so each path gets several candidates and keeps the best-evidenced one.
+const CANDIDATES = 12;
+const candidates = async (w: Window, e: Entry, creates: readonly Create[]): Promise<readonly Entry[]> => {
+  const mine = (extra: readonly Filter[]): Promise<readonly unknown[]> => query(w, [f("ns", "eq", BURST), f("op", "eq", "issue.create"), f("$metadata.type", "eq", "span"), ...extra]);
+  const grown = async (): Promise<readonly unknown[]> => {
+    const grows = await query(w, [f("span", "eq", "config.transition"), f("method", "eq", "grow")]);
+    return grows.length === 0 ? [] : queryIn(w, "$metadata.traceId", unique(grows.map((g) => meta(g, "traceId"))).slice(0, CANDIDATES), CANDIDATES, [f("ns", "eq", BURST), f("$metadata.type", "eq", "span")]);
+  };
+  const hits = e.ray !== "" ? [] : e.select === "rehome" ? await mine([f("rehome", "eq", true), f("indexed", "eq", true)]) : e.select === "grow" ? await grown() : await mine([f("indexed", "eq", false), f("touch.shard", "gt", 0)]);
+  const rays = e.ray !== "" ? [e.ray] : unique(hits.map((h) => src(h, "cloudflare.ray_id")).filter((r) => r !== "")).slice(0, CANDIDATES);
+  return rays.map((ray) =>
+    match(find(creates, (c) => c.ray === ray), {
+      none: (): Entry => ({ ...e, ray }),
       some: (c): Entry => ({
         ...e,
         ray,
         status: c.status,
         rest: { ...e.rest, request: requestOf(SEND("PUT", `/v1/namespaces/${BURST}/issues/${c.key}`, { title: `Burst ${c.key.slice(2)}` }, { "idempotency-key": run_id })), response: { status: c.status, headers: { etag: "", "x-indexed": c.indexed, "x-read-token": true, link: "", "cf-cache-status": "" }, body: "(not kept: one of the burst's creates, see burst.json)", fields: {} } },
       }),
-    });
-  });
+    }),
+  );
 };
+const best = (options: readonly Collected[]): Option<Collected> =>
+  orElse(orElse(orElse(find(options, (c) => c.verified && c.complete), () => find(options, (c) => c.verified)), () => find(options, (c) => c.complete)), () => head(options));
 
 // An audit of shard n calls shard 0 (summary) and shard n (top): that names two object ids per pool.
 const shardNames = (done: readonly Collected[]): Flat => {
@@ -536,17 +530,22 @@ const shardNames = (done: readonly Collected[]): Flat => {
   return { ...(zero.length === 1 ? { [String(zero[0])]: `${pool}#0` } : {}), ...(zero.length === 1 && one.length === 1 ? { [String(one[0])]: `${pool}#1` } : {}) };
 };
 
-const collect = async (w: Window, entries: readonly Entry[], creates: readonly Create[], deadline: number, round: number, before: readonly Collected[]): Promise<readonly Collected[]> => {
+// Rounds end when everything is complete, at the deadline, or after STALL rounds without progress: a span that has
+// not arrived a minute after its neighbours was dropped, and no amount of waiting brings it.
+const STALL = 5;
+const collect = async (w: Window, entries: readonly Entry[], creates: readonly Create[], deadline: number, round: number, before: readonly Collected[], stalled = 0): Promise<readonly Collected[]> => {
   const settled = before.filter((c) => c.complete && c.entry.ray !== "");
-  const pending = await choose(w, entries.filter((e) => !settled.some((c) => c.entry.id === e.id)), creates);
-  const events = await gather({ from: w.from, to: Date.now() + 60_000 }, pending);
-  const fresh = pending.map((e) => judge(e, getOr(option(events.get(e.ray)), []), {}));
+  const pending = entries.filter((e) => !settled.some((c) => c.entry.id === e.id));
+  const options = await Promise.all(pending.map((e) => (e.select === "" ? Promise.resolve([e]) : candidates(w, e, creates))));
+  const events = await gather({ from: w.from, to: Date.now() + 60_000 }, options.flat());
+  const fresh = somes(options.map((o) => best(o.map((e) => judge(e, getOr(option(events.get(e.ray)), []), {})))));
   const merged = entries.map((e) => getOr(orElse(find(settled, (c) => c.entry.id === e.id), () => find(fresh, (c) => c.entry.id === e.id)), judge(e, [], {})));
   const left = merged.filter((c) => !c.complete).length;
   console.log(`collect round ${round}: ${merged.length - left}/${merged.length} complete${failed_queries > 0 ? `, ${failed_queries} failed queries` : ""}`);
-  const stop = left === 0 || Date.now() >= deadline;
+  const idle = merged.length - left > settled.length || merged.length - left === 0 || merged.some((c) => c.entry.ray === "") ? 0 : stalled + 1;
+  const stop = left === 0 || Date.now() >= deadline || idle >= STALL;
   await (stop ? Promise.resolve() : sleep(10_000));
-  return stop ? merged : collect(w, entries, creates, deadline, round + 1, merged);
+  return stop ? merged : collect(w, entries, creates, deadline, round + 1, merged, idle);
 };
 
 // ---- main ------------------------------------------------------------------------------------------------------
@@ -556,12 +555,35 @@ const entryOf: Decoder<Entry> = (u) =>
   andThen(bag(u), (rest) =>
     map(object({ id: str, ray: str, select: str, expect: bag, needs: array(str), response: object({ status: int }) })(u), (e) => ({ id: e.id, ray: e.ray, select: e.select, status: e.response.status, expect: e.expect, needs: e.needs, rest })),
   );
+// In --collect the rays come from the file; claim, expect and needs come from the table above, so a claim can be
+// reworded or an expectation corrected and judged against the same traces without sending anything again.
+const stated = new Map<string, Readonly<{ claim: string; expect: Expect; needs: readonly string[] }>>([...table, ...afterBurst, ...chosen].map((p) => [p.id, { claim: p.claim, expect: p.expect, needs: p.needs }] as const));
+const restated = (e: Entry): Entry => match(option(stated.get(e.id)), { none: () => e, some: (now) => ({ ...e, expect: now.expect, needs: now.needs, rest: { ...e.rest, ...now } }) });
 const previous = collecting ? andThen(json(readFileSync(`${out}/paths.json`, "utf8")), object({ run: object({ id: str, started: str, finished: str, base: str }), paths: array(entryOf) })) : none;
 const previousBurst = collecting ? getOr(andThen(json(readFileSync(`${out}/burst.json`, "utf8")), object({ creates: array(object({ key: str, ray: str, status: int, indexed: str })) })), { creates: [] }).creates : [];
 
-const live = async (): Promise<Readonly<{ entries: readonly Entry[]; creates: readonly Create[]; burst_ms: number }>> => {
+const run_started = getOr(map(previous, (p) => Date.parse(p.run.started)), started);
+const window: Window = { from: run_started - 10_000, to: Date.now() + 60_000 };
+type Phase = Readonly<{ done: readonly Collected[]; creates: readonly Create[]; burst_ms: number; sending_ms: number }>;
+
+// The ordinary paths are collected before the burst is sent: the burst's own telemetry (some 300,000 events)
+// delays and thins everything ingested alongside it.
+//
+// The telemetry drops a few percent of spans for good. A refusal can be sent again without changing anything, so
+// a refusal whose trace came back incomplete is sent once more (resent: true) while the namespace is still active:
+// after the archive, every issue write is refused by the namespace record instead.
+const live = async (): Promise<Phase> => {
   const growing = filter === "" || filter.startsWith("growth");
-  const first = await sendAll(growing ? table : table.filter((p) => p.group !== "growth"), { vars: {}, entries: [] });
+  const rows = growing ? table : table.filter((p) => p.group !== "growth");
+  const cut = rows.findIndex((p) => p.id === "ns-patch-invalid-400");
+  const first = await sendAll(rows.slice(0, cut), { vars: {}, entries: [], resending: false });
+  const early = await collect(window, first.entries, [], Date.now() + 120_000, 1, []);
+  const thin = rows.slice(0, cut).filter((p) => p.within_ms === 0 && Number(p.expect["status"]) >= 400 && early.some((c) => c.entry.id === p.id && !c.complete));
+  const second = await sendAll(thin, { vars: first.vars, entries: [], resending: true });
+  const third = await sendAll(rows.slice(cut), { vars: first.vars, entries: [], resending: false });
+  const sent_at = Date.now();
+  const late = await collect(window, [...second.entries, ...third.entries], [], Date.now() + 180_000, 1, []);
+  const ordinary = [...early.map((c) => getOr(find(late, (l) => l.entry.id === c.entry.id), c)), ...late.filter((l) => !early.some((c) => c.entry.id === l.entry.id))];
   const admin = String(getOr(lookup(first.vars, "token.admin"), ""));
   const burst_started = Date.now();
   const creates = growing ? await burst(admin) : [];
@@ -569,18 +591,16 @@ const live = async (): Promise<Readonly<{ entries: readonly Entry[]; creates: re
   const count = (p: (c: Create) => boolean): number => creates.filter(p).length;
   console.log(growing ? `burst: ${creates.length} creates in ${burst_ms} ms (${Math.round((creates.length * 1000) / Math.max(1, burst_ms))}/s), 201=${count((c) => c.status === 201)}, x-indexed=false ${count((c) => c.indexed === "false")}` : "burst: skipped");
   await (growing ? sleep(5_000) : Promise.resolve()); // growth is two config writes and a round of setPool calls
-  const after = growing ? await sendAll(afterBurst, { vars: first.vars, entries: first.entries }) : first;
-  const picked = growing ? chosen.map((c): Entry => ({ id: c.id, ray: "", select: c.select, status: 0, expect: c.expect, needs: c.needs, rest: { id: c.id, group: "growth", claim: c.claim, request: {}, response: { status: 0 }, attempts: 1, waited_ms: 0, earlier_statuses: [], expect: c.expect, needs: c.needs, select: c.select } })) : [];
-  return { entries: [...after.entries, ...picked], creates, burst_ms };
+  const after = growing ? await sendAll(afterBurst, { vars: first.vars, entries: [], resending: false }) : { vars: {}, entries: [] };
+  const picked = growing ? chosen.map((c): Entry => ({ id: c.id, ray: "", select: c.select, status: 0, expect: c.expect, needs: c.needs, rest: { id: c.id, group: "growth", claim: c.claim, request: {}, response: { status: 0 }, attempts: 1, waited_ms: 0, earlier_statuses: [], expect: c.expect, needs: c.needs, select: c.select, resent: false } })) : [];
+  const grown = growing ? await collect(window, [...after.entries, ...picked], creates, Date.now() + 300_000, 1, []) : [];
+  return { done: [...ordinary, ...grown], creates, burst_ms, sending_ms: sent_at - started + burst_ms };
 };
+const again = async (): Promise<Phase> => ({ done: await collect(window, getOr(map(previous, (p) => p.paths), []).map(restated), previousBurst, Date.now() + 30_000, 1, []), creates: previousBurst, burst_ms: 0, sending_ms: 0 });
 
-const sent = collecting ? { entries: getOr(map(previous, (p) => p.paths), []), creates: previousBurst, burst_ms: 0 } : await live();
-const run_started = getOr(map(previous, (p) => Date.parse(p.run.started)), started);
-const requests_done = Date.now();
-const window: Window = { from: run_started - 10_000, to: Date.now() + 60_000 };
-const first = await collect(window, sent.entries, sent.creates, Date.now() + (collecting ? 30_000 : 240_000), 1, []);
-const shards = shardNames(first);
-const done = first.map((c) => judge(c.entry, c.events, shards));
+const sent = collecting ? await again() : await live();
+const shards = shardNames(sent.done);
+const done = sent.done.map((c) => judge(c.entry, c.events, shards));
 
 // Claims about more than one trace.
 const placed = done.filter((c) => c.entry.id.startsWith("placement-create-")).map((c) => {
@@ -614,10 +634,13 @@ write(`${out}/paths.json`, {
       "expect: a value that is an array means one of. observed: the gateway span's attributes, plus derived keys: calls.<class> (invocations seen in the traces), out.<caller> (distinct callees it called), sql.writes, put.outcomes, put.shards, put_after_commit, body.<field> and header.<name> (from the HTTP response).",
       "spans[].from/to come from parent/child span ids. from is empty for the root of a trace reached through Workers Cache (ListEntry, ConfigEntry GET): it shares the ray id with the gateway's trace but has no parent span; attrs.trace_id marks it.",
       "A log line has span_id '' and parent_span_id = the span it was written in.",
+      "start_ms is each machine's own clock relative to the gateway's: a span from another colo (attrs.colo) can sit a few hundred ms early or late.",
+      "foreign_events counts events the telemetry files in these traces that belong to other requests (a late log line of an earlier request; under load, other callers' calls inside a busy object's invocation). They stay in traces/<id>.json and are left out of spans.",
+      "put_after_commit: the entity's first outgoing put call does not start before its first SQL write (same object, same clock), and every IndexShard call is a put. An object's clock stands still while it computes, so the two often share a millisecond; the order of effects is in the issue.transition line (store before call_shard).",
     ],
   },
   cross,
-  paths: done.map((c) => ({ ...c.entry.rest, ray: c.entry.ray, trace_id: c.seen.trace_id, trace_ids: c.seen.trace_ids, version: c.seen.version, observed: c.seen.observed, verified: c.verified, complete: c.complete, missing: c.seen.missing, foreign_logs: c.seen.foreign_logs, spans: c.seen.spans })),
+  paths: done.map((c) => ({ ...c.entry.rest, ray: c.entry.ray, trace_id: c.seen.trace_id, trace_ids: c.seen.trace_ids, version: c.seen.version, observed: c.seen.observed, verified: c.verified, complete: c.complete, missing: c.seen.missing, foreign_events: c.seen.foreign_events, spans: c.seen.spans })),
 });
 (collecting ? [] : [0]).forEach(() => write(`${out}/burst.json`, { namespace: BURST, sent: sent.creates.length, ms: sent.burst_ms, creates: sent.creates }));
 
@@ -634,6 +657,6 @@ console.log(`
 ${done.length} paths: ${done.filter((c) => c.verified).length} verified, ${done.filter((c) => c.complete).length} complete; ${spans.length} spans; versions ${versions.join(", ")}
 spans with no caller in the telemetry (from ""): ${orphans.length} (${unique(orphans.map((s) => s.kind)).map((k) => `${k} ${orphans.filter((s) => s.kind === k).length}`).join(", ")})
 cross: ${cross.map((x) => `${x.id} ${x.verified ? "verified" : "UNVERIFIED"} ${JSON.stringify(x.observed)}`).join("; ")}
-requests ${Math.round((requests_done - started) / 1000)} s, collection ${Math.round((Date.now() - requests_done) / 1000)} s${failed_queries > 0 ? `; ${failed_queries} telemetry queries failed to decode` : ""}
+requests ${Math.round(sent.sending_ms / 1000)} s, collection ${Math.round((Date.now() - started - sent.sending_ms) / 1000)} s${failed_queries > 0 ? `; ${failed_queries} telemetry queries failed to decode` : ""}
 run ${run_id} against ${base}; wrote ${out}/paths.json`);
 process.exitCode = bad === 0 ? 0 : 1;

@@ -27,8 +27,7 @@ export type Rate = Readonly<{ window: number; current: number; previous: number 
 
 export type Shard = Readonly<{
   meta: Meta;
-  rows: number;
-  bytes: number;
+  bytes: number; // the size of the shard's database, read by the shell before each call. The only measure of fullness.
   rate: Rate; // volatile
   asked_growth_at: number; // volatile: the pool version growth was last requested at
 }>;
@@ -36,7 +35,6 @@ export type Shard = Readonly<{
 // Shards 0 and 1 start writable. All others start closed until the pool opens them.
 export const initial = (n: number): Shard => ({
   meta: { version: 0, pool_version: 0, writable: n < 2 },
-  rows: 0,
   bytes: 0,
   rate: { window: 0, current: 0, previous: 0 },
   asked_growth_at: -1,
@@ -47,7 +45,6 @@ export type ShardEffect =
   | Readonly<{ t: "row_del"; id: string }>
   | Readonly<{ t: "label_add"; label: string; created_at: number; id: string }>
   | Readonly<{ t: "label_del"; label: string; created_at: number; id: string }>
-  | Readonly<{ t: "count"; state: string; by: number }>
   | Readonly<{ t: "meta"; meta: Meta }>
   | Readonly<{ t: "ask_grow"; seen_version: number }>
   | Readonly<{ t: "ask_seal" }>;
@@ -72,20 +69,15 @@ export const writesPerSecond = (r0: Rate, now: number, limits: Limits): number =
 
 export const loadOf = (s: Shard, now: number, limits: Limits): Load => ({
   writes_per_s: writesPerSecond(s.rate, now, limits),
-  rows: s.rows,
+  bytes: s.bytes,
 });
 
-const isFull = (rows: number, bytes: number, limits: Limits): boolean =>
-  rows >= limits.row_cap || bytes >= limits.byte_cap;
+const isFull = (bytes: number, limits: Limits): boolean => bytes >= limits.byte_cap;
 
-const unindex = (r: Row): readonly ShardEffect[] => [
-  ...r.labels.map((label): ShardEffect => ({ t: "label_del", label, created_at: r.created_at, id: r.id })),
-  { t: "count", state: r.state, by: -1 },
-];
-const index = (r: Row): readonly ShardEffect[] => [
-  ...r.labels.map((label): ShardEffect => ({ t: "label_add", label, created_at: r.created_at, id: r.id })),
-  { t: "count", state: r.state, by: 1 },
-];
+const unindex = (r: Row): readonly ShardEffect[] =>
+  r.labels.map((label): ShardEffect => ({ t: "label_del", label, created_at: r.created_at, id: r.id }));
+const index = (r: Row): readonly ShardEffect[] =>
+  r.labels.map((label): ShardEffect => ({ t: "label_add", label, created_at: r.created_at, id: r.id }));
 
 type PutCase = "stale" | "sealed" | "busy" | "insert" | "replace";
 const putCase = (s: Shard, existing: Option<Row>, row: Row, env: Env, limits: Limits): PutCase =>
@@ -106,15 +98,13 @@ const refuse = (s: Shard, outcome: Outcome, env: Env, limits: Limits, effects: r
 });
 
 const write = (s: Shard, existing: Option<Row>, row: Row, env: Env, limits: Limits): ShardStep<PutReply> => {
-  const rows = s.rows + (existing.t === "some" ? 0 : 1);
-  const sealing = s.meta.writable && isFull(rows, s.bytes, limits);
-  const asking = !sealing && rows >= limits.growth_fraction * limits.row_cap && s.asked_growth_at < s.meta.pool_version;
+  const sealing = s.meta.writable && isFull(s.bytes, limits);
+  const asking = !sealing && s.bytes >= limits.growth_fraction * limits.byte_cap && s.asked_growth_at < s.meta.pool_version;
   const meta: Meta = { ...s.meta, version: s.meta.version + 1, writable: s.meta.writable && !sealing };
   const rate = roll(s.rate, env.now, limits);
   const shard: Shard = {
     ...s,
     meta,
-    rows,
     rate: { ...rate, current: rate.current + 1 },
     asked_growth_at: asking ? s.meta.pool_version : s.asked_growth_at,
   };
@@ -165,7 +155,7 @@ export const remove = (s: Shard, existing: Option<Row>, revision: number): Shard
       return old.revision > revision
         ? { shard: s, effects: [], reply: { outcome: "stale_revision", pool_version: s.meta.pool_version } }
         : {
-            shard: { ...s, meta, rows: s.rows - 1 },
+            shard: { ...s, meta },
             effects: [...unindex(old), { t: "row_del", id: old.id }, { t: "meta", meta }],
             reply: { outcome: "ok", pool_version: meta.pool_version },
           };
@@ -181,7 +171,7 @@ export const setPool = (
 ): ShardStep<Readonly<{ outcome: Outcome }>> => {
   const news = i.pool_version >= s.meta.pool_version;
   const meta: Meta = news
-    ? { ...s.meta, pool_version: i.pool_version, writable: i.writable && !isFull(s.rows, s.bytes, limits) }
+    ? { ...s.meta, pool_version: i.pool_version, writable: i.writable && !isFull(s.bytes, limits) }
     : s.meta;
   return { shard: { ...s, meta }, effects: news ? [{ t: "meta", meta }] : [], reply: { outcome: "ok" } };
 };

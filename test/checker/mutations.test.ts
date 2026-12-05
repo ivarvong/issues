@@ -56,18 +56,6 @@ const mutations: readonly Mutation[] = [
     fails: /single home/,
   },
   {
-    rule: "counts move with rows: the shard drops its count updates",
-    scenario: sync,
-    core: {
-      ...realCore,
-      put: (...args) => {
-        const st = realCore.put(...args);
-        return { ...st, effects: st.effects.filter((e) => e.t !== "count") };
-      },
-    },
-    fails: /counts/,
-  },
-  {
     rule: "listable before writable (rule 9): a new shard opens for writes in one step",
     scenario: growth,
     core: {

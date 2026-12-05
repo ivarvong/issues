@@ -23,7 +23,6 @@ import type { Load } from "./types.ts";
 export const LIMITS = {
   write_budget_per_s: 80, // above it a shard answers busy for new ids and requests growth
   rate_window_ms: 30_000,
-  row_cap: 1_000_000, // at the cap a shard seals itself
   byte_cap: 2 * 1024 * 1024 * 1024,
   growth_fraction: 0.8, // of the row cap: the shard requests growth before it seals
   cache_switch_k: 8, // above it list responses move from max-age=0 to max-age=5
@@ -70,9 +69,9 @@ export const defaultRecord = (pool: string): PoolRecord => {
 //   - a row on two shards for a moment (a re-home) is harmless: the list merge keeps the higher revision.
 
 export type Loads = Readonly<Record<string, Load>>;
-const noLoad: Load = { writes_per_s: 0, rows: 0 };
+const noLoad: Load = { writes_per_s: 0, bytes: 0 };
 const heavier = (a: Load, b: Load): boolean =>
-  a.writes_per_s > b.writes_per_s || (a.writes_per_s === b.writes_per_s && a.rows > b.rows);
+  a.writes_per_s > b.writes_per_s || (a.writes_per_s === b.writes_per_s && a.bytes > b.bytes);
 
 // Two distinct writable shards chosen by r1, r2 in [0, 1), the less loaded first.
 export const choose = (writable: readonly string[], loads: Loads, r1: number, r2: number): readonly string[] => {

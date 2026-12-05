@@ -11,7 +11,7 @@ declare namespace Cloudflare {
     EVENTS: { send(rows: readonly Readonly<Record<string, string | number>>[]): Promise<void> };
     // Workers Analytics Engine dataset issues_revisions: one point per committed revision (fast, sampled, no ack).
     METRICS: { writeDataPoint(point: Readonly<{ indexes: readonly string[]; blobs: readonly string[]; doubles: readonly number[] }>): void };
-    // Pipelines stream `issues_shards` -> Basin table issues.shards (ops/basin/shards.schema.json).
+    // Pipelines stream `issues_shard_sizes` -> Basin table issues.shard_sizes (ops/basin/shards.schema.json).
     SHARD_STATS: { send(rows: readonly Readonly<Record<string, string | number | boolean>>[]): Promise<void> };
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only
   }

@@ -56,7 +56,7 @@ export type Scenario = Readonly<{
 type Budget = Readonly<{ lose: number; crash: number; lists: number }>;
 
 type Cell = Readonly<{ state: E.State; durable: E.Entity }>;
-type ShardModel = Readonly<{ shard: S.Shard; rows: Readonly<Record<string, Row>>; counts: M.Counts }>;
+type ShardModel = Readonly<{ shard: S.Shard; rows: Readonly<Record<string, Row>> }>;
 
 type Wire =
   | Readonly<{ t: "put"; from: string; shard: string; row: Row }>
@@ -91,7 +91,7 @@ const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.str
 
 const freshWorld = (sc: Scenario): World => ({
   entities: {},
-  shards: Object.fromEntries(ALL_SHARDS.map((name, n) => [name, { shard: S.initial(n), rows: {}, counts: {} }])),
+  shards: Object.fromEntries(ALL_SHARDS.map((name, n) => [name, { shard: S.initial(n), rows: {} }])),
   config: P.defaultRecord(POOL),
   published: [P.defaultRecord(POOL)],
   wire: [],
@@ -105,7 +105,7 @@ const freshWorld = (sc: Scenario): World => ({
 const cellOf = (w: World, id: string): Cell =>
   getOr(lookup(w.entities, id), { state: E.recover(E.absent), durable: E.absent });
 const shardOf = (w: World, name: string): ShardModel =>
-  getOr(lookup(w.shards, name), { shard: S.initial(9), rows: {}, counts: {} });
+  getOr(lookup(w.shards, name), { shard: S.initial(9), rows: {} });
 // Records are kept in key order so equal worlds serialize equally, whatever order they were built in.
 const sorted = <V>(r: Readonly<Record<string, V>>): Readonly<Record<string, V>> =>
   Object.fromEntries(Object.entries(r).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
@@ -195,11 +195,10 @@ const createdRight = (w: World, op: Op, reply: E.Reply): boolean => {
 
 // ---- shards and config ---------------------------------------------------------------------------
 
-const bumpCount = (counts: M.Counts, state: string, by: number): M.Counts => {
-  const n = getOr(lookup(counts, state), 0) + by;
-  const rest = Object.fromEntries(Object.entries(counts).filter(([k]) => k !== state));
-  return sorted(n === 0 ? rest : { ...rest, [state]: n });
-};
+// The model's stand-in for database size: one unit per row. A put is sized as if accepted, so a cap of n
+// seals on the nth row, as the old row cap did.
+const sized = (m: ShardModel, extra: number): S.Shard => ({ ...m.shard, bytes: Object.keys(m.rows).length + extra });
+const countsOf = (m: ShardModel): M.Counts => ({ total: Object.keys(m.rows).length });
 
 const applyShard = (m: ShardModel, shard: S.Shard, effects: readonly S.ShardEffect[]): ShardModel =>
   effects.reduce<ShardModel>(
@@ -209,8 +208,6 @@ const applyShard = (m: ShardModel, shard: S.Shard, effects: readonly S.ShardEffe
           return { ...acc, rows: sorted({ ...acc.rows, [e.row.id]: e.row }) };
         case "row_del":
           return { ...acc, rows: Object.fromEntries(Object.entries(acc.rows).filter(([id]) => id !== e.id)) };
-        case "count":
-          return { ...acc, counts: bumpCount(acc.counts, e.state, e.by) };
         case "meta":
         case "label_add":
         case "label_del":
@@ -231,7 +228,6 @@ const asks = (name: string, effects: readonly S.ShardEffect[]): readonly Wire[] 
         return [{ t: "config", msg: { t: "seal", shard: name } }];
       case "row_put":
       case "row_del":
-      case "count":
       case "meta":
       case "label_add":
       case "label_del":
@@ -272,7 +268,7 @@ const deliver = (w0: World, core: Core, sc: Scenario, i: number): World => {
         case "put": {
           const m = shardOf(w, msg.shard);
           const existing = lookup(m.rows, msg.row.id);
-          const st = core.put(m.shard, existing, msg.row, { now: w.clock }, sc.limits);
+          const st = core.put(sized(m, existing.t === "some" ? 0 : 1), existing, msg.row, { now: w.clock }, sc.limits);
           const after = applyShard(m, st.shard, st.effects);
           const went = match(existing, {
             some: (old) => getOr(lookup(after.rows, old.id), old).revision < old.revision,
@@ -315,7 +311,7 @@ const deliver = (w0: World, core: Core, sc: Scenario, i: number): World => {
           }).world;
         case "set_pool": {
           const m = shardOf(w, msg.shard);
-          const st = core.setPool(m.shard, { pool_version: msg.pool_version, writable: msg.writable }, sc.limits);
+          const st = core.setPool(sized(m, 0), { pool_version: msg.pool_version, writable: msg.writable }, sc.limits);
           return {
             ...w,
             shards: { ...w.shards, [msg.shard]: applyShard(m, st.shard, st.effects) },
@@ -352,7 +348,7 @@ const answer = (w: World, e: M.ListEffect): M.ListMsg => {
           rows: selectTop(Object.values(m.rows), e.q),
           version: m.shard.meta.version,
           pool_version: m.shard.meta.pool_version,
-          counts: m.counts,
+          counts: countsOf(m),
         }),
       };
     }
@@ -361,7 +357,7 @@ const answer = (w: World, e: M.ListEffect): M.ListMsg => {
       return {
         t: "read",
         shard: e.shard,
-        result: some({ rows: [], version: m.shard.meta.version, pool_version: m.shard.meta.pool_version, counts: m.counts }),
+        result: some({ rows: [], version: m.shard.meta.version, pool_version: m.shard.meta.pool_version, counts: countsOf(m) }),
       };
     }
     case "fetch_pool":
@@ -504,7 +500,6 @@ export const events = (w: World, core: Core, sc: Scenario): readonly Event[] => 
 const holders = (w: World, id: string): readonly string[] =>
   Object.entries(w.shards).flatMap(([name, m]) => (Object.hasOwn(m.rows, id) ? [name] : []));
 
-const countsOf = (rows: readonly Row[]): M.Counts => rows.reduce<M.Counts>((c, r) => bumpCount(c, r.state, 1), {});
 
 export const invariants = (w: World): readonly string[] => [
   ...w.violations,
@@ -517,9 +512,6 @@ export const invariants = (w: World): readonly string[] => [
           ? [`revisions: ${name} holds ${r.id}@${r.revision}, ahead of its entity`]
           : [];
     }),
-    ...(same(sorted(m.counts), sorted(countsOf(Object.values(m.rows))))
-      ? []
-      : [`counts: ${name} counts disagree with its rows`]),
   ]),
   ...Object.entries(w.entities).flatMap(([id, c]) => {
     const d = c.durable;
