@@ -66,7 +66,8 @@ export type IssueData = Readonly<{
   comment_count: number;
   next_comment_seq: number;
 }>;
-export type NsData = Readonly<{ t: "ns"; archived: boolean }>;
+// list_max_age: seconds a list of this namespace's issues may be served from cache. 0 by default.
+export type NsData = Readonly<{ t: "ns"; archived: boolean; list_max_age: number }>;
 export type Data = IssueData | NsData;
 
 export type Placement =
@@ -118,7 +119,7 @@ export type IssueChange = Readonly<{
   labels: Option<readonly string[]>;
   assignee: Option<Option<string>>;
 }>;
-export type NsChange = Readonly<{ t: "ns"; archived: Option<boolean> }>;
+export type NsChange = Readonly<{ t: "ns"; archived: Option<boolean>; list_max_age: Option<number> }>;
 export type Change = IssueChange | NsChange;
 
 export type ShardResult = Outcome | "error"; // "error": exception or timeout, the result is unknown
@@ -455,7 +456,10 @@ const applyIssue = (d: IssueData, c: IssueChange): Applied => {
 
 const applyNs = (d: NsData, c: NsChange): Applied => {
   const archived = getOr(c.archived, d.archived);
-  return archived === d.archived ? { t: "same" } : { t: "changed", data: { ...d, archived }, listed: true };
+  const list_max_age = getOr(c.list_max_age, d.list_max_age);
+  return archived === d.archived && list_max_age === d.list_max_age
+    ? { t: "same" }
+    : { t: "changed", data: { ...d, archived, list_max_age }, listed: archived !== d.archived };
 };
 
 const apply = (d: Data, c: Change): Applied => {

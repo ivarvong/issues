@@ -228,7 +228,7 @@ const derivedUuid = async (seed: string): Promise<string> => {
 type Gate = Readonly<{ t: "open"; touched: Touched }> | Readonly<{ t: "shut"; answer: Answer }>;
 const gate = async (c: Call, ns: Ns): Promise<Gate> => {
   const record = await readNamespace(c.ctx, c.acc, ns, c.now);
-  switch (record.value) {
+  switch (record.value.status) {
     case "active":
       return { t: "open", touched: record.touched };
     case "missing":
@@ -365,7 +365,7 @@ const listComments = async (c: Call, ns: Ns, key: Key): Promise<Answer> => {
 const seg = (o: Option<string>): string => encodeURIComponent(getOr(o, "-"));
 
 // The canonical list path. It is the whole cache key, so every parameter has exactly one spelling.
-const listPath = (c: Call, pool: string, default_state: Option<string>): Option<string> => {
+const listPath = (c: Call, pool: string, default_state: Option<string>, max_age: number): Option<string> => {
   const state = getOr(param(c, "state"), getOr(default_state, "all"));
   const order = oneOf(["created", "updated"])(getOr(param(c, "sort"), "created"));
   const dir = oneOf(["asc", "desc"])(getOr(param(c, "direction"), "desc"));
@@ -396,6 +396,7 @@ const listPath = (c: Call, pool: string, default_state: Option<string>): Option<
           String(per_page.value),
           seg(after),
           seg(token),
+          String(max_age),
         ].join("/"),
       )
     : none;
@@ -404,8 +405,19 @@ const listPath = (c: Call, pool: string, default_state: Option<string>): Option<
 const CACHED = ["HIT", "STALE", "UPDATING"];
 const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "ns", "shard", "config"]), name: str, via: oneOf(["direct", "cache_miss"]) }));
 
-const list = async (c: Call, pool: string, default_state: Option<string>): Promise<Answer> => {
-  const path = listPath(c, pool, default_state);
+// How long a list may be served from cache is the namespace's own setting (0 unless it asked for more), read
+// from the same cached record the write gate uses. When that record cannot be read, the list is still served
+// but at list_max_age_degraded_s (60 s), not 0:
+//   - a failed config read says part of the system is unhealthy, and at 0 every list request revalidates,
+//     which is a fan-out to every shard. Stretching the lifetime sheds that load exactly when it hurts;
+//   - the gateway cannot know what the namespace chose, and the two mistakes are not equal: too long costs
+//     staleness inside a stated bound, too short adds load to a system that is already failing;
+//   - a client that needs its own write still gets it: a list sent with X-Read-Token has its own cache entry.
+// Lists of namespaces have no namespace record to read and use 0.
+const list = async (c: Call, pool: string, default_state: Option<string>, of: Option<Ns>): Promise<Answer> => {
+  const view = of.t === "some" ? some(await readNamespace(c.ctx, c.acc, of.value, c.now)) : none;
+  const max_age = getOr(map(view, (v) => v.value.list_max_age), 0);
+  const path = listPath(c, pool, default_state, max_age);
   // Called through ctx.exports with no Authorization header, so Workers Cache can serve and coalesce it.
   const res = path.t === "some" ? await bounded(c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${path.value}`)), P.LIMITS.list_ms) : none;
   const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.list_ms) : none;
@@ -418,7 +430,13 @@ const list = async (c: Call, pool: string, default_state: Option<string>): Promi
           const cache = h("cf-cache-status");
           const touched = CACHED.includes(cache) ? [] : getOr(andThen(json(h("x-touched")), touchedOf), []);
           const stats = getOr(andThen(json(h("x-list")), object({ k: int, pool_version: int })), { k: 0, pool_version: 0 });
-          const attrs: Attrs = { "cache.status": cache === "" ? "NONE" : cache, "pool.k": stats.k, "pool.version": stats.pool_version };
+          const attrs: Attrs = {
+            "cache.status": cache === "" ? "NONE" : cache,
+            "pool.k": stats.k,
+            "pool.version": stats.pool_version,
+            "list.max_age": max_age,
+            "list.degraded": getOr(map(view, (v) => v.value.status === "unknown"), false),
+          };
           const next = new URL(c.url);
           next.searchParams.set("after", h("x-next"));
           const etag = h("etag");
@@ -453,7 +471,7 @@ const createNamespace = async (c: Call, ns: Ns, display_name: string): Promise<A
           P.LIMITS.rpc_entity_ms,
         );
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
-        map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.acc, ns, "active", c.now) : none));
+        map(answer, (r) => (r.outcome === "ok" ? noteNamespace(c.acc, ns, { status: "active", list_max_age: 0 }, c.now) : none));
         c.ctx.waitUntil(purgeConfig(c.ctx, `ns:${names.nsName(c.acc, ns)}`));
         return showEntity(c, answer, { created_status: 201, write: true, touched: placed.touched, attrs: placed.attrs });
       })()
@@ -461,18 +479,28 @@ const createNamespace = async (c: Call, ns: Ns, display_name: string): Promise<A
 };
 
 const patchNamespace = async (c: Call, ns: Ns): Promise<Answer> => {
-  const body = await bodyOf(c, object({ archived: maybe(bool) }));
+  const body = await bodyOf(c, object({ archived: maybe(bool), list_max_age_seconds: maybe(int) }));
   const if_revision = ifMatch(c);
-  return body.t === "some" && if_revision.t === "some"
+  const age_ok = getOr(map(andThen(body, (b) => b.list_max_age_seconds), (s) => s >= 0 && s <= P.LIMITS.list_max_age_cap_s), true);
+  return body.t === "some" && if_revision.t === "some" && age_ok
     ? (async () => {
         const placed = await place(c, names.nsPool(c.acc));
         const answer = await bounded(
-          nsStub(c, ns).patch({ op: opOf(c), if_revision: if_revision.value, archived: body.value.archived, shards: placed.shards }),
+          nsStub(c, ns).patch({
+            op: opOf(c),
+            if_revision: if_revision.value,
+            archived: body.value.archived,
+            list_max_age: body.value.list_max_age_seconds,
+            shards: placed.shards,
+          }),
           P.LIMITS.rpc_entity_ms,
         );
         map(
           andThen(answer, (r) => r.entity),
-          (live) => noteNamespace(c.acc, ns, live.data.t === "ns" && live.data.archived ? "archived" : "active", c.now),
+          (live) =>
+            live.data.t === "ns"
+              ? noteNamespace(c.acc, ns, { status: live.data.archived ? "archived" : "active", list_max_age: live.data.list_max_age }, c.now)
+              : none,
         );
         c.ctx.waitUntil(purgeConfig(c.ctx, `ns:${names.nsName(c.acc, ns)}`));
         return showEntity(c, answer, { created_status: 200, write: true, touched: placed.touched, attrs: placed.attrs });
@@ -542,7 +570,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "token_revoke":
       return revokeToken(c);
     case "ns_list":
-      return list(c, names.nsPool(c.acc), none);
+      return list(c, names.nsPool(c.acc), none, none);
     case "ns_create":
       return createNamespace(c, r.ns, r.display_name);
     case "ns_get":
@@ -552,7 +580,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "ns_audit":
       return audit(c, r.ns);
     case "issue_list":
-      return list(c, names.issuePool(c.acc, r.ns), some("open"));
+      return list(c, names.issuePool(c.acc, r.ns), some("open"), some(r.ns));
     case "issue_post":
       return createIssue(c, r.ns, none);
     case "issue_put":

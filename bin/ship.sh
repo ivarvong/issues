@@ -6,6 +6,7 @@ started=$(date +%s)
 npx tsc --noEmit
 npx oxlint --type-aware --deny-warnings
 if [ "${FULL:-}" = 1 ]; then npx vitest run; else npx vitest run test/core; fi
+npx vitest run --config vitest.workers.config.ts
 secrets=$(mktemp)
 trap 'rm -f "$secrets"' EXIT
 grep -E "^(TOKEN_KEY_[A-Za-z0-9]+|MAGIC_TOKEN_HASHES)=" .env >"$secrets"

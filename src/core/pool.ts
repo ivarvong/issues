@@ -34,6 +34,9 @@ export const LIMITS = {
   rpc_shard_read_ms: 3_000,
   rpc_config_ms: 5_000,
   rpc_stream_ms: 5_000,
+  list_max_age_cap_s: 300, // the longest list lifetime a namespace may ask for
+  // The list lifetime used when a namespace's record cannot be read. See entry/gateway.ts `list`.
+  list_max_age_degraded_s: 60,
   shard_report_ms: 60_000, // a shard that is being written reports its size at most this often // one send to the event stream
   list_ms: 10_000,
 } as const;

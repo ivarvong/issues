@@ -58,6 +58,8 @@ await call(token, "GET", `${ns}/issues?per_page=10`, none, { "if-none-match": ge
 await call(token, "DELETE", `${ns}/issues/fix-login/comments/1`, none, {}, 204);
 await call(token, "PATCH", `${ns}/issues/fix-login`, some({ state: "closed" }), {}, 200);
 await call(token, "GET", "/v1/namespaces", none, {}, 200);
+await call(token, "PATCH", ns, some({ list_max_age_seconds: 30 }), {}, 200);
+await call(token, "PATCH", ns, some({ list_max_age_seconds: 9999 }), {}, 400);
 await call(token, "PATCH", ns, some({ archived: true }), {}, 200);
 // Not asserted here: a create right after the archive. Each gateway isolate remembers a namespace's status for
 // up to 60 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.

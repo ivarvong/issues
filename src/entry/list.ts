@@ -1,7 +1,7 @@
 // ListEntry: the cached fan-out (scatter-gather) for one canonical list request. The path IS the cache
 // key: the gateway builds it, there is no query string and no Authorization header.
 //
-//   /list/{pool}/{order}/{dir}/{state}/{label}/{assignee}/{creator}/{since}/{per_page}/{cursor}/{read_token}
+//   /list/{pool}/{order}/{dir}/{state}/{label}/{assignee}/{creator}/{since}/{per_page}/{cursor}/{read_token}/{max_age}
 //
 // A shell over the machine in core/merge.ts: each round performs the machine's reads in parallel, each
 // with its own bound, and feeds the answers back. One failed shard fails the request (never a partial
@@ -66,7 +66,7 @@ const parse = (parts: readonly string[]): Option<Readonly<{ pool: string; q: M.L
   const since = map(dash(at(7)), intOf);
   const after = map(dash(at(9)), M.decodeCursor);
   const valid =
-    parts.length === 11 &&
+    parts.length === 12 &&
     order.t === "some" &&
     dir.t === "some" &&
     per_page.t === "some" &&
@@ -88,9 +88,14 @@ const parse = (parts: readonly string[]): Option<Readonly<{ pool: string; q: M.L
     : none;
 };
 
-// Stated bounds. k <= 8: at most one fan-out behind. k > 8: at most 10 seconds behind.
-const cacheControl = (k: number): string =>
-  k <= LIMITS.cache_switch_k ? "max-age=0, stale-if-error=60" : "max-age=5, stale-while-revalidate=5, stale-if-error=60";
+// Stated bound: a list is at most `age` seconds behind (plus as long again while it revalidates).
+// `age` is the namespace's own setting, carried in the path by the gateway, and never less than 5 s once a
+// pool is wide (k > 8), where every fan-out is expensive. At 0 the entry is always revalidated: one fan-out
+// shared by everyone asking at that moment.
+const cacheControl = (k: number, max_age: number): string => {
+  const age = Math.max(max_age, k <= LIMITS.cache_switch_k ? 0 : 5);
+  return age === 0 ? "max-age=0, stale-if-error=60" : `max-age=${age}, stale-while-revalidate=${age}, stale-if-error=${Math.max(60, age)}`;
+};
 
 const noStore = (status: number, code: string, touched: Touched): Response =>
   new Response(JSON.stringify({ error: { code, message: code } }), {
@@ -102,6 +107,7 @@ export class ListEntry extends WorkerEntrypoint {
   override async fetch(request: Request): Promise<Response> {
     const parts = new URL(request.url).pathname.split("/").slice(2).map(decodeURIComponent);
     const parsed = parse(parts);
+    const max_age = Math.min(LIMITS.list_max_age_cap_s, Math.max(0, getOr(andThen(head(parts.slice(11)), intOf), 0)));
     const now = Date.now();
     const ran: Option<Readonly<{ pool: string; ran: Option<Ran>; config: Touched }>> =
       parsed.t === "some"
@@ -138,7 +144,7 @@ export class ListEntry extends WorkerEntrypoint {
                   {
                     headers: {
                       "content-type": "application/json",
-                      "cache-control": cacheControl(reply.page.k),
+                      "cache-control": cacheControl(reply.page.k, max_age),
                       etag: reply.page.etag,
                       "cache-tag": pool,
                       "x-touched": JSON.stringify(touched),

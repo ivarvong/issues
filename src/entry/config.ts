@@ -63,8 +63,8 @@ const serveNamespace = async (ctx: Ctx, acc: Option<names.Acc>, ns: Option<names
     none: unavailable,
     some: (a) =>
       a.entity.t === "some" && a.entity.value.data.t === "ns"
-        ? reply(200, { exists: true, archived: a.entity.value.data.archived }, NS_FOUND, tag, a.touched)
-        : reply(404, { exists: false, archived: false }, NS_MISSING, tag, a.touched),
+        ? reply(200, { exists: true, archived: a.entity.value.data.archived, list_max_age: a.entity.value.data.list_max_age }, NS_FOUND, tag, a.touched)
+        : reply(404, { exists: false, archived: false, list_max_age: 0 }, NS_MISSING, tag, a.touched),
   });
 };
 
@@ -168,21 +168,27 @@ export const readPoolVersion = async (ctx: Ctx, pool: string, version: number, n
 
 // Namespace record. "unknown": config is unreachable and nothing recent is held.
 export type NsStatus = "active" | "archived" | "missing" | "unknown";
-const namespaces = memo<NsStatus>(10_000);
-const nsRecord = object({ exists: bool, archived: bool });
-export const readNamespace = async (ctx: Ctx, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsStatus>> => {
+// What the gateway needs to know about a namespace: whether it takes writes, and how long its lists may be cached.
+export type NsView = Readonly<{ status: NsStatus; list_max_age: number }>;
+// Unreadable and nothing recent held. Writes are refused (503). Lists are still served, at the degraded lifetime.
+const UNKNOWN: NsView = { status: "unknown", list_max_age: P.LIMITS.list_max_age_degraded_s };
+const namespaces = memo<NsView>(10_000);
+const nsRecord = object({ exists: bool, archived: bool, list_max_age: int });
+export const readNamespace = async (ctx: Ctx, acc: names.Acc, ns: names.Ns, now: number): Promise<Read<NsView>> => {
   const key = names.nsName(acc, ns);
   const held = namespaces.get(key, now);
-  const recent = held.t === "some" && held.value.age_ms <= (held.value.value === "missing" ? 5_000 : 60_000) ? some(held.value.value) : none;
+  const recent = held.t === "some" && held.value.age_ms <= (held.value.value.status === "missing" ? 5_000 : 60_000) ? some(held.value.value) : none;
   const fetched = recent.t === "some" ? none : await read(ctx, `/ns/${seg(acc)}/${seg(ns)}`, nsRecord);
-  const status = andThen(fetched, (f) => map(f.value, (r): NsStatus => (!r.exists ? "missing" : r.archived ? "archived" : "active")));
-  map(status, (s) => namespaces.set(key, s, now));
+  const view = andThen(fetched, (f) =>
+    map(f.value, (r): NsView => ({ status: !r.exists ? "missing" : r.archived ? "archived" : "active", list_max_age: r.list_max_age })),
+  );
+  map(view, (v) => namespaces.set(key, v, now));
   return {
-    value: getOr(recent.t === "some" ? recent : status.t === "some" ? status : fresh(held, 3_600_000), "unknown"),
+    value: getOr(recent.t === "some" ? recent : view.t === "some" ? view : fresh(held, 3_600_000), UNKNOWN),
     touched: getOr(map(fetched, (f) => f.touched), []),
   };
 };
-export const noteNamespace = (acc: names.Acc, ns: names.Ns, status: NsStatus, now: number): void => namespaces.set(names.nsName(acc, ns), status, now);
+export const noteNamespace = (acc: names.Acc, ns: names.Ns, view: NsView, now: number): void => namespaces.set(names.nsName(acc, ns), view, now);
 
 // Revocation record. none: unreadable and no copy under an hour old, so the caller answers 503.
 const revocations = memo<Revocations>(10_000);

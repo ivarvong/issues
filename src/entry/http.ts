@@ -26,6 +26,7 @@ export const issueJson = (l: Live): unknown =>
 export const namespaceJson = (l: Live): unknown => ({
   name: l.identity.display,
   state: l.data.t === "ns" && l.data.archived ? "archived" : "active",
+  list_max_age_seconds: l.data.t === "ns" ? l.data.list_max_age : 0,
   creator: l.identity.creator,
   created_at: iso(l.identity.created_at),
   updated_at: iso(l.updated_at),
