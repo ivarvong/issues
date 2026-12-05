@@ -23,7 +23,7 @@ type Answered = Readonly<{ msg: M.ListMsg; touched: Touched }>;
 
 const perform = async (ctx: Ctx, pool: string, e: M.ListEffect): Promise<Answered> => {
   const shard = (name: string) => ctx.exports.IndexShard.getByName(name, within(LIMITS.rpc_shard_read_ms));
-  const touch = (name: string): Touched => [{ cls: "shard", name }];
+  const touch = (name: string): Touched => [{ cls: "shard", name, via: "direct" }];
   switch (e.t) {
     case "top": {
       const a = await bounded(Promise.resolve(shard(e.shard).top({ shard: e.shard, q: e.q })), LIMITS.rpc_shard_read_ms);

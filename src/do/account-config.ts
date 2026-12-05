@@ -44,7 +44,7 @@ type Run = Readonly<{ record: P.PoolRecord; touched: Touched; purge: boolean }>;
 
 export class AccountConfigDO extends DurableObject {
   private self(): Touch {
-    return { cls: "config", name: getOr(option(this.ctx.id.name), "") };
+    return { cls: "config", name: getOr(option(this.ctx.id.name), ""), via: "direct" };
   }
 
   private stored(pool: string): P.PoolRecord {
@@ -88,7 +88,7 @@ export class AccountConfigDO extends DurableObject {
         },
         { record: st.record, effects: [] },
       );
-    const all_touched = [...touched, ...calls.map((c): Touch => ({ cls: "shard", name: c.shard }))];
+    const all_touched = [...touched, ...calls.map((c): Touch => ({ cls: "shard", name: c.shard, via: "direct" }))];
     const purged = purge || st.effects.some((e) => e.t === "purge");
     return folded.effects.length > 0
       ? this.drive(pool, folded, all_touched, purged)

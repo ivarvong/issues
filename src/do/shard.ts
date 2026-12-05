@@ -178,7 +178,7 @@ export class IndexShard extends DurableObject {
   }
 
   private touched(name: string): Touched {
-    return [{ cls: "shard", name }];
+    return [{ cls: "shard", name, via: "direct" }];
   }
 
   put(i: Readonly<{ shard: string; row: Row }>): PutReply {

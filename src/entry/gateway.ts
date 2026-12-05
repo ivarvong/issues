@@ -383,7 +383,7 @@ const listPath = (c: Call, pool: string, default_state: Option<string>): Option<
 };
 
 const CACHED = ["HIT", "STALE", "UPDATING"];
-const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "ns", "shard", "config"]), name: str }));
+const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "ns", "shard", "config"]), name: str, via: oneOf(["direct", "cache_miss"]) }));
 
 const list = async (c: Call, pool: string, default_state: Option<string>): Promise<Answer> => {
   const path = listPath(c, pool, default_state);

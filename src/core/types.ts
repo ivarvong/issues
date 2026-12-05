@@ -14,7 +14,9 @@ export type Outcome =
 export type Fail = Exclude<Outcome, "ok">;
 
 export type TouchCls = "issue" | "ns" | "shard" | "config";
-export type Touch = Readonly<{ cls: TouchCls; name: string }>;
+// `via`: called directly by this request, or reached because a cached config read missed.
+// Cached reads are not touches; a miss is one call, bounded by the cache lifetime per key per data center.
+export type Touch = Readonly<{ cls: TouchCls; name: string; via: "direct" | "cache_miss" }>;
 export type Touched = readonly Touch[];
 
 // The derived list row (partitioned secondary index entry) for an issue or a namespace.

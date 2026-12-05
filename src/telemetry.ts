@@ -15,13 +15,17 @@ export const annotate = (span: string, attrs: Attrs): void => {
 };
 
 export const touchCounts = (touched: Touched): Attrs => {
-  const count = (cls: string): number => touched.filter((t) => t.cls === cls).length;
+  const count = (cls: string): number => touched.filter((t) => t.cls === cls && t.via === "direct").length;
   return {
     "touch.issue": count("issue"),
     "touch.ns": count("ns"),
     "touch.shard": count("shard"),
     "touch.config": count("config"),
-    "touch.entities": count("issue") + count("ns"), // precomputed: the query builder cannot add two keys
+    // Precomputed: the query builder cannot add two keys.
+    "touch.entities": count("issue") + count("ns"),
+    "touch.total": touched.filter((t) => t.via === "direct").length,
+    // Calls made because a cached config read missed. Not touches of the request path (see the ledger).
+    "config.miss": touched.filter((t) => t.via === "cache_miss").length,
   };
 };
 

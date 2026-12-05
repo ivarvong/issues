@@ -10,7 +10,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { memo, fresh } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, int, intOf, json, object, str } from "../core/decode.ts";
+import { array, bool, int, intOf, json, object, oneOf, str } from "../core/decode.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, head, map, match, none, option, some } from "../core/option.ts";
@@ -105,7 +105,9 @@ export class ConfigEntry extends WorkerEntrypoint {
 // ---- the client side: how request paths read config ------------------------------------------------------
 
 type Fetched<T> = Readonly<{ status: number; value: Option<T>; touched: Touched }>;
-const touchOf: Decoder<Touched> = array(object({ cls: (u) => map(str(u), (s) => (s === "ns" ? "ns" : "config")), name: str }));
+// Whatever a config read touched, it touched because the cache missed.
+const touchOf: Decoder<Touched> = (u) =>
+  map(array(object({ cls: oneOf(["issue", "ns", "shard", "config"]), name: str }))(u), (ts) => ts.map((t) => ({ ...t, via: "cache_miss" as const })));
 
 // A response served from cache touched nothing: its recorded touches belong to the request that filled it.
 const CACHED = ["HIT", "STALE", "UPDATING"];
@@ -184,5 +186,6 @@ export const readRevocations = async (ctx: Ctx, acc: names.Acc, now: number): Pr
 export const noteRevocations = (acc: names.Acc, r: Revocations, now: number): void => revocations.set(acc, r, now);
 
 export const purgeConfig = async (ctx: Ctx, tag: string): Promise<void> => {
-  await bounded(ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal/purge/${seg(tag)}`, { method: "POST" })), P.LIMITS.rpc_config_ms);
+  const res = await bounded(ctx.exports.ConfigEntry.fetch(new Request(`https://config.internal/purge/${seg(tag)}`, { method: "POST" })), P.LIMITS.rpc_config_ms);
+  await (res.t === "some" ? bounded(res.value.text(), P.LIMITS.rpc_config_ms) : Promise.resolve(none)); // read it, or the subrequest shows as canceled
 };

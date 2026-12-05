@@ -117,7 +117,7 @@ export abstract class EntityDO extends DurableObject {
         : await bounded(stub.remove({ shard: e.shard, id: e.id, revision: e.revision }), LIMITS.rpc_shard_write_ms);
     const result: E.ShardResult = match(answer, { some: (a) => a.outcome, none: () => "error" });
     this.watches.forEach((w) => {
-      w.touched.push({ cls: "shard", name: e.shard });
+      w.touched.push({ cls: "shard", name: e.shard, via: "direct" });
       w.rehomed = w.rehomed || (e.op === "put" && e.role === "rehome");
       w.loads = match(answer, { some: (a) => ({ ...w.loads, [e.shard]: a.load }), none: () => w.loads });
     });
@@ -141,7 +141,7 @@ export abstract class EntityDO extends DurableObject {
   }
 
   protected self(): Touch {
-    return { cls: this.kind().cls, name: getOr(option(this.ctx.id.name), "") };
+    return { cls: this.kind().cls, name: getOr(option(this.ctx.id.name), ""), via: "direct" };
   }
 
   protected async request(m: E.Msg): Promise<EntityReply> {
