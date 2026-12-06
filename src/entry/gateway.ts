@@ -306,7 +306,9 @@ const mintSpec = fields({
   location_hint: optional(oneOf(T.LOCATIONS), `must be one of ${T.LOCATIONS.join(", ")}`),
 });
 // An ISO 8601 timestamp with a zone. Date.parse alone takes far more ("12", "0").
-const isIsoTime = (t: string): boolean => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(t) && Number.isFinite(Date.parse(t));
+// Date.parse also rolls a day that does not exist into the next month (02-30 becomes 03-02): refused here.
+const isCalendarDay = (t: string): boolean => new Date(Date.UTC(Number(t.slice(0, 4)), Number(t.slice(5, 7)) - 1, Number(t.slice(8, 10)))).getUTCDate() === Number(t.slice(8, 10));
+const isIsoTime = (t: string): boolean => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(t) && Number.isFinite(Date.parse(t)) && isCalendarDay(t);
 const revokeSpec = fields({
   token_id: optional(str, "must be a token id: a UUID as returned when the token was minted", (t) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)),
   // A timestamp, never a number: seconds and milliseconds cannot be told apart, and a wrong guess revokes the

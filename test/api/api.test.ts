@@ -602,8 +602,8 @@ test("review round: a patch is not mistaken for a comment's replay; an archived 
   await send(w.token, "POST", `${at}/comments`, { body: "c" }, idem("shared"));
   const closed = await send(w.token, "PATCH", at, { state: "closed" }, idem("shared"));
   expect([closed.status, read(closed, object({ state: str }))]).toEqual([200, some({ state: "closed" })]);
-  const lists = await Promise.all(["12", "0", "foo 2020", "2026-12-05"].map((since) => get(w.token, `${w.namespace}/issues?since=${encodeURIComponent(since)}`)));
-  expect([...lists.map((l) => l.status), (await get(w.token, `${w.namespace}/issues?since=2026-12-05T18:00:00Z`)).status]).toEqual([400, 400, 400, 400, 200]);
+  const lists = await Promise.all(["12", "0", "foo 2020", "2026-12-05", "2026-02-30T18:00:00Z"].map((since) => get(w.token, `${w.namespace}/issues?since=${encodeURIComponent(since)}`)));
+  expect([...lists.map((l) => l.status), (await get(w.token, `${w.namespace}/issues?since=2026-12-05T18:00:00Z`)).status]).toEqual([400, 400, 400, 400, 400, 200]);
   // One byte past the 1 MiB cap, with and without a declared length (a stream has none): 413, also where no body is taken.
   const big = new Uint8Array(1024 * 1024 + 1).fill(32);
   const streamed = new ReadableStream<Uint8Array>({ start: (controller) => { controller.enqueue(big); controller.close(); } });
