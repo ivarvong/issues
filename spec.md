@@ -276,6 +276,7 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 - `{before}` is an ISO 8601 timestamp with a zone, read to the millisecond; a number is `400`, as is a time more than 60 seconds ahead; a time slightly ahead is taken as now. It covers every token whose `root_issued_at` is strictly before it. Rotation: mint a replacement root, revoke `before` its `issued_at` (returned at mint). The replacement's family lives and every family rooted earlier ends. Two roots issued in the same millisecond are not separated by time: revoke one by `token_id`.
 - The mint response carries `issued_at` and `expires_at`, and the revoke response `revoked_before`, as ISO 8601 timestamps.
 - `AccountConfigDO` stores `revoked_before` (milliseconds, only ever raised) and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes.
+- The record carries a `version` that rises with every revoke. An isolate never replaces the copy it holds with one of a lower version: a read that began before a revoke and lands after it changes nothing. The namespace record is ordered the same way, by the namespace object's `revision`.
 - The gateway reads the record through a cached entrypoint with `max-age=2, stale-while-revalidate=3, stale-if-error=3600` (`CACHE_REVOCATIONS` in `src/settings.ts`), and also decides by its own copy for up to 25 seconds (`LIMITS.trust_ms`), reading it again behind the answer once it is 1 second old: 30 seconds in all, and about 6 on a busy isolate. When the record cannot be read, `stale-if-error` serves the last copy for an hour and an isolate uses its own last copy for up to an hour after that, so a revocation that had not spread can stay out of force for up to 2 hours.
 - After a revoke, purge the record's cache tag, best effort.
 
@@ -420,7 +421,7 @@ Its storage is one row with the same outbox columns as `issue`: `revision`, `sha
 getPool(pool: string): { outcome; record: PoolRecord; touched }
 grow(pool: string, seen_version: number): { outcome; record: PoolRecord; touched }
 seal(pool: string, shard: string): { outcome; record: PoolRecord; touched }
-getRevocations(): { outcome; revoked_before: number; revoked: string[]; touched }
+getRevocations(): { outcome; version: number; revoked_before: number; revoked: string[]; touched }
 revoke(i: { token_id?: string; before?: number }): { outcome; touched }   // before: milliseconds
 
 interface PoolRecord {

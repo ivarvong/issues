@@ -20,6 +20,10 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL)",
+  // How many times the revocation record was written. It only ever rises, so it orders two copies of the
+  // record: the mark and the count of revoked tokens do not (entries leave when they expire). Added after
+  // epoch 8 began, like flag_overrides: an object written before it is at version 0 until its next revoke.
+  "CREATE TABLE IF NOT EXISTS revocation_version (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL)",
   // Added after epoch 8 began, without a new epoch: an object written before it simply has no such table
   // (read as no overrides), and gets it with its next write, like every table here.
   "CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL)",
@@ -43,7 +47,8 @@ const growthOf: Decoder<P.Growth> = (u) =>
 export const poolRecordOf: Decoder<P.PoolRecord> = object({ version: int, listable: array(str), writable: array(str), growth: growthOf });
 
 export type PoolReply = Readonly<{ outcome: Outcome; record: P.PoolRecord; touched: Touched }>;
-export type RevocationsReply = Readonly<{ outcome: Outcome; full: boolean; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
+// `version`: rises with every revoke. Of two copies of the record, the one with the greater version is the newer.
+export type RevocationsReply = Readonly<{ outcome: Outcome; full: boolean; version: number; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
 // token: that token and every token minted from it; `expires_at` (seconds) is when the entry may be dropped.
 // before: ms. Every token whose root was issued before it. The mark only ever moves forward.
 export type Revoke = Readonly<{ t: "token"; token_id: string; expires_at: number }> | Readonly<{ t: "before"; before: number }>;
@@ -126,10 +131,11 @@ export class AccountConfigDO extends DurableObject {
     return this.step(i.pool, { t: "seal", shard: i.shard });
   }
 
-  private revocations(): Revocations {
+  private revocations(): Revocations & Readonly<{ version: number }> {
     const sql = this.ctx.storage.sql;
     const exists = hasTable(sql, "revoked");
     return {
+      version: getOr(map(hasTable(sql, "revocation_version") ? one({ sql, decoder: object({ version: int }), query: "SELECT version FROM revocation_version", bindings: [] }) : none, (r) => r.version), 0),
       revoked_before: exists ? getOr(map(one({ sql, decoder: object({ revoked_before: int }), query: "SELECT revoked_before FROM revocation", bindings: [] }), (r) => r.revoked_before), 0) : 0,
       // The table never holds more than LIMITS.max_revoked unexpired rows (see `revoke`), so this is the whole set.
       revoked: exists ? all({ sql, decoder: object({ token_id: str }), query: "SELECT token_id FROM revoked WHERE expires_at > ?", bindings: [Math.floor(Date.now() / 1000)] }).map((r) => r.token_id) : [],
@@ -147,6 +153,8 @@ export class AccountConfigDO extends DurableObject {
     const full = this.ctx.storage.transactionSync(() => {
       DDL.forEach((ddl) => sql.exec(ddl));
       sql.exec("DELETE FROM revoked WHERE expires_at <= ?", now_s); // expired entries are dropped on later writes
+      // Every revoke counts, changed or not: all the version has to do is rise whenever the record changes.
+      sql.exec("INSERT INTO revocation_version (one, version) VALUES (1, 1) ON CONFLICT (one) DO UPDATE SET version = version + 1");
       const held = getOr(map(one({ sql, decoder: object({ n: int }), query: "SELECT count(*) AS n FROM revoked WHERE token_id != ?", bindings: [i.t === "token" ? i.token_id : ""] }), (r) => r.n), 0);
       switch (i.t) {
         case "token":
