@@ -40,6 +40,16 @@ test("tokens: expiry and revocation", () => {
   expect(T.validity(claims, 500, { revoked_before: 100, revoked: [] })).toBe("valid"); // strictly before
 });
 
+test("tokens: two roots issued in the same millisecond are kept or ended together by time, and separated by token id", () => {
+  const old: T.Claims = { ...claims, token_id: "old" };
+  const replacement: T.Claims = { ...claims, token_id: "replacement" };
+  const judged = (r: T.Revocations): readonly T.Validity[] => [old, replacement].map((c) => T.validity(c, 500, r));
+  expect(old.root_issued_at).toBe(replacement.root_issued_at);
+  expect(judged({ revoked_before: replacement.root_issued_at, revoked: [] })).toEqual(["valid", "valid"]); // before is exclusive
+  expect(judged({ revoked_before: replacement.root_issued_at + 1, revoked: [] })).toEqual(["revoked", "revoked"]);
+  expect(judged({ revoked_before: 0, revoked: ["old"] })).toEqual(["revoked", "valid"]);
+});
+
 test("tokens: a revocation by time is judged on the root's issue time, so a rotation keeps the replacement and ends the old family", () => {
   const ask = { scope: "*", actions: ["read", "admin", "mint"] as const, ttl_seconds: 600, jurisdiction: none, location_hint: none };
   const rootAt = (now: number, token_id: string): T.Claims => {
