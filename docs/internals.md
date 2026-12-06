@@ -40,7 +40,7 @@ The local runtime does not implement jurisdictions, so they are checked in produ
 
 ## Fault injection
 
-Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`, and for feature flags `flags`, `overrides`, `flags.replica.0` to `flags.replica.2` and `flags.store`. In production the door does nothing. [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).
+Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`, and for feature flags `flags`, `overrides`, `flags.replica.0` to `flags.replica.2` (a read of that replica, or its part in agreeing on a write) and `flags.store`. In production the door does nothing. [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).
 
 A fault is either **dropped** (the call is never sent) or **reply lost** (the call runs and its answer is lost). They are different failures, and the second is the one that makes idempotency necessary.
 

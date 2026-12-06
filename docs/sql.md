@@ -79,7 +79,10 @@ CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 
 
 ```sql
 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, change_id TEXT NOT NULL, flags TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, promised TEXT NOT NULL, accepted TEXT NOT NULL);
 ```
+
+`proposal` was added inside epoch 8 in the same way as `flag_overrides` (2026-12-06): a replica written before it has promised and accepted nothing. `promised` is a ballot as JSON; `accepted` is a JSON list holding no ruleset or one, with the ballot it was accepted under ([flags.md](flags.md)).
 
 Three objects (`flags-0`, `flags-1`, `flags-2`) each hold this one row: see [flags.md](flags.md). Their names carry no epoch.
 
@@ -140,8 +143,9 @@ An issue or namespace object creates its whole schema once, in the transaction t
 
 | When | Query | How it is answered |
 |---|---|---|
-| Read | `SELECT version, change_id, flags FROM ruleset` | 1 row, at most 256 KiB |
+| Read | `SELECT version, change_id, flags FROM ruleset`, `SELECT version, promised, accepted FROM proposal` | 1 row each, at most 256 KiB each |
 | Store | the read above, then `INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES (1, ?, ?, ?)` when the offer is greater | 1 row, in one transaction |
+| Prepare, accept | the read above, then `INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VALUES (1, ?, ?, ?)` when granted | 1 row, in one transaction |
 
 ## Audit of 2026-12-05
 

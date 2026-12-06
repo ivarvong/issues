@@ -802,7 +802,7 @@ src/
     entity.ts           transitions for IssueDO and NamespaceDO, index sync, re-homing
     shard.ts            transitions for IndexShard over an abstract row store
     pool.ts             limits, default record, placement, growth and seal steps
-    flags.ts            feature flags: registry, records, evaluation, the replica store rule (docs/flags.md)
+    flags.ts            feature flags: registry, records, evaluation, the replicas' agreement on a write (docs/flags.md)
     merge.ts            top-k merge, dedupe, cursor, fetch size, ETag
   do/
     issue.ts  namespace.ts  shard.ts  account-config.ts  flag-replica.ts

@@ -4,7 +4,7 @@ Flags for this service's own behaviour, set by an operator and targeted at accou
 
 | Where | What |
 |---|---|
-| [`src/core/flags.ts`](../src/core/flags.ts) | the registry, the two records, evaluation, the replica's store rule, validation. Pure |
+| [`src/core/flags.ts`](../src/core/flags.ts) | the registry, the two records, evaluation, the replica's part in a write (`replicaStep`), validation. Pure |
 | [`src/do/flag-replica.ts`](../src/do/flag-replica.ts) | `FlagReplicaDO`: one replica of the global ruleset |
 | [`src/do/account-config.ts`](../src/do/account-config.ts) | the account's overrides, beside its pool and revocation records |
 | [`src/entry/flags.ts`](../src/entry/flags.ts) | asking the three replicas; the operator's read and write protocol |
@@ -30,12 +30,13 @@ Adding a flag: add it to `REGISTRY`, `FLAG_NAMES`, `decideAll` and `DEFAULT_DECI
 { "version": 7, "change_id": "…", "flags": { "index_await_put": { "percentage": 25, "salt": "a" } } }
 ```
 
-`percentage` is 0 to 100 with at most two decimals. At most 256 KiB encoded. It is held by three Durable Objects of class `FlagReplicaDO`, named `flags-0`, `flags-1` and `flags-2`, outside any jurisdiction, with location hints `wnam`, `weur` and `apac`. Each holds one row and has two methods, both idempotent and safe to retry:
+`percentage` is 0 to 100 with at most two decimals. At most 256 KiB encoded. It is held by three Durable Objects of class `FlagReplicaDO`, named `flags-0`, `flags-1` and `flags-2`, outside any jurisdiction, with location hints `wnam`, `weur` and `apac`. Each holds the ruleset, and its part in the agreement on the next one. It has four methods, all idempotent and safe to retry:
 
-- `read` answers the row: version 0 and no flags when the replica was never written, which is every flag at its default.
+- `read` answers the ruleset held: version 0 and no flags when the replica was never written, which is every flag at its default.
+- `prepare` and `accept` are the two steps by which the replicas agree on which ruleset becomes the next version ([the write protocol](#the-write-protocol-for-the-global-ruleset)). What a replica has accepted is not what it holds, and `read` never shows it.
 - `store` keeps the offer only if its `(version, change_id)` is greater than what is held, compared in that order, and answers what is now held.
 
-Because a replica keeps the greatest pair it was ever offered, stores may be lost, repeated or arrive in any order, and replicas that have seen the same offers hold the same ruleset. Two writers that both make version `n + 1` are told apart by `change_id`, and every replica settles on the same one.
+Only a ruleset the replicas agreed on is ever sent to `store`, and they agree on one per version. So a version names one document, everywhere and for good, and `store` only carries it to the replicas that do not hold it yet: stores may be lost, repeated or arrive in any order. (The `change_id` in the comparison no longer decides anything between two writers. It is kept so that replicas converge whatever they are handed.)
 
 **An account's overrides**, one per account, in a table of its `AccountConfigDO`:
 
@@ -87,7 +88,7 @@ A read the request stopped waiting for is not abandoned: it carries on behind th
 
 Flags are decided once per request (`flagged` in the gateway) into a plain value, `{ hedge_entity_reads, index_await_put }`, which is passed down. Nothing evaluates a flag inside a Durable Object: `index_await_put` reaches the issue as the field `await_index` of the RPC argument. That field is additive: an issue object running older code ignores it, and one running newer code that receives no such field waits, as before.
 
-**Behind the cache**, the ruleset's route asks all three replicas at once, each within `LIMITS.rpc_flag_replica_ms` (300 ms), and answers the greatest `(version, change_id)` among those that answered. One answer is enough. If none answered it answers `503`, so the cache goes on serving what it has (`stale-if-error`). A replica that answered with less is sent the greater ruleset behind the answer. The overrides' route reads the account's `AccountConfigDO`, as the revocation route does.
+**Behind the cache**, the ruleset's route asks all three replicas at once, each within `LIMITS.rpc_flag_replica_ms` (300 ms), and answers the greatest `(version, change_id)` among those that answered. One answer is enough. If none answered it answers `503`, so the cache goes on serving what it has (`stale-if-error`). A replica that answered with less is sent the greater ruleset behind the answer (read repair). It is sent what another replica holds, never what one has only accepted. The overrides' route reads the account's `AccountConfigDO`, as the revocation route does.
 
 ## Telemetry
 
@@ -103,7 +104,7 @@ On every authenticated request's `gateway` line:
 
 So "which source served this request" is `flags.source` and `overrides.source`; `stale` or a `defaults` whose reason is not `never_written` means the record could not be read in time.
 
-One `flags.replicas` line per read behind the cache: `replica.0.ms`, `replica.0.outcome` (`answered`, `timeout`, `error`), `replica.0.version` (-1: no answer), the same for replicas 1 and 2, `replicas.answered`, and the `flags.version` chosen (-1: none). One `flags.write` line per operator write: `flags.record` (`ruleset` or `overrides`), `flags.version`, `outcome`. The cached reads are `read` lines and rows of `issues.reads` like every other cached read. Each call's duration is on its span as `rpc.<site>.ms`, for the sites `flags`, `overrides`, `flags.replica.0` to `flags.replica.2` and `flags.store` (`node bin/bounds.ts`); for `flags` and `overrides` that is the whole read, of which a request waits at most 50 ms.
+One `flags.replicas` line per read behind the cache: `replica.0.ms`, `replica.0.outcome` (`answered`, `timeout`, `error`), `replica.0.version` (-1: no answer), the same for replicas 1 and 2, `replicas.answered`, and the `flags.version` chosen (-1: none). One `flags.write` line per operator write: `flags.record` (`ruleset` or `overrides`), `flags.version`, `outcome` (for the ruleset: `written`, `stale`, `lost`, `contended` or `unavailable`). One `flags.transition` line per `prepare`, `accept` and `store` at a replica: `method`, `outcome` (`granted`, `refused`, `too_large`), `flags.version` held, `flags.offered`, and `flags.round`, the round of the greatest ballot promised. The cached reads are `read` lines and rows of `issues.reads` like every other cached read. Each call's duration is on its span as `rpc.<site>.ms`, for the sites `flags`, `overrides`, `flags.replica.0` to `flags.replica.2` (a read of that replica, or its `prepare` or `accept` in a write) and `flags.store` (`node bin/bounds.ts`); for `flags` and `overrides` that is the whole read, of which a request waits at most 50 ms.
 
 No flag telemetry carries a token, a body or free text. A salt is never logged.
 
@@ -127,9 +128,9 @@ Every write is a whole-document replace, and strict: an unknown field or flag is
 | `200` | | Read, or written. A write answers the new document and its `ETag` |
 | `400` | `invalid_request` | Unknown flag or field, percentage outside 0 to 100 or with more than two decimals, a salt that is not 0 to 64 characters of `A-Z a-z 0-9 . _ -`, a name not in lower case, more than 100 issues for a flag, a document over its size cap, a missing or malformed `If-Match`, an unknown query parameter, a malformed account name |
 | `403` | `forbidden` | Not an operator token |
-| `409` | `conflict` | Global ruleset only: another change was written at the same time and is the one that stands. Read again |
+| `409` | `conflict` | Global ruleset only: another change was written at the same time and is the one that stands, or was being written and this one gave way. Either way this change was not written. Read again |
 | `412` | `precondition_failed` | `If-Match` is not the current version. Read again |
-| `503` | `unavailable` | Global ruleset: fewer than two of the three replicas answered. Overrides: the account's config object did not answer. On a write the outcome is unknown: send the same request again |
+| `503` | `unavailable` | Global ruleset: fewer than two of the three replicas answered at some step. Overrides: the account's config object did not answer. On a write the outcome is unknown: send the same request again |
 
 A write is safe to send again. If the first attempt did happen, the retry finds its own document current, one version past its `If-Match`, and is answered `200` with it instead of writing a second time.
 
@@ -153,11 +154,36 @@ curl -si -X PUT https://$HOST/v1/flags -H "Authorization: Bearer $OPERATOR_TOKEN
 
 ### The write protocol for the global ruleset
 
-1. Read all three replicas, each within 300 ms. Fewer than two answers: `503`.
-2. The current ruleset is the greatest among the answers. `If-Match` must be its version: otherwise `412` (or the replay above).
-3. Send `store` of version + 1, with a fresh `change_id`, to all three.
-4. Read all three back. If a replica holds something greater, another change won: `409`. Otherwise, if at least two hold this `change_id`: `200`. Otherwise `503`, outcome unknown.
-5. After a `200`, the isolate that took the write holds the new ruleset at once, and the `flags` cache tag is purged, best effort.
+Which document becomes version `n + 1` is agreed by the replicas before any of them stores it: single-decree Paxos, run once per version. Until 2026-12-06 a writer simply stored to all three and the greater `change_id` won, so a write answered `200` could later lose to a concurrent one sitting on a replica it had not reached.
+
+A writer has a **ballot** `(round, change_id)`, compared in that order; the `change_id` is fresh for every request, so no two ballots are equal. Beside the ruleset it holds, a replica keeps the state of the one agreement that is open for it, the one on the version after the one it holds: the greatest ballot it has **promised**, and the last ruleset it **accepted** with the ballot it was accepted under. A `prepare` or `accept` about any other version is refused. When the replica comes to hold that version, that state is over.
+
+1. **Read** all three replicas, each within 300 ms. Fewer than two answers: `503`. The current ruleset is the greatest among the answers, version `n`. `If-Match` must be `n`: otherwise `412`, or the replay described above, which only stores the current ruleset again.
+2. **Catch up**: `store` the current ruleset to any replica that answered with less, so that it can take part.
+3. **Prepare** version `n + 1` at all three, under a ballot whose round is one more than the greatest round the replicas reported in step 1. A replica that has promised no greater ballot promises this one, and answers with what it has accepted for `n + 1`, if anything. Fewer than two promises: nothing was proposed, so the change is not written. `409` if a replica already holds `n + 1` or has promised a greater ballot, else `503`.
+4. **Accept**: the document to agree on is the one accepted under the greatest ballot among those the promising replicas reported, and the writer's own only if they reported none. It is sent to all three, and a replica accepts it unless it has promised a greater ballot since. Once two accept it, it is version `n + 1`. Fewer than two: `409` if a replica already holds `n + 1`, or if all three answered and none accepted (no replica holds this change, so it is not written); otherwise `503`, outcome unknown.
+5. **Store** it to all three. Two hold it: `200` if it is the document this request asked for, and `409` if it was another writer's that this one had to finish. Fewer than two: `503`; the document is version `n + 1` all the same, and a retry finds it.
+6. After a `200`, the isolate that took the write holds the new ruleset at once, and the `flags` cache tag is purged, best effort.
+
+A write is four or five rounds of calls, each bounded by 300 ms. Reads are unchanged: one `read` of each replica, and the greatest ruleset held.
+
+**Why a version is only ever one document.** Say two replicas accepted document D for version `n + 1` under ballot b. Take any writer with a greater ballot b′ that gets as far as step 4. It holds promises from two replicas, and any two of three share one with the two that accepted D. That replica accepted D before it promised b′, because after promising b′ it would have refused b. So it reported an accepted document to the writer. The greatest ballot reported is at least b, and (by the same argument applied to every ballot between b and b′) every document accepted under a ballot from b up is D. So the writer proposes D. Every `accept` after D was agreed on therefore carries D, and no other document is ever accepted by two replicas for that version. A replica that has come to hold `n + 1` and dropped its agreement state makes no promise for `n + 1` any more, so it is never the shared replica that reports nothing.
+
+**Why only an agreed document is ever stored.** `store` is sent from three places: step 5, after two replicas accepted the document; step 2 and the replay, which send a ruleset a replica already held; and read repair, the same. The ruleset every replica held when this protocol was introduced counts as agreed. By induction every ruleset any replica holds was agreed on, and an accepted document is never shown by `read`. With the paragraph above: all replicas that hold version `n + 1` hold the same document, and so does every reader.
+
+**Why a `200` stands.** It is sent only after two replicas accepted the document and two hold it. Any two replicas a later read or write reaches include one of them, so every later write sees version `n + 1` and must name it in `If-Match`.
+
+The cases considered, each also run by the tests (`test/core/flags.test.ts` explores every interleaving of two writers of one version with lost, late and repeated messages; `test/faults/flags.test.ts` runs the first, third and fourth below against the real replicas):
+
+| Case | What happens |
+|---|---|
+| Two writers read the same version and both prepare | They hold the same round, so their `change_id`s order them. The lesser is refused, at `prepare` or at `accept`, by every replica the greater reached first. If no replica accepted its document it is answered `409`, not written. If one did, `503`: the greater writer either never sees that document and writes its own, or finds it and finishes it. If two did before the greater prepared there, the lesser is answered `200`, and the greater finds that document, finishes it, and is itself answered `409` |
+| A writer stops after `prepare` | Its promises stay. The next writer reads that round, uses the next, and is promised. Nothing was accepted, so it writes its own document |
+| A writer stops after `accept` | If two replicas accepted, the document is version `n + 1` though no read shows it yet. The next writer is promised by at least one of them, finishes that document, and is answered `409` (or `200`, if it is the same document sent again). If one replica accepted, the next writer finishes that document if that replica is among its promises, and otherwise replaces it with its own: either way one document is agreed on |
+| A replica is unreachable for the whole write, and returns holding another writer's accepted document for that version | It never stored it, so no read shows it and repair never spreads it. The first `store` or read repair that reaches it gives it the agreed document, and its agreement state for that version is over. The other writer's late `accept` is refused everywhere |
+| A replica is unreachable for `prepare` and back for `accept` | It promised nothing, so it accepts, which is also a promise under that ballot. The argument above only needs two acceptors |
+| A replica is behind (it missed the last version) | It refuses `prepare` and `accept` for `n + 1` until step 2, a `store` or a repair brings it up; the other two are enough |
+| A message is repeated, or arrives after its writer gave up | The same `prepare` or `accept` again changes nothing. A late one is refused if a greater ballot was promised or the version is held; if it is accepted, it is one acceptance under a ballot that every later writer outranks and reads |
 
 An account's overrides are written by one object in one transaction, so that write has no such protocol: the object compares `If-Match` with the version it holds.
 
@@ -167,7 +193,7 @@ An account's overrides are written by one object in one transaction, so that wri
 |---|---|---|
 | A request's wait for a flag record | 50 ms | `LIMITS.rpc_flags_ms` |
 | The read itself, behind the request | 1 s | `LIMITS.rpc_flags_fill_ms` |
-| One replica read or store | 300 ms | `LIMITS.rpc_flag_replica_ms` |
+| One replica read, prepare, accept or store | 300 ms | `LIMITS.rpc_flag_replica_ms` |
 | The overrides read behind the cache, and the operator's calls to the account object | 5 s | `LIMITS.rpc_config_ms` |
 | Global ruleset | 256 KiB | `FLAG_LIMITS.ruleset_bytes` |
 | Account overrides | 16 KiB, 100 issues per flag | `FLAG_LIMITS` |
@@ -183,8 +209,9 @@ An account's overrides are written by one object in one transaction, so that wri
 
 - A flag record that cannot be read never fails a request and never holds one up for more than 50 ms. The request is decided by an older copy, or by the defaults.
 - Within one isolate the ruleset never goes backwards, and neither do an account's overrides.
-- A ruleset write answered `200` is held by at least two of the three replicas, and no replica that answered held anything greater.
-- Replicas converge: read repair and any later write bring a lagging replica up to the greatest ruleset.
+- A ruleset write answered `200` is that version for good. Two of the three replicas accepted it before any replica stored it, at least two hold it when the answer is sent, and no other document is ever that version on any replica. It is replaced only by a later write whose `If-Match` named it.
+- A version of the ruleset names one document: `ETag` (the version) tells any two documents apart.
+- Replicas converge: read repair and any later write bring a lagging replica up to the greatest ruleset, and neither spreads a ruleset that was not agreed on.
 - A flag decision is a pure function of the flag, the two records and the request's account, namespace and issue.
 
 **Not guaranteed**
@@ -193,8 +220,9 @@ An account's overrides are written by one object in one transaction, so that wri
 - **Different isolates can decide differently for a few seconds** after a change, and a new isolate that cannot read a record decides by the defaults while an older one decides by its stale copy.
 - **A flag never changes a request already in flight**: flags are decided once, at the start.
 - **Writes need two of three replicas.** With two unreachable the ruleset cannot be changed; requests go on being served from what is cached.
-- **A `503` on a write says nothing about whether it happened.** A store that reached one replica can still become the current ruleset later, through read repair.
-- **A `200` can be superseded by a concurrent writer it could not see.** If another writer's store of the same version, with a greater `change_id`, sits on a replica that did not answer this writer's reads, that other change becomes the current one when the replica returns. Both writers named the same `If-Match`, so this is one of two concurrent changes winning, not an old document returning, but the writer answered `200` is not the one that stands, and `ETag` (the version alone) does not tell the two documents apart. Operators changing the global ruleset should not do so concurrently, and should read back after a write made during an outage.
+- **A `503` on a write says nothing about whether it happened**, and neither does a write that was never answered. Its document may already be the next version, or may become it later: when the next write finds it accepted by a replica and finishes it, or when read repair spreads it from the one replica that stored it. It can only ever become the version after the one its `If-Match` named, and never once another document is that version. Send the same request again to find out: it is answered `200` if the document is that version, `412` if another is.
+- **Two writes at the same time can both fail.** Each can outrank the other at a different step, and then both are answered `409` or `503` and neither is written. Nothing is retried for the operator: read again and send one of them.
+- **The replicas must keep what they stored.** The agreement rests on a replica remembering its promises, as any such protocol does. Durable Object storage is the only place they are kept.
 - **`X-Indexed: false` from `index_await_put` is not a failure.** The row is sent either way; the answer only stops waiting for it.
 
 ## Measured in production (2026-12-06, 07:10-07:40 UTC)
@@ -202,7 +230,7 @@ An account's overrides are written by one object in one transaction, so that wri
 One client in one place (EWR). The isolate's in-memory copy was off (`MEMO_MS=0`) for the read sweeps, so
 every request asked the cache; with it on, most requests ask nothing. Percentiles are Basin estimates.
 
-**Operator write.** `PUT /v1/flags`: 767-818 ms (22 writes). `GET /v1/flags`: about 320 ms. Stale `If-Match`: 412.
+**Operator write.** `PUT /v1/flags`: 767-818 ms (22 writes), measured with the earlier three-round protocol (read, store, read back). The agreement takes one round more and has not been measured in production. `GET /v1/flags`: about 320 ms. Stale `If-Match`: 412.
 
 **Replicas, from the cached route's location.** Answer time, median: replica 0 (wnam hint) 81 ms, replica 1
 (weur hint) 85 ms, replica 2 (apac hint) 280 ms, which also timed out at 300 ms in 4 of 64 reads.

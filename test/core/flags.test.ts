@@ -2,7 +2,7 @@
 // the rule by which three replicas settle on one ruleset.
 import { expect, test } from "vitest";
 import * as F from "../../src/core/flags.ts";
-import { none, some } from "../../src/core/option.ts";
+import { none, option, some, somes } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
 
 const ruleset = (flags: F.Ruleset["flags"]): Option<F.Ruleset> => some({ version: 1, change_id: "c", flags });
@@ -105,6 +105,84 @@ test("replicas converge: lost, repeated and reordered stores from two concurrent
   expect(outcomes.filter((o) => o.went_back || !o.exact || !o.agreed)).toEqual([]);
   // two writers of the same version: every replica that saw both keeps the same one
   expect(F.storeStep(F.storeStep(F.EMPTY_RULESET, OFFERS[0] as F.Ruleset), OFFERS[1] as F.Ruleset)).toEqual(F.storeStep(F.storeStep(F.EMPTY_RULESET, OFFERS[1] as F.Ruleset), OFFERS[0] as F.Ruleset));
+});
+
+// ---- the agreement on one version --------------------------------------------------------------------
+// Every interleaving of two writers that both read version 0 and both try to write version 1, over three replicas.
+// A writer's message to a replica is either answered or the writer hears nothing, and then the message
+// arrived all the same, or never did, or (an accept) may still arrive at any later time, any number of times.
+// A writer that stops is one whose remaining messages all go unanswered. A ruleset that two replicas accepted
+// for some writer may be stored at any replica at any later time: that covers the writer's own stores, lost
+// or late or repeated, and every read repair.
+// `choose` is how a writer holding promises picks what to propose: F.proposalFor in the real writer.
+type Phase = "prepare" | "accept" | "done";
+type Sent = Readonly<{ replica: number; message: F.ReplicaMessage }>;
+type Writer = Readonly<{ ballot: F.Ballot; mine: F.Ruleset; phase: Phase; next: number; grants: number; reported: readonly F.Accepted[]; proposed: F.Ruleset }>;
+type World = Readonly<{ replicas: readonly F.Replica[]; writers: readonly Writer[]; astray: readonly Sent[]; agreed: readonly F.Ruleset[] }>;
+type Choose = (mine: F.Ruleset, reported: readonly F.Accepted[]) => F.Ruleset;
+const writerOf = (round: number, writer: string): Writer => {
+  const mine: F.Ruleset = { version: 1, change_id: writer, flags: {} };
+  return { ballot: { round, writer }, mine, phase: "prepare", next: 0, grants: 0, reported: [], proposed: mine };
+};
+const messageOf = (w: Writer): F.ReplicaMessage => (w.phase === "prepare" ? { t: "prepare", version: 1, ballot: w.ballot } : { t: "accept", ballot: w.ballot, ruleset: w.proposed });
+const deliver = (world: World, sent: Sent): Readonly<{ world: World; step: F.ReplicaStep }> => {
+  const step = F.replicaStep(world.replicas[sent.replica] as F.Replica, sent.message);
+  return { world: { ...world, replicas: world.replicas.map((r, i) => (i === sent.replica ? step.replica : r)) }, step };
+};
+// The writer after its message to one replica: with the reply, or with none. After the third, the next phase.
+const advanced = (w: Writer, reply: readonly F.ReplicaStep[], choose: Choose): Readonly<{ writer: Writer; agreed: readonly F.Ruleset[] }> => {
+  const grants = w.grants + reply.filter((r) => r.granted).length;
+  const reported = [...w.reported, ...(w.phase === "prepare" ? reply.filter((r) => r.granted).flatMap((r) => (r.replica.proposal.accepted.t === "some" ? [r.replica.proposal.accepted.value] : [])) : [])];
+  const going: Writer = { ...w, next: w.next + 1, grants, reported };
+  const moved: Writer = going.next < 3 ? going : going.phase === "prepare" && grants >= 2 ? { ...going, phase: "accept", next: 0, grants: 0, proposed: choose(w.mine, reported) } : { ...going, phase: "done" };
+  return { writer: moved, agreed: going.next === 3 && w.phase === "accept" && grants >= 2 ? [w.proposed] : [] };
+};
+const events = (world: World, choose: Choose): readonly World[] => {
+  const replace = (base: World, index: number, to: Readonly<{ writer: Writer; agreed: readonly F.Ruleset[] }>): World => ({
+    ...base,
+    writers: base.writers.map((w, i) => (i === index ? to.writer : w)),
+    agreed: [...base.agreed, ...to.agreed.filter((a) => !base.agreed.some((b) => b.change_id === a.change_id))].toSorted((a, b) => (a.change_id < b.change_id ? -1 : 1)),
+  });
+  const sending = world.writers.map((w, index) => ({ w, index })).filter(({ w }) => w.phase !== "done");
+  const sends = sending.flatMap(({ w, index }) => {
+    const sent: Sent = { replica: w.next, message: messageOf(w) };
+    const answered = deliver(world, sent);
+    const astray: World = sent.message.t === "accept" ? { ...world, astray: [...world.astray.filter((other) => other.replica !== sent.replica || JSON.stringify(other) !== JSON.stringify(sent)), sent].toSorted((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)) } : world;
+    return [replace(answered.world, index, advanced(w, [answered.step], choose)), replace(answered.world, index, advanced(w, [], choose)), replace(astray, index, advanced(w, [], choose))];
+  });
+  const late = world.astray.map((sent) => deliver(world, sent).world);
+  const stores = world.agreed.flatMap((agreed) => [0, 1, 2].map((replica) => deliver(world, { replica, message: { t: "store", ruleset: agreed } }).world));
+  return [...sends, ...late, ...stores];
+};
+// How many distinct rulesets are, anywhere, version 1: held by a replica, or agreed on by two for some writer.
+const versionOnes = (world: World): number => new Set([...world.replicas.filter((r) => r.held.version === 1).map((r) => r.held.change_id), ...world.agreed.map((a) => a.change_id)]).size;
+const explore = (writers: readonly Writer[], choose: Choose): Readonly<{ states: number; split: boolean }> => {
+  const seen = new Set<string>();
+  const stack: World[] = [{ replicas: [F.NEW_REPLICA, F.NEW_REPLICA, F.NEW_REPLICA], writers, astray: [], agreed: [] }];
+  const found = { split: false };
+  while (stack.length > 0 && !found.split) {
+    somes([option(stack.pop())])
+      .map((world) => ({ world, key: JSON.stringify(world) }))
+      .filter(({ key }) => !seen.has(key))
+      .forEach(({ world, key }) => {
+        seen.add(key);
+        found.split = versionOnes(world) > 1;
+        events(world, choose).forEach((next) => stack.push(next));
+      });
+  }
+  return { states: seen.size, split: found.split };
+};
+
+test("the agreement: whatever is lost, late, repeated or interleaved, only one ruleset is ever version n + 1", () => {
+  // two writers that saw the same round: the ballot of "b" outranks that of "a"
+  const safe = explore([writerOf(1, "a"), writerOf(1, "b")], F.proposalFor);
+  expect([safe.split, safe.states > 10_000]).toEqual([false, true]);
+  // the control: a writer that proposes its own ruleset whatever the promising replicas report splits version 1
+  expect(explore([writerOf(1, "a"), writerOf(2, "b")], (mine) => mine).split).toBe(true);
+  // a replica takes no part in an agreement about a version that is not the one after the one it holds
+  const behind = F.replicaStep(F.NEW_REPLICA, { t: "prepare", version: 2, ballot: { round: 1, writer: "a" } });
+  const ahead = F.replicaStep({ held: { version: 1, change_id: "a", flags: {} }, proposal: F.NEW_REPLICA.proposal }, { t: "accept", ballot: { round: 9, writer: "z" }, ruleset: { version: 1, change_id: "z", flags: {} } });
+  expect([behind.granted, ahead.granted, ahead.replica.held.change_id]).toEqual([false, false, "a"]);
 });
 
 test("a conditional write applies on the version it read, replays as itself, and is stale otherwise", () => {

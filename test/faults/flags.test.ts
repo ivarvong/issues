@@ -5,14 +5,15 @@
 //
 // The clock: an isolate trusts its copy of a flag record for LIMITS.trust_ms (25 s). `later()` moves this file's clock past
 // that, so the next request reads again. The clock only ever moves forward.
-import { env } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { afterEach, expect, test, vi } from "vitest";
 import type { Decoder } from "../../src/core/decode.ts";
-import { int, json, object, str } from "../../src/core/decode.ts";
+import { anything, int, json, object, record, str } from "../../src/core/decode.ts";
+import type * as F from "../../src/core/flags.ts";
 import { andThen, getOr, map, none, option } from "../../src/core/option.ts";
 import type { Site } from "../../src/rpc.ts";
 import { door } from "../../src/rpc.ts";
-import { call, get, header, idem, mint, read, send } from "../support/client.ts";
+import { call, errorCode, get, header, idem, mint, read, send } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -159,3 +160,90 @@ test("hedge_entity_reads off for an account: a slow read of its issue is sent on
   const twice = await get(plain, "/v1/namespaces/main/issues/one");
   expect([once.status, calls_unhedged, twice.status, sent.entity]).toEqual([200, 1, 200, 2]);
 }, 20_000);
+
+// ---- two writers of one version ---------------------------------------------------------------------
+// The replicas agree on which ruleset is the next version before any of them stores it (docs/flags.md), so a
+// write answered 200 is that version for good. The other writer here is either a second request, or calls
+// made straight to the replicas: a writer that got part of the way and stopped.
+const replica = (index: number) => exports.FlagReplicaDO.getByName(`flags-${index}`);
+const heldBy = async (index: number): Promise<readonly [number, string]> => {
+  const reply = await replica(index).read({ replica: `flags-${index}` });
+  return [reply.ruleset.version, reply.ruleset.change_id];
+};
+// Another writer's ruleset for `version`, promised and accepted by the replicas named, and stored by none.
+const acceptedAt = async ({ indices, ballot, ruleset }: Readonly<{ indices: readonly number[]; ballot: F.Ballot; ruleset: F.Ruleset }>): Promise<readonly boolean[]> =>
+  Promise.all(indices.map(async (index) => {
+    await replica(index).prepare({ replica: `flags-${index}`, version: ruleset.version, ballot });
+    return (await replica(index).accept({ replica: `flags-${index}`, ballot, ruleset })).granted;
+  }));
+const put = (flags: unknown, version: number): Promise<Got> => send(TEST_MAGIC_TOKEN, "PUT", "/v1/flags", { flags }, { "if-match": `"${version}"` });
+const shown = async (): Promise<readonly [number, unknown]> => {
+  const got = await get(TEST_MAGIC_TOKEN, "/v1/flags");
+  return [versionOf(got), getOr<unknown>(map(read(got, object({ flags: record(anything) })), (b) => b.flags), "unreadable")];
+};
+const percent = (percentage: number): Readonly<Record<string, unknown>> => ({ index_await_put: { percentage, salt: "" } });
+
+test("two operators replace the same version at once: one is answered 200, the other 409, and every replica holds the first one's document", async () => {
+  const [current] = await shown();
+  // both writers have read the replicas before either hears an answer: both see `current`, and the same round
+  const made = { reads: 0 };
+  const both = Promise.withResolvers<boolean>();
+  vi.spyOn(door, "pass").mockImplementation((at, work) => {
+    made.reads += REPLICA_SITES.includes(at) ? 1 : 0;
+    const held = REPLICA_SITES.includes(at) && made.reads <= 6;
+    (made.reads === 6 ? [true] : []).forEach((ready) => both.resolve(ready));
+    return held ? work().then((answer) => both.promise.then(() => answer)) : pass(at, work);
+  });
+  const [low, high] = await Promise.all([put(percent(10), current), put(percent(90), current)]);
+  heal();
+  expect([low.status, high.status].toSorted((a, b) => a - b)).toEqual([200, 409]);
+  const [winner, loser] = low.status === 200 ? [percent(10), percent(90)] : [percent(90), percent(10)];
+  expect(await shown()).toEqual([current + 1, winner]);
+  const held = await Promise.all([0, 1, 2].map(heldBy));
+  expect(new Set(held.map((h) => `${h[0]}/${h[1]}`)).size).toBe(1);
+  // the one that lost is told so, and its document on the old version stays refused
+  expect((await put(loser, current)).status).toBe(412);
+  expect(await setFlags({})).toBe(current + 2);
+});
+
+test("a writer that stopped once two replicas had accepted its ruleset: the next write finishes that one and loses to it, and the same document again is the write that happened", async () => {
+  const [current] = await shown();
+  const stopped: F.Ruleset = { version: current + 1, change_id: "stopped", flags: { index_await_put: { percentage: 33, salt: "" } } };
+  expect(await acceptedAt({ indices: [0, 1], ballot: { round: 7, writer: "stopped" }, ruleset: stopped })).toEqual([true, true]);
+  expect((await shown())[0]).toBe(current); // accepted is not held: no read shows it yet
+  const other = await put(percent(66), current);
+  expect([other.status, errorCode(other)]).toEqual([409, "conflict"]);
+  expect([await shown(), await Promise.all([0, 1, 2].map(heldBy))]).toEqual([[current + 1, percent(33)], [0, 1, 2].map(() => [current + 1, "stopped"])]);
+  const again = await put(percent(33), current);
+  expect([again.status, versionOf(again)]).toEqual([200, current + 1]);
+  expect(await setFlags({})).toBe(current + 2);
+});
+
+test("a write answered 200 while one replica was unreachable stands when that replica returns holding another writer's ruleset for the same version", async () => {
+  const token = await mint("flag-faults-superseded");
+  const [current] = await shown();
+  // the other writer reached replica 2 alone, under a ballot that outranks any other, and stopped
+  const ballot: F.Ballot = { round: 99, writer: "zzzz" };
+  const other: F.Ruleset = { version: current + 1, change_id: "zzzz", flags: { index_await_put: { percentage: 1, salt: "" } } };
+  expect(await acceptedAt({ indices: [2], ballot, ruleset: other })).toEqual([true]);
+  // replica 2 is unreachable for the whole write: its read, its part in the agreement, and its store (stores
+  // are sent to replicas 0, 1 and 2 in that order)
+  const sent = { stores: 0 };
+  vi.spyOn(door, "pass").mockImplementation((at, work) => {
+    sent.stores += at === "flags.store" ? 1 : 0;
+    return at === "flags.replica.2" || (at === "flags.store" && sent.stores % 3 === 0) ? Promise.reject(new Error("injected: dropped")) : pass(at, work);
+  });
+  const written = await put(percent(50), current);
+  heal();
+  expect([written.status, versionOf(written), (await heldBy(2))[0]]).toEqual([200, current + 1, current]);
+  // the replica is back, and so is the other writer: no replica accepts its ruleset now, and no read shows it
+  expect(await acceptedAt({ indices: [0, 1], ballot, ruleset: other })).toEqual([false, false]);
+  expect(await shown()).toEqual([current + 1, percent(50)]);
+  // read repair (a request whose isolate reads the ruleset again) brings replica 2 to what was written
+  later();
+  expect((await get(token, "/v1/namespaces")).status).toBe(200);
+  await settle(200);
+  const [first, second, third] = [await heldBy(0), await heldBy(1), await heldBy(2)];
+  expect([third[0], third[1] === "zzzz", third[1] === first[1], second[1] === first[1]]).toEqual([current + 1, false, true, true]);
+  expect(await setFlags({})).toBe(current + 2);
+});

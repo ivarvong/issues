@@ -1028,7 +1028,7 @@ const putFlags = async ({ ctx, request, url, now, sent }: Readonly<{ ctx: Ctx; r
       ? invalid(rules.error)
       : (async (): Promise<Answer> => {
           const { written, touched } = await writeRuleset({ ctx, if_version: input.value[1], flags: rules.value, change_id: crypto.randomUUID() });
-          wrote("ruleset", written.t === "written" ? written.ruleset.version : written.t === "unavailable" ? -1 : written.current.version, written.t);
+          wrote("ruleset", written.t === "written" ? written.ruleset.version : written.t === "unavailable" || written.t === "contended" ? -1 : written.current.version, written.t);
           switch (written.t) {
             case "written":
               noteRuleset(written.ruleset, now);
@@ -1038,6 +1038,8 @@ const putFlags = async ({ ctx, request, url, now, sent }: Readonly<{ ctx: Ctx; r
               return stale("the flags", touched);
             case "lost":
               return refuse({ status: 409, code: "conflict", message: "another change to the flags was written at the same time and is the one that stands: read them again", touched });
+            case "contended":
+              return refuse({ status: 409, code: "conflict", message: "another change to the flags was being written at the same time, and this one was not written: read them again", touched });
             case "unavailable":
               return refuse({ status: 503, code: "unavailable", message: "fewer than two of the three flag replicas confirmed: whether the change was made is not known. Send the same request again", touched });
           }
