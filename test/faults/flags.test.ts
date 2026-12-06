@@ -247,3 +247,29 @@ test("a write answered 200 while one replica was unreachable stands when that re
   expect([third[0], third[1] === "zzzz", third[1] === first[1], second[1] === first[1]]).toEqual([current + 1, false, true, true]);
   expect(await setFlags({})).toBe(current + 2);
 });
+
+// ---- version skew: replicas that run the code from before the wire method ---------------------------------
+// Every stub of a replica made while this is in force is of an "old" object: its `rpc` fails as the runtime
+// fails a method that does not exist, and its four older methods work.
+const oldReplicas = (): void => {
+  const getByName = exports.FlagReplicaDO.getByName.bind(exports.FlagReplicaDO);
+  vi.spyOn(exports.FlagReplicaDO, "getByName").mockImplementation((name, options) => {
+    const stub = getByName(name, options);
+    return new Proxy(stub, { get: (target, key): unknown => (key === "rpc" ? () => Promise.reject(new TypeError('The RPC receiver does not implement the method "rpc".')) : Reflect.get(target, key)) });
+  });
+};
+
+test("replicas from before the wire method: every call is answered `unsupported`, falls back to the method it replaces, and a write and a read still work", async () => {
+  const [current] = await shown();
+  const lines = logged();
+  oldReplicas();
+  const written = await put(percent(42), current);
+  expect([written.status, versionOf(written), await shown()]).toEqual([200, current + 1, [current + 1, percent(42)]]);
+  const calls = lines().filter((l) => l.includes('"span":"rpc.call"')).map((l) => JSON.parse(l) as Readonly<Record<string, unknown>>);
+  const unsupported = calls.filter((l) => l["object"] === "FlagReplicaDO" && l["outcome"] === "unsupported" && l["reason"] === "no_method");
+  // the write: 3 reads, 3 prepares, 3 accepts, 3 stores; then the read: 3 more. Each once through `rpc`, then once the old way.
+  expect([unsupported.length, [...new Set(unsupported.map((l) => l["kind"]))].toSorted((a, b) => (String(a) < String(b) ? -1 : 1)), calls.filter((l) => l["object"] === "" && String(l["site"]).startsWith("flags.") && l["outcome"] === "answered").length]).toEqual([15, ["accept", "prepare", "read", "store"], 15]);
+  heal();
+  // the replicas hold what was written the old way, and the wire method carries on from it
+  expect([await Promise.all([0, 1, 2].map(async (index) => (await heldBy(index))[0])), await setFlags({})]).toEqual([[current + 1, current + 1, current + 1], current + 2]);
+});

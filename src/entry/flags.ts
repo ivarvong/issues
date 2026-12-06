@@ -3,21 +3,21 @@
 // (entry/gateway.ts), which needs two. Design, guarantees and limits: docs/flags.md.
 //
 // A replica is a Durable Object named flags-0, flags-1 or flags-2, outside any jurisdiction, placed by a
-// location hint the first time it is reached. Every call here is bounded (LIMITS.rpc_flag_replica_ms) and
-// every replica method is idempotent, so a call may be sent again.
+// location hint the first time it is reached. Every call here goes through the RPC library (`tell`, below;
+// docs/rpc.md): bounded by REPLICA_POLICY, on a new stub for every attempt, and every message is naturally
+// idempotent, so a call may be sent again.
 //
 // A read is one step: ask, and take the greatest ruleset held. A write is an agreement among the replicas on
 // which ruleset is the next version, and nothing is stored anywhere until two of the three have agreed.
 import { canonical } from "../core/decode.ts";
 import * as F from "../core/flags.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, map, none, option, some, somes } from "../core/option.ts";
+import { getOr, map, none, some, somes } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Location } from "../core/token.ts";
 import type { Touched } from "../core/types.ts";
-import type { AgreementReply, ReplicaReply } from "../do/flag-replica.ts";
-import type { ReplicaSite } from "../rpc.ts";
-import { ask, call, stubOf } from "../rpc.ts";
+import type { Asked, ReplicaSite } from "../rpc.ts";
+import { addressOf, ask, send, stubOf } from "../rpc.ts";
 import { policy } from "../rpc/policy.ts";
 import type { Attrs } from "../telemetry.ts";
 
@@ -34,20 +34,64 @@ export const REPLICA_POLICY = policy({ total_ms: LIMITS.rpc_flag_replica_ms, att
 // Two of three: any two such sets share a replica, so a read of two sees every write that two confirmed.
 const MAJORITY = 2;
 
-const stubFor = (ctx: Ctx, replica: Replica) => stubOf({ namespace: ctx.exports.FlagReplicaDO, place: { jurisdiction: "", location_hint: replica.location_hint }, name: replica.name, bound_ms: LIMITS.rpc_flag_replica_ms });
+const place = (replica: Replica) => ({ jurisdiction: "", location_hint: replica.location_hint }) as const;
+
+// ---- one message to one replica ------------------------------------------------------------------------
+// A replica that answered: its reply, and the touch it was.
+type Told = Readonly<{ reply: F.ReplicaReply; touched: Touched }>;
+type Telling = Readonly<{ ctx: Ctx; replica: Replica; site: ReplicaSite | "flags.store"; message: F.ReplicaMessage }>;
+// The fallback for `unsupported`: the replica runs code from before the wire method `rpc` (the deploy that
+// added `rpc` did not reach it, or was never made). It still has the four methods that `rpc` replaces, so
+// the same message is sent as one of those, on a stub of its own and under the same bound. Both the
+// unsupported call and this one are `rpc.call` lines. This goes when the four methods do.
+const byOldMethod = async ({ ctx, replica, site, message }: Telling): Promise<Asked<F.ReplicaReply>> => {
+  const stub = () => stubOf({ namespace: ctx.exports.FlagReplicaDO, place: place(replica), name: replica.name, bound_ms: LIMITS.rpc_flag_replica_ms });
+  const named = { replica: replica.name };
+  const bare = (old: Readonly<{ ruleset: F.Ruleset; promised: F.Ballot }>): F.ReplicaReply => ({ ruleset: old.ruleset, promised: old.promised, granted: true, accepted: none });
+  const agreed = (old: F.ReplicaReply): F.ReplicaReply => ({ ruleset: old.ruleset, promised: old.promised, granted: old.granted, accepted: old.accepted });
+  switch (message.t) {
+    case "read":
+      return ask(site, async () => bare(await stub().read(named)), LIMITS.rpc_flag_replica_ms);
+    case "prepare":
+      return ask(site, async () => agreed(await stub().prepare({ ...named, version: message.version, ballot: message.ballot })), LIMITS.rpc_flag_replica_ms);
+    case "accept":
+      return ask(site, async () => agreed(await stub().accept({ ...named, ballot: message.ballot, ruleset: message.ruleset })), LIMITS.rpc_flag_replica_ms);
+    case "store":
+      return ask(site, async () => bare(await stub().store({ ...named, ruleset: message.ruleset })), LIMITS.rpc_flag_replica_ms);
+  }
+};
+// The only way this file reaches a replica.
+const tell = async (telling: Telling): Promise<Asked<Told>> => {
+  const { ctx, replica, site, message } = telling;
+  const sent = await send({ protocol: F.REPLICA_PROTOCOL, address: addressOf({ namespace: ctx.exports.FlagReplicaDO, place: place(replica), name: replica.name }), site, message, policy: REPLICA_POLICY, operation_id: none });
+  const told = (reply: F.ReplicaReply): Asked<Told> => ({ t: "answered", value: { reply, touched: [{ cls: "config", name: replica.name, via: "direct" }] } });
+  switch (sent.t) {
+    case "answered":
+      return told(sent.reply);
+    case "unsupported": {
+      const old = await byOldMethod(telling);
+      return old.t === "answered" ? told(old.value) : old;
+    }
+    case "timeout":
+      return { t: "timeout" };
+    case "error":
+      return { t: "error" };
+  }
+};
+const answered = (asked: readonly Asked<Told>[]): readonly Told[] => asked.flatMap((a) => (a.t === "answered" ? [a.value] : []));
 
 // One replica's answer to a read. `ruleset`: what it holds, when it answered. `promised`: the greatest ballot
-// it has promised for the next version (none also from a replica still running the code before ballots: rpc.ts).
+// it has promised for the next version.
 export type ReplicaAnswer = Readonly<{ index: number; outcome: "answered" | "timeout" | "error"; took_ms: number; ruleset: Option<F.Ruleset>; promised: Option<F.Ballot>; touched: Touched }>;
-const never = (): Promise<ReplicaReply> => new Promise<ReplicaReply>(() => none);
+const never = (): Promise<Told> => new Promise<Told>(() => none);
 // Ask all three at once. `stalled`: replica indices whose read is never sent and never answers (the
 // FLAGS_STALL measurement setting), so each runs into its bound exactly as a stalled replica would.
 export const asking = (ctx: Ctx, stalled: readonly number[]): readonly Promise<ReplicaAnswer>[] =>
   REPLICAS.map(async (replica): Promise<ReplicaAnswer> => {
     const started = Date.now();
-    const asked = await ask(replica.site, () => (stalled.includes(replica.index) ? never() : stubFor(ctx, replica).read({ replica: replica.name })), LIMITS.rpc_flag_replica_ms);
-    const reply = asked.t === "answered" ? some(asked.value) : none;
-    return { index: replica.index, outcome: asked.t, took_ms: Date.now() - started, ruleset: map(reply, (r) => r.ruleset), promised: andThen(reply, (r) => option(r.promised)), touched: getOr(map(reply, (r) => r.touched), []) };
+    const asked = await (stalled.includes(replica.index) ? ask(replica.site, never, LIMITS.rpc_flag_replica_ms) : tell({ ctx, replica, site: replica.site, message: { t: "read" } }));
+    const told = asked.t === "answered" ? some(asked.value) : none;
+    return { index: replica.index, outcome: asked.t, took_ms: Date.now() - started, ruleset: map(told, (t) => t.reply.ruleset), promised: map(told, (t) => t.reply.promised), touched: getOr(map(told, (t) => t.touched), []) };
   });
 export const askReplicas = (ctx: Ctx, stalled: readonly number[]): Promise<readonly ReplicaAnswer[]> => Promise.all(asking(ctx, stalled));
 // The answers so far, as soon as `enough` replicas have answered or every ask has ended. A write is confirmed
@@ -82,7 +126,7 @@ export const replicaAttrs = (answers: readonly ReplicaAnswer[], chosen: Option<F
 });
 
 // A store only ever carries a ruleset that some replica holds, or that two replicas have just accepted.
-const storeTo = (ctx: Ctx, replica: Replica, ruleset: F.Ruleset): Promise<Option<ReplicaReply>> => call("flags.store", () => stubFor(ctx, replica).store({ replica: replica.name, ruleset }), LIMITS.rpc_flag_replica_ms);
+const storeTo = (ctx: Ctx, replica: Replica, ruleset: F.Ruleset): Promise<Asked<Told>> => tell({ ctx, replica, site: "flags.store", message: { t: "store", ruleset } });
 // The replicas that answered with less than the chosen ruleset.
 const lagging = (answers: readonly ReplicaAnswer[], chosen: F.Ruleset): readonly Replica[] =>
   REPLICAS.filter((replica) => answers.some((a) => a.index === replica.index && getOr(map(a.ruleset, (held) => F.newer(chosen, held)), false)));
@@ -117,12 +161,12 @@ export type Write = Readonly<{ written: Written; touched: Touched }>;
 
 const sameRules = (a: F.Ruleset["flags"], b: F.Ruleset["flags"]): boolean => canonical(a) === canonical(b);
 const holds = (target: F.Ruleset) => (held: F.Ruleset): boolean => held.version === target.version && held.change_id === target.change_id;
-const touchedBy = (replies: readonly ReplicaReply[]): Touched => replies.flatMap((r) => r.touched);
+const touchedBy = (told: readonly Told[]): Touched => told.flatMap((t) => t.touched);
 
 // Store a ruleset the replicas agreed on to all three, and judge by what each then holds.
 const settle = async (ctx: Ctx, target: F.Ruleset): Promise<Write> => {
-  const stored = somes(await Promise.all(REPLICAS.map((replica) => storeTo(ctx, replica, target))));
-  const held = stored.map((s) => s.ruleset);
+  const stored = answered(await Promise.all(REPLICAS.map((replica) => storeTo(ctx, replica, target))));
+  const held = stored.map((s) => s.reply.ruleset);
   const greater = F.newest(held.filter((r) => F.newer(r, target)));
   const written: Written = greater.t === "some" ? { t: "lost", current: greater.value } : held.filter(holds(target)).length >= MAJORITY ? { t: "written", ruleset: target } : { t: "unavailable" };
   return { written, touched: touchedBy(stored) };
@@ -130,19 +174,19 @@ const settle = async (ctx: Ctx, target: F.Ruleset): Promise<Write> => {
 
 // One step of the agreement, asked of all three: the replies of those that answered.
 type Step = Readonly<{ ctx: Ctx; ballot: F.Ballot; ruleset: F.Ruleset }>;
-const prepare = async ({ ctx, ballot, ruleset }: Step): Promise<readonly AgreementReply[]> =>
-  somes(await Promise.all(REPLICAS.map((replica) => call(replica.site, () => stubFor(ctx, replica).prepare({ replica: replica.name, version: ruleset.version, ballot }), LIMITS.rpc_flag_replica_ms))));
-const accept = async ({ ctx, ballot, ruleset }: Step): Promise<readonly AgreementReply[]> =>
-  somes(await Promise.all(REPLICAS.map((replica) => call(replica.site, () => stubFor(ctx, replica).accept({ replica: replica.name, ballot, ruleset }), LIMITS.rpc_flag_replica_ms))));
-const granted = (replies: readonly AgreementReply[]): readonly AgreementReply[] => replies.filter((r) => r.granted);
+const prepare = async ({ ctx, ballot, ruleset }: Step): Promise<readonly Told[]> =>
+  answered(await Promise.all(REPLICAS.map((replica) => tell({ ctx, replica, site: replica.site, message: { t: "prepare", version: ruleset.version, ballot } }))));
+const accept = async ({ ctx, ballot, ruleset }: Step): Promise<readonly Told[]> =>
+  answered(await Promise.all(REPLICAS.map((replica) => tell({ ctx, replica, site: replica.site, message: { t: "accept", ballot, ruleset } }))));
+const granted = (told: readonly Told[]): readonly Told[] => told.filter((t) => t.reply.granted);
 
 // A step that fewer than two replicas granted. A replica already holds that version: another change is that
 // version. `surely`: no replica accepted this change and none will (nothing was proposed yet, or all three
 // answered and refused), so if a greater ballot was the reason, the change is known not to be written.
-type Refused = Readonly<{ replies: readonly AgreementReply[]; ballot: F.Ballot; version: number; surely: boolean }>;
+type Refused = Readonly<{ replies: readonly Told[]; ballot: F.Ballot; version: number; surely: boolean }>;
 const refusal = ({ replies, ballot, version, surely }: Refused): Written => {
-  const ahead = F.newest(replies.map((r) => r.ruleset).filter((held) => held.version >= version));
-  const outranked = replies.some((r) => F.outranks(r.promised, ballot));
+  const ahead = F.newest(replies.map((r) => r.reply.ruleset).filter((held) => held.version >= version));
+  const outranked = replies.some((r) => F.outranks(r.reply.promised, ballot));
   return ahead.t === "some" ? { t: "lost", current: ahead.value } : surely && outranked ? { t: "contended" } : { t: "unavailable" };
 };
 
@@ -158,7 +202,7 @@ const agree = async ({ ctx, round, mine }: Readonly<{ ctx: Ctx; round: number; m
   const prepared = await prepare({ ctx, ballot, ruleset: mine });
   const promises = granted(prepared);
   const promised = promises.length >= MAJORITY;
-  const proposed = F.proposalFor(mine, somes(promises.map((p) => p.accepted)));
+  const proposed = F.proposalFor(mine, somes(promises.map((p) => p.reply.accepted)));
   const accepted = promised ? await accept({ ctx, ballot, ruleset: proposed }) : [];
   const agreed = granted(accepted).length >= MAJORITY;
   const settled: Write = agreed ? await settle(ctx, proposed) : { written: { t: "unavailable" }, touched: [] };

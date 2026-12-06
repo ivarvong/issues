@@ -252,6 +252,18 @@ switch (sent.t) { case "answered": ...; case "unsupported": ...; case "timeout":
 
 Ship the object first. `bin/ship.sh` refuses the caller until `rpc.lock` says the object's side has been out for 330 s.
 
+## Moving an object onto the library: `FlagReplicaDO`, in three deploys
+
+Each is shipped with `bin/ship.sh`, which records `rpc.lock`; commit the lock, and wait 330 s before the next (the lock check refuses sooner).
+
+| Deploy | Objects | Callers | During its skew |
+|---|---|---|---|
+| A, expand | serve `rpc` and still serve `read`, `prepare`, `accept`, `store`; all five run the same step on the same state | unchanged: the four old methods | new callers are old callers. Nothing new is called |
+| B, use | unchanged | every call goes through `send` (`tell` in [`src/entry/flags.ts`](../src/entry/flags.ts)); on `unsupported` the same message is sent as the old method it replaces | a B caller that reaches an object from before A is answered `no_method` and falls back, so the call still succeeds, at the cost of a second send inside a second 300 ms. That only happens if A did not reach that object; after A's 330 s it does not happen at all. `node bin/bounds.ts` shows it as `unsupported` for `FlagReplicaDO` |
+| C, contract | the four old methods are removed | the fallback is removed; `unsupported` then counts as that replica not answering, and the other two decide | a caller from B that lingers for seconds only calls an old method after an `unsupported`, which no object gives any more |
+
+The fallback in B is tested against real replicas whose `rpc` fails as a missing method does (`test/faults/flags.test.ts`): a whole operator write and read complete through the old methods, and the wire method carries on from the state they left.
+
 ## Not established
 
 - **The build id in production.** `bindings.versionMetadata()` exists in the installed `cf` config package and types as `WorkerVersionMetadata` (`id`, `tag`, `timestamp`); the local runtime gives every test run one id, so tests see `skew: false` from real ids. That a Durable Object's `env.VERSION.id` is the version the object's code runs, and so differs from a newer caller's during a rollout, is what the binding's documentation implies and is not yet observed: the first deploy's `rpc.served` lines will show it (`node bin/bounds.ts` prints skew by object and kind).
