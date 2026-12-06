@@ -194,3 +194,49 @@ An account's overrides are written by one object in one transaction, so that wri
 - **A `503` on a write says nothing about whether it happened.** A store that reached one replica can still become the current ruleset later, through read repair.
 - **A `200` can be superseded by a concurrent writer it could not see.** If another writer's store of the same version, with a greater `change_id`, sits on a replica that did not answer this writer's reads, that other change becomes the current one when the replica returns. Both writers named the same `If-Match`, so this is one of two concurrent changes winning, not an old document returning, but the writer answered `200` is not the one that stands, and `ETag` (the version alone) does not tell the two documents apart. Operators changing the global ruleset should not do so concurrently, and should read back after a write made during an outage.
 - **`X-Indexed: false` from `index_await_put` is not a failure.** The row is sent either way; the answer only stops waiting for it.
+
+## Measured in production (2026-12-06, 07:10-07:40 UTC)
+
+One client in one place (EWR). The isolate's in-memory copy was off (`MEMO_MS=0`) for the read sweeps, so
+every request asked the cache; with it on, most requests ask nothing. Percentiles are Basin estimates.
+
+**Operator write.** `PUT /v1/flags`: 767-818 ms (22 writes). `GET /v1/flags`: about 320 ms. Stale `If-Match`: 412.
+
+**Replicas, from the cached route's location.** Answer time, median: replica 0 (wnam hint) 81 ms, replica 1
+(weur hint) 85 ms, replica 2 (apac hint) 280 ms, which also timed out at 300 ms in 4 of 64 reads.
+
+**Read latency for the ruleset, as the gateway saw the cache** (about 830 requests a second):
+
+| | Reads | p50 | p99 | p99.9 | p99.99 | max | Over the 50 ms bound |
+|---|---|---|---|---|---|---|---|
+| Waiting for all three replicas (first build) | 48,630 | 2 | | | | 341 | not counted |
+| Answering on the first two (current) | 57,929 | 2 | 12 | 37 | 76 | 355 | 23 (0.04%) |
+
+By cache status, current build: `HIT` 55,225 reads, p50 2, p99 5, p99.9 22, p99.99 43, max 51. `UPDATING`
+2,702 reads, p50 5, p99 42, p99.9 80, max 83. One `MISS` at 355 ms and one `EXPIRED` at 194 ms.
+The refresh behind the cache took a median of 280 ms when it waited for all three replicas and 92 ms once it
+answered on two; the number of readers given the slower `UPDATING` answer roughly halved (5,212 to 2,702 per
+~60,000). The replicas were read 33 times for 57,929 requests. The overrides record: `HIT` p50 2, p99 6,
+p99.9 29, p99.99 48, max 50.
+
+**Replicas stalled** (`FLAGS_STALL`, 20,000 requests a step, every request answered 200 in every step):
+
+| Stalled | What readers saw |
+|---|---|
+| Replica 0 (first build) | Unchanged: `HIT` p50 2, p99 6, p99.9 23 |
+| Replica 0 (current build) | `HIT` p50 2, p99 5, p99.9 21; refresh median 228 ms, since the far replica is now one of the two |
+| Replicas 0 and 1 | Unchanged: `HIT` p50 2, p99 5, p99.9 18; every refresh waits the full 300 ms and uses replica 2 |
+| All three | The route answers 503 after 300 ms; 19,892 of the sampled requests ran on code defaults (`flags.source=defaults`, reason `timeout`). Client latency unchanged (p50 37 ms). The replicas route was asked 1,350 times for 20,000 requests: a request does not wait again within a second of an unanswered read |
+
+**Propagation.** `index_await_put` flipped between 0% and 100%, creates watched for 12 s after each write answered.
+- 4 writers: across 16 flips and 3,300 creates, no create used the old value after the write answered.
+- 80 writers (more isolates): across 6 flips and 26,000 creates, the last create using the old value came
+  0.8, 2.3, 2.8, 3.9, 5.2 and 5.3 s after the write answered. Inside the stated 10 s.
+
+**Not shown by these runs.**
+- `stale-if-error` was not exercised: each step began with a deploy, and every deploy started with a cache
+  `MISS`, so there was no stored copy to serve when all three replicas stalled. Whether a deploy always empties
+  Workers Cache for an entrypoint was seen in every step here but not looked up.
+- Every isolate in the all-stalled step was new, so none held an old copy: the `stale` source was not seen in
+  production (it is covered by the fault tests).
+- One location only. A reader near the apac replica would see different replica timings.

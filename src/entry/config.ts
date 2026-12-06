@@ -27,7 +27,7 @@ import type { Site } from "../rpc.ts";
 import { bounded, cachedFetch, call, named, origin, placeFrom, stubOf } from "../rpc.ts";
 import { cachePolicy, flagsStall, forgetMode, memoMs } from "../settings.ts";
 import { annotate } from "../telemetry.ts";
-import { askReplicas, chosenOf, repair, replicaAttrs } from "./flags.ts";
+import { asking, chosenOf, repair, replicaAttrs, soonest } from "./flags.ts";
 
 const POOL_VERSION = "max-age=31536000, immutable";
 const NAMESPACE_MISSING = "max-age=5";
@@ -82,14 +82,20 @@ const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Ac
 };
 
 // The global flag ruleset: all three replicas are asked at once, each within its bound, and the greatest
-// (version, change_id) among those that answered is the answer. One answer is enough. None: 503, so the
+// (version, change_id) among the first two to answer is the answer (one, if only one answers). None: 503, so the
 // cache keeps serving what it has (stale-if-error). A replica that answered with less is sent the greater
 // one behind the answer. Every such read says how each replica did: one `flags.replicas` line.
 const serveFlags = async (ctx: Ctx): Promise<Response> => {
-  const answers = await askReplicas(ctx, flagsStall());
+  const asks = asking(ctx, flagsStall());
+  const answers = await soonest(asks, 2);
   const chosen = chosenOf(answers);
-  annotate("flags.replicas", replicaAttrs(answers, chosen));
-  map(chosen, (ruleset) => repair(ctx, answers, ruleset));
+  // The line and the repair wait for all three, behind the answer.
+  ctx.waitUntil(
+    Promise.all(asks).then((all) => {
+      annotate("flags.replicas", { ...replicaAttrs(all, chosenOf(all)), "replicas.waited_for": answers.length });
+      return map(chosenOf(all), (ruleset) => repair(ctx, all, ruleset));
+    }),
+  );
   return match(chosen, {
     none: unavailable,
     some: (ruleset) => reply({ status: 200, body: ruleset, cache: cachePolicy("CACHE_FLAGS"), tag: FLAGS_TAG, touched: answers.flatMap((a) => a.touched) }),

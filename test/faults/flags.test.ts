@@ -87,15 +87,15 @@ test.each([0, 1, 2])("replica %i failing, then stalling: the ruleset is still re
   expect(await create(token, "main", "failing")).toEqual([201, "false"]);
   expect(last(failing(), "flags.replicas", { [outcome]: str, "replicas.answered": int, "flags.version": int })).toEqual({ [outcome]: "error", "replicas.answered": 2, "flags.version": version });
   heal();
-  // stalling: the entrypoint waits out that replica's bound (300 ms), the request does not (50 ms): it goes
-  // on with the isolate's copy, and the read finishes behind it and refreshes that copy
+  // stalling: the entrypoint answers from the first two replicas, so the stalled one holds nothing up; its
+  // timeout is only seen in the line written once all three asks have ended
   later();
   const stalling = logged();
   inject([site], "stall");
   const started = real();
   expect(await create(token, "main", "stalling")).toEqual([201, "false"]);
   expect(real() - started).toBeLessThan(250);
-  expect(last(stalling(), "gateway", FLAGS)).toEqual({ "flags.source": "stale", "flags.version": version });
+  expect(last(stalling(), "gateway", FLAGS)).toEqual({ "flags.source": "cache", "flags.version": version });
   await settle(450);
   expect(last(stalling(), "flags.replicas", { [outcome]: str, "replicas.answered": int, "flags.version": int })).toEqual({ [outcome]: "timeout", "replicas.answered": 2, "flags.version": version });
   expect(await create(token, "main", "refreshed")).toEqual([201, "false"]);

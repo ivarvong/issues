@@ -34,15 +34,28 @@ export type ReplicaAnswer = Readonly<{ index: number; outcome: "answered" | "tim
 const never = (): Promise<ReplicaReply> => new Promise<ReplicaReply>(() => none);
 // Ask all three at once. `stalled`: replica indices whose read is never sent and never answers (the
 // FLAGS_STALL measurement setting), so each runs into its bound exactly as a stalled replica would.
-export const askReplicas = (ctx: Ctx, stalled: readonly number[]): Promise<readonly ReplicaAnswer[]> =>
-  Promise.all(
-    REPLICAS.map(async (replica): Promise<ReplicaAnswer> => {
-      const started = Date.now();
-      const asked = await ask(replica.site, () => (stalled.includes(replica.index) ? never() : stubFor(ctx, replica).read({ replica: replica.name })), LIMITS.rpc_flag_replica_ms);
-      const reply = asked.t === "answered" ? some(asked.value) : none;
-      return { index: replica.index, outcome: asked.t, took_ms: Date.now() - started, ruleset: map(reply, (r) => r.ruleset), touched: getOr(map(reply, (r) => r.touched), []) };
+export const asking = (ctx: Ctx, stalled: readonly number[]): readonly Promise<ReplicaAnswer>[] =>
+  REPLICAS.map(async (replica): Promise<ReplicaAnswer> => {
+    const started = Date.now();
+    const asked = await ask(replica.site, () => (stalled.includes(replica.index) ? never() : stubFor(ctx, replica).read({ replica: replica.name })), LIMITS.rpc_flag_replica_ms);
+    const reply = asked.t === "answered" ? some(asked.value) : none;
+    return { index: replica.index, outcome: asked.t, took_ms: Date.now() - started, ruleset: map(reply, (r) => r.ruleset), touched: getOr(map(reply, (r) => r.touched), []) };
+  });
+export const askReplicas = (ctx: Ctx, stalled: readonly number[]): Promise<readonly ReplicaAnswer[]> => Promise.all(asking(ctx, stalled));
+// The answers so far, as soon as `enough` replicas have answered or every ask has ended. A write is confirmed
+// on two of three, so any two answers include every confirmed write: there is nothing to gain by waiting for
+// the third, which is the farthest away (measured 2026-12-06: about 85 ms for the nearest two, 280 ms for the third).
+export const soonest = (asks: readonly Promise<ReplicaAnswer>[], enough: number): Promise<readonly ReplicaAnswer[]> => {
+  const done = Promise.withResolvers<readonly ReplicaAnswer[]>();
+  const ended: ReplicaAnswer[] = [];
+  asks.forEach((one) =>
+    void one.then((answer) => {
+      ended.push(answer);
+      return ended.filter((a) => a.outcome === "answered").length >= enough || ended.length === asks.length ? done.resolve([...ended]) : void 0;
     }),
   );
+  return done.promise;
+};
 const heldBy = (answers: readonly ReplicaAnswer[]): readonly F.Ruleset[] => somes(answers.map((a) => a.ruleset));
 // The greatest (version, change_id) among the replicas that answered. none: none answered.
 export const chosenOf = (answers: readonly ReplicaAnswer[]): Option<F.Ruleset> => F.newest(heldBy(answers));
