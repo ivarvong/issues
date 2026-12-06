@@ -50,7 +50,7 @@ export const LIMITS = {
   list_ms: 10_000,
   // The most bytes of request body that are read. The largest body the API accepts is about 1 MiB of text,
   // which JSON escaping can inflate twelvefold; anything larger is refused before it is held in memory.
-  body_bytes: 16 * 1024 * 1024,
+  body_bytes: 512 * 1024,
 } as const;
 export type Limits = Readonly<Record<keyof typeof LIMITS, number>>;
 

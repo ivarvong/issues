@@ -153,7 +153,7 @@ X-Read-Token: <32 hex>
 | Field | Rule |
 |---|---|
 | `title` | required; 1 to 256 characters, not only spaces |
-| `body` | optional; up to 1,048,576 characters; default `""` |
+| `body` | optional; up to 65,536 characters; default `""` |
 | `labels` | optional; up to 20 different labels, each 1 to 64 characters; case-sensitive |
 | `assignee` | optional; 1 to 128 characters, or `null` for none. Free text: there is no user directory |
 | `creator` | optional; 1 to 128 characters. Defaults to your token's id. It is whatever you send: the service does not verify it |
@@ -221,7 +221,7 @@ X-Read-Token: <32 hex>
 | Edit | `PATCH .../comments/{seq}` `{"body": "..."}` | `200` |
 | Remove | `DELETE .../comments/{seq}` | `204` |
 
-- `body` is 1 to 1,048,576 characters. `author` is optional (1 to 128 characters), defaults to your token's id, and cannot be changed later.
+- `body` is 1 to 65,536 characters. `author` is optional (1 to 128 characters), defaults to your token's id, and cannot be changed later.
 - `seq` counts up from 1 within an issue and is never reused. In a path it is written in plain digits: a sign, a leading zero, a fraction, an exponent or `0` (`-1`, `+1`, `01`, `1.0`, `1e0`) is a `400`.
 - Edit and remove take no `Idempotency-Key`, `If-Match` or `If-None-Match` (`400`): both are idempotent as they are, and an edit is last write wins. Add takes `Idempotency-Key` only.
 - **Paging:** `per_page` is 1 to 100 (default 30), `after` is the last `seq` you have. Follow `Link: <...>; rel="next"` until a response has no `Link` header.
@@ -450,9 +450,10 @@ If-Match is not the current revision of this issue: read it again, then retry
 | Issue key | 128 characters |
 | `Idempotency-Key` | 1 to 128 characters |
 | Title | 256 characters |
-| Body, comment body | 1,048,576 characters |
+| Body, comment body | 65,536 characters |
 | Labels | 20 per issue, 64 characters each |
 | `assignee`, `creator`, `author` | 128 characters |
+| Request body | 512 KiB, refused with `400` before it is parsed |
 | `per_page` | 100 |
 | Token lifetime | 90 days |
 | Patch replay memory | 24 hours, at most 1,024 patches per issue |

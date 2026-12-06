@@ -59,7 +59,7 @@ type Call = Readonly<{
   touched: Touched; // what authentication touched
 }>;
 
-const LIMIT = { title: 256, body: 1_048_576, labels: 20, label: 64, person: 128, idempotency_key: 128 } as const;
+const LIMIT = { title: 256, body: 65_536, labels: 20, label: 64, person: 128, idempotency_key: 128 } as const;
 const KID = "k1";
 
 // ---- answers -----------------------------------------------------------------------------------------
@@ -248,8 +248,8 @@ const sized = (min: number, max: number) => (s: string): boolean => s.length >= 
 const person = sized(1, LIMIT.person);
 const RULE = {
   title: `must be a string of 1 to ${LIMIT.title} characters that is not only spaces`,
-  body: "must be a string of at most 1,048,576 characters",
-  comment: "must be a string of 1 to 1,048,576 characters",
+  body: "must be a string of at most 65,536 characters",
+  comment: "must be a string of 1 to 65,536 characters",
   labels: `must be a list of at most ${LIMIT.labels} different strings, each 1 to ${LIMIT.label} characters`,
   person: `must be a string of 1 to ${LIMIT.person} characters`,
   state: 'must be "open" or "closed"',

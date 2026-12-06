@@ -90,7 +90,7 @@ const noPayload: Payload = { note: "no body", data: none };
 // ---- hostile vocabulary ------------------------------------------------------------------------------
 
 const NOW_S = Math.floor(Date.now() / 1000);
-const MAX_TEXT = 1_048_576; // README "Limits": body and comment body, in characters
+const MAX_TEXT = 65_536; // README "Limits": body and comment body, in characters
 const quote = (s: string): string => JSON.stringify(s);
 const nest = (open: string, close: string, depth: number): string => `${open.repeat(depth)}${close.repeat(depth)}`;
 const nestObject = (depth: number): string => `${'{"a":'.repeat(depth)}1${"}".repeat(depth)}`;
@@ -136,8 +136,8 @@ const BAD_VALUES: readonly string[] = [
 ];
 // Heavy values, built once. Each is named, so a report can say which one without printing it.
 const HEAVY: readonly (readonly [string, string])[] = [
-  ["2 MiB of 'a'", quote("a".repeat(2 * MAX_TEXT))],
-  ["17 MiB of 'a'", quote("a".repeat(17 * MAX_TEXT))],
+  ["twice the limit of 'a'", quote("a".repeat(2 * MAX_TEXT))],
+  ["past the request bound of 'a'", quote("a".repeat(9 * MAX_TEXT))],
   [`${MAX_TEXT} x 'a'`, quote("a".repeat(MAX_TEXT))],
   [`${MAX_TEXT + 1} x 'a'`, quote("a".repeat(MAX_TEXT + 1))],
   [`${MAX_TEXT} x U+00E9 (2 bytes each)`, quote("é".repeat(MAX_TEXT))],
@@ -983,8 +983,8 @@ test(`fuzz: ${BURST} more, ${ABREAST} abreast, never get a 500, a hang or an und
 // each must be answered well inside HANG_MS, with a documented answer.
 const stalled = (): ReadableStream<Uint8Array> => new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(utf8.encode('{"title":"never finished')) });
 const cutOff = (): ReadableStream<Uint8Array> => new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(utf8.encode('{"title":"cut')), pull: (c) => c.error(new Error("the client went away")) });
-const MEBIBYTE = utf8.encode(" ".repeat(MAX_TEXT));
-const endless = (): ReadableStream<Uint8Array> => new ReadableStream<Uint8Array>({ pull: (c) => c.enqueue(MEBIBYTE) });
+const CHUNK = utf8.encode(" ".repeat(MAX_TEXT));
+const endless = (): ReadableStream<Uint8Array> => new ReadableStream<Uint8Array>({ pull: (c) => c.enqueue(CHUNK) });
 const dripping = (): ReadableStream<Uint8Array> =>
   new ReadableStream<Uint8Array>({ pull: (c) => new Promise<void>((done) => setTimeout(done, 100)).then(() => c.enqueue(utf8.encode(" "))) });
 const STREAMS: readonly (readonly [string, () => ReadableStream<Uint8Array>])[] = [["a body that stalls", stalled], ["a body that breaks off", cutOff], ["a body that never ends", endless], ["a body that drips one byte at a time", dripping]];
@@ -1050,7 +1050,7 @@ test("after the fuzz, everything stored reads back", async () => {
 
 // ---- named cases ---------------------------------------------------------------------------------------
 // REGRESSIONS: requests that once broke the promise, each shrunk to the smallest one that did. DENSE: bodies
-// too slow to draw thousands of times, just under the largest body the service reads (16 MiB) and packed with
+// too slow to draw thousands of times, just under the largest body the service reads (512 KiB) and packed with
 // as many values as fit. All are fired at the seeded world and judged exactly as a shot is.
 type Named = Readonly<{ name: string; method: string; path: string; headers: readonly HeaderPair[]; payload: Payload }>;
 const REGRESSIONS: readonly Named[] = [
@@ -1071,12 +1071,12 @@ const REGRESSIONS: readonly Named[] = [
     payload: textBody("`labels` = objects 100,000 deep", `{"labels":${nestObject(100_000)}}`),
   },
 ];
-const CAP = 16 * MAX_TEXT;
+const CAP = 512 * 1024;
 const packed = (unit: string, open: string, close: string): string => `${open}${`${unit},`.repeat(Math.floor((CAP - open.length - close.length - unit.length - 64) / (unit.length + 1)))}${unit}${close}`;
 const DENSE: readonly Named[] = [
-  { name: "16 MiB of empty arrays", method: "PUT", path: "/v1/namespaces/fz/issues/dense", headers: [["idempotency-key", "dense"]], payload: textBody("[[],[],...] just under 16 MiB", packed("[]", "[", "]")) },
-  { name: "16 MiB of empty arrays in `labels`", method: "PATCH", path: "/v1/namespaces/fz/issues/one", headers: [], payload: textBody("`labels` = [[],[],...] just under 16 MiB", packed("[]", '{"labels":[', "]}")) },
-  { name: "16 MiB of arrays 15 deep", method: "POST", path: "/v1/namespaces/fz/issues/one/comments", headers: [], payload: textBody("15-deep arrays, just under 16 MiB", packed(nest("[", "]", 15), "[", "]")) },
+  { name: "512 KiB of empty arrays", method: "PUT", path: "/v1/namespaces/fz/issues/dense", headers: [["idempotency-key", "dense"]], payload: textBody("[[],[],...] just under 512 KiB", packed("[]", "[", "]")) },
+  { name: "512 KiB of empty arrays in `labels`", method: "PATCH", path: "/v1/namespaces/fz/issues/one", headers: [], payload: textBody("`labels` = [[],[],...] just under 512 KiB", packed("[]", '{"labels":[', "]}")) },
+  { name: "512 KiB of arrays 15 deep", method: "POST", path: "/v1/namespaces/fz/issues/one/comments", headers: [], payload: textBody("15-deep arrays, just under 512 KiB", packed(nest("[", "]", 15), "[", "]")) },
 ];
 
 test.each([...REGRESSIONS, ...DENSE])("named case: $name", async (named) => {
