@@ -330,7 +330,8 @@ POST /v1/tokens
 
 201
 Cache-Control: no-store
-{"token":"<token>","token_id":"32bb7188-9639-4e47-823a-9257914b4919","account":"readme","scope":"docs/fix-login","actions":["read"],"expires_at":1796497721}
+{"token":"<token>","token_id":"32bb7188-9639-4e47-823a-9257914b4919","account":"readme","scope":"docs/fix-login","actions":["read"],
+ "issued_at":"2026-12-05T19:47:41.512Z","expires_at":"2026-12-05T19:48:41.000Z"}
 ```
 
 | Field | Rule |
@@ -345,7 +346,8 @@ Cache-Control: no-store
 - Actions are separate, with one overlap: every write answers with the thing written, so a token with `write` and no `read` sees an issue whenever it patches it.
 - Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`.
 - The namespace or issue named by the scope need not exist yet.
-- Keep `token_id` from the response: you need it to revoke the token.
+- Keep `token_id` from the response: you need it to revoke the token. `issued_at` is what you revoke `before` when this token replaces older ones (see [Revoking](#revoking)).
+- `expires_at` falls on a whole second, up to one second sooner than `ttl_seconds` after `issued_at`.
 
 ### Data location
 
@@ -393,17 +395,22 @@ Accounts are isolated: a token for one account gets `404` for another account's 
 Needs `admin` on scope `*`. Send exactly one of two forms:
 
 ```
-POST /v1/tokens/revoke   {"token_id":"<token id>"}                        one token
-POST /v1/tokens/revoke   {"before":1796490000}                      every token issued before this Unix time
+POST /v1/tokens/revoke   {"token_id":"<token id>"}                 that token, and every token minted from it
+POST /v1/tokens/revoke   {"before":"2026-12-05T19:47:41.512Z"}     every token family first issued before this time
 
 200
-{"revoked_before":0,"revoked":1}
+{"revoked_before":"1970-01-01T00:00:00.000Z","revoked":1}
 ```
 
-- `token_id` is the UUID returned at mint, in upper or lower case. A single-token revocation is held for 90 days, the longest a token can live, and counts toward the limit of 1,000 for that long. `before` is in **seconds**. A time in milliseconds, or more than 60 seconds ahead, is a `400`. A time slightly ahead (a fast clock) is taken as now, so it never revokes tokens minted after the call.
-- The answer is the account's revocation state after the call: the `before` mark in force, and how many single tokens are revoked. It does not say whether the `token_id` named a real token.
+Tokens come in **families**: a token minted by the operator, and every token minted from it, and from those, at any depth. A token minted from another belongs to that token's family for good, whenever it is minted. Both forms of revocation follow the family, so a revoked token cannot outlive its revocation by minting a new one.
+
+- `token_id` is the UUID returned at mint, in upper or lower case. A single-token revocation is held for 90 days, the longest a token can live, and counts toward the limit of 1,000 for that long.
+- `before` is an ISO 8601 timestamp with a zone, read to the millisecond, such as an `issued_at` from a mint. It revokes every token whose family's first token (the operator-minted one) was issued **strictly before** it: all of that family, including tokens minted from it after `before`, and after the call. A token's own issue time plays no part. A number, or a time more than 60 seconds ahead, is a `400`. A time slightly ahead (a fast clock) is taken as now. The mark only moves forward: an earlier `before` than the one in force changes nothing.
+- **To rotate:** have the operator mint a replacement, then revoke `before` the replacement's `issued_at`. The replacement and everything minted from it keep working; every older family stops. The replacement must come from the operator: a token minted from the one being replaced is in its family and stops with it. `{"before": <now>}` revokes every token of the account, the caller's included.
+- Two operator-minted tokens issued in the very same millisecond cannot be told apart by time: `before` that millisecond keeps both. Revoke the unwanted one by `token_id`.
+- The answer is the account's revocation state after the call: the `before` mark in force (`1970-01-01T00:00:00.000Z` when none was ever set), and how many single tokens are revoked. It does not say whether the `token_id` named a real token.
 - **A revocation is in force everywhere within about 10 seconds.** Until then the token may be refused on one request and accepted on the next.
-- **Revoking a token revokes every token minted from it,** and from those, at any depth. A token can be at most 8 generations from an operator-minted one; a mint past that is `403`.
+- **Revoking a token by `token_id` revokes every token minted from it,** and from those, at any depth, whenever they were or will be minted. Tokens it was minted from, and their other children, are not affected. A token can be at most 8 generations from an operator-minted one; a mint past that is `403`.
 
 ## Errors
 

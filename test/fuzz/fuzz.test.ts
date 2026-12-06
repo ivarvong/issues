@@ -89,7 +89,8 @@ const noPayload: Payload = { note: "no body", data: none };
 
 // ---- hostile vocabulary ------------------------------------------------------------------------------
 
-const NOW_S = Math.floor(Date.now() / 1000);
+const NOW = Date.now(); // ms
+const isoAt = (ms: number): string => JSON.stringify(new Date(ms).toISOString());
 const MAX_TEXT = 65_536; // README "Limits": body and comment body, in characters
 const quote = (s: string): string => JSON.stringify(s);
 const nest = (open: string, close: string, depth: number): string => `${open.repeat(depth)}${close.repeat(depth)}`;
@@ -197,7 +198,7 @@ const FIELDS: Readonly<Record<BodyKind, readonly Field[]>> = {
   ],
   revoke: [
     field("token_id", false, ['"0f8fad5b-d9cb-469f-a165-70867728950e"', '"0F8FAD5B-D9CB-469F-A165-70867728950E"', '"7c9e6679-7425-40de-944b-e07fc1f90ae7"', '"3d6f4e1a-0b7c-4f1e-9a55-1c2d3e4f5a6b"']),
-    field("before", false, [String(NOW_S), "0", "1", String(NOW_S + 30), String(NOW_S - 86_400)]),
+    field("before", false, [isoAt(NOW), isoAt(0), isoAt(1), isoAt(NOW + 30_000), isoAt(NOW - 86_400_000)]),
   ],
   none: [],
 };
@@ -432,21 +433,21 @@ const forged = (rng: Rng, world: World): string => {
   const real = world.tokens.full.split(".");
   const part = (i: number): string => getOr(option(real[i]), "");
   const claims = pick(rng, [
-    '{"token_id":"x","ancestors":[],"account":"fuzz","jurisdiction":"","location_hint":"","scope":"*","actions":["read","write","admin","mint"],"issued_at":1,"expires_at":99}',
-    `{"token_id":"x","ancestors":[],"account":"fuzz","jurisdiction":"","location_hint":"","scope":"*","actions":["read","write","admin","mint"],"issued_at":${NOW_S},"expires_at":${NOW_S + 600}}`,
-    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":["admin"],"issued_at":${NOW_S},"expires_at":${NOW_S + 600}}`,
+    '{"token_id":"x","ancestors":[],"account":"fuzz","jurisdiction":"","location_hint":"","scope":"*","actions":["read","write","admin","mint"],"issued_at":1,"root_issued_at":1,"expires_at":99}',
+    `{"token_id":"x","ancestors":[],"account":"fuzz","jurisdiction":"","location_hint":"","scope":"*","actions":["read","write","admin","mint"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
+    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":["admin"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
     `{"token_id":1,"ancestors":"none","account":["fuzz"],"scope":{},"actions":"all","issued_at":"now","expires_at":null}`,
-    `{"token_id":"x","ancestors":${JSON.stringify(Array.from({ length: 100_000 }, () => "a"))},"account":"fuzz","scope":"*","actions":["read"],"issued_at":${NOW_S},"expires_at":${NOW_S + 600}}`,
-    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":${JSON.stringify(Array.from({ length: 100_000 }, () => "read"))},"issued_at":${NOW_S},"expires_at":${NOW_S + 600}}`,
-    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":["read"],"issued_at":-1e400,"expires_at":1e400}`,
-    `{"token_id":"x","ancestors":[],"account":"__proto__","scope":"constructor","actions":["read"],"issued_at":${NOW_S},"expires_at":${NOW_S + 600}}`,
+    `{"token_id":"x","ancestors":${JSON.stringify(Array.from({ length: 100_000 }, () => "a"))},"account":"fuzz","scope":"*","actions":["read"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
+    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":${JSON.stringify(Array.from({ length: 100_000 }, () => "read"))},"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
+    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":["read"],"issued_at":-1e400,"root_issued_at":-1e400,"expires_at":1e400}`,
+    `{"token_id":"x","ancestors":[],"account":"__proto__","scope":"constructor","actions":["read"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
     `{"__proto__":{"account":"fuzz"},"constructor":{"prototype":{"account":"fuzz"}}}`,
     nest("[", "]", 100_000), nestObject(100_000), nest("[", "]", 17), "[]", "{}", "null", "true", "0", "1e400", '"fuzz"', "", "{", "not json", quote("a".repeat(100_000)),
   ]);
   const body = pick(rng, [b64(claims), b64(claims), b64(claims), part(2), "!!!", "", "====", `${b64(claims)}=`, b64("\u00ff\u00fe"), randomB64(rng, 200)]);
   const mac = pick(rng, [randomB64(rng, 43), randomB64(rng, 43), part(3), "", "!!!", randomB64(rng, 10_000), randomB64(rng, 1), "AAAA", `${part(3)}A`, part(3).slice(0, -1), part(3).toLowerCase()]);
   const kid = pick(rng, ["k1", "k1", "k1", "k2", "", "k".repeat(32), "k".repeat(33), "constructor", "__proto__", "k-1", "K1", "k1 "]);
-  const prefix = pick(rng, ["iss_v4", "iss_v4", "iss_v4", "iss_v3", "ISS_V4", "", "iss_v5"]);
+  const prefix = pick(rng, ["iss_v5", "iss_v5", "iss_v5", "iss_v4", "ISS_V5", "", "iss_v6"]);
   return pick(rng, [`${prefix}.${kid}.${body}.${mac}`, `${prefix}.${kid}.${body}.${mac}`, `${prefix}.${kid}.${body}.${mac}`, `${prefix}.${kid}.${body}`, `${prefix}.${kid}.${body}.${mac}.${mac}`, `${prefix}.${kid}..${mac}`, `${prefix}..${body}.${mac}`]);
 };
 
@@ -810,7 +811,7 @@ const seedAccount = async (token: string): Promise<readonly number[]> => {
 // A token nobody could mint through the API, signed with the test key: the claims are well formed and odd.
 const signed = async (claims: Readonly<Record<string, unknown>>): Promise<string> => {
   const key = await crypto.subtle.importKey("raw", utf8.encode(TEST_TOKEN_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const input = `iss_v4.k1.${b64url(JSON.stringify(claims))}`;
+  const input = `iss_v5.k1.${b64url(JSON.stringify(claims))}`;
   return `${input}.${b64url(binaryOf(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(input)))))}`;
 };
 const claimsOf = (over: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> => ({
@@ -821,8 +822,9 @@ const claimsOf = (over: Readonly<Record<string, unknown>>): Readonly<Record<stri
   location_hint: "",
   scope: "*",
   actions: ["read", "write", "admin", "mint"],
-  issued_at: NOW_S,
-  expires_at: NOW_S + 3600,
+  issued_at: NOW,
+  root_issued_at: NOW,
+  expires_at: NOW + 3_600_000,
   ...over,
 });
 
@@ -850,7 +852,7 @@ const prepare = async (): Promise<World> => {
     issue: await narrow(full, "fz/one", ["read", "write"]),
     admin: await narrow(full, "*", ["admin"]),
     minter: await narrow(full, "*", ["mint"]),
-    expired: await signed(claimsOf({ issued_at: NOW_S - 7200, expires_at: NOW_S - 3600 })),
+    expired: await signed(claimsOf({ issued_at: NOW - 7_200_000, root_issued_at: NOW - 7_200_000, expires_at: NOW - 3_600_000 })),
     other: await mint("fuzz-other"),
     placed,
     signed: await Promise.all(
@@ -870,9 +872,11 @@ const prepare = async (): Promise<World> => {
         { token_id: "" },
         { token_id: "t".repeat(100_000) },
         { token_id: "a\u0000b" },
-        { issued_at: NOW_S + 1_000_000, expires_at: NOW_S + 1_000_100 },
-        { issued_at: -9_007_199_254_740_991, expires_at: -9_007_199_254_740_990 },
-        { issued_at: NOW_S, expires_at: NOW_S + 7_776_000 },
+        { issued_at: NOW + 1_000_000_000, root_issued_at: NOW + 1_000_000_000, expires_at: NOW + 1_000_100_000 },
+        { issued_at: -9_007_199_254_740_991, root_issued_at: -9_007_199_254_740_991, expires_at: -9_007_199_254_740_990 },
+        { issued_at: NOW, expires_at: NOW + 7_776_000_000 },
+        { ancestors: ["5b0e3a52-6a40-4f0c-9a52-0d0a5c3f7e12"], issued_at: NOW, root_issued_at: 0 },
+        { root_issued_at: NOW + 1 },
       ].map((over) => signed(claimsOf(over))),
     ),
   };

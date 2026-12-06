@@ -310,14 +310,31 @@ test("a body-only edit shows in lists: revision, updated_at and since", async ()
 
 test("revoking a token revokes every token minted from it", async () => {
   const w = await world("api-cascade");
-  const parent = object({ token: str, token_id: str, expires_at: int });
-  const made = getOr(read(await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read", "mint"], ttl_seconds: 300 }), parent), { token: "", token_id: "", expires_at: 0 });
+  const parent = object({ token: str, token_id: str, expires_at: str });
+  const made = getOr(read(await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read", "mint"], ttl_seconds: 300 }), parent), { token: "", token_id: "", expires_at: "" });
   const child = await narrow(made.token, "api-cascade", ["read", "mint"]);
   const grandchild = await narrow(child, "api-cascade", ["read"]);
   expect((await get(grandchild, w.namespace)).status).toBe(200);
   expect((await send(w.token, "POST", "/v1/tokens/revoke", { token_id: made.token_id })).status).toBe(200);
   expect([(await get(made.token, w.namespace)).status, (await get(child, w.namespace)).status, (await get(grandchild, w.namespace)).status]).toEqual([401, 401, 401]);
   expect((await get(w.token, w.namespace)).status).toBe(200);
+});
+
+test("rotation: revoking before the replacement's issue time ends the old root and everything minted from it, and keeps the replacement", async () => {
+  const minted = object({ token: str, issued_at: str });
+  const root = async (): Promise<Readonly<{ token: string; issued_at: string }>> =>
+    getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "rotation", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), minted), { token: "", issued_at: "" });
+  const old = await root();
+  await new Promise((done) => setTimeout(done, 2)); // two roots issued in the same millisecond are not told apart by time
+  const replacement = await root();
+  // Minted from the old root after the replacement exists: its own issue time is not before the cut.
+  const late = await narrow(old.token, "*", ["read", "mint"]);
+  const revoked = await send(replacement.token, "POST", "/v1/tokens/revoke", { before: replacement.issued_at });
+  expect([revoked.status, read(revoked, object({ revoked_before: str }))]).toEqual([200, some({ revoked_before: replacement.issued_at })]);
+  expect([(await get(old.token, "/v1/namespaces")).status, (await get(late, "/v1/namespaces")).status, errorCode(await get(late, "/v1/namespaces"))]).toEqual([401, 401, "token_revoked"]);
+  expect((await send(late, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 60 })).status).toBe(401);
+  const kept = await narrow(replacement.token, "*", ["read"]);
+  expect([(await get(replacement.token, "/v1/namespaces")).status, (await get(kept, "/v1/namespaces")).status]).toEqual([200, 200]);
 });
 
 // ---- storage audit of 2026-12-05 ----
@@ -349,7 +366,7 @@ test("single-token revocations are bounded: past the bound a revocation is refus
   expect([over.status, errorCode(over)]).toEqual([409, "revocation_limit"]);
   // one already held is still a success, and revoking by time always works
   expect((await revoke("00000000-0000-4000-8000-000000000001")).status).toBe(200);
-  expect((await send(token, "POST", "/v1/tokens/revoke", { before: 1 })).status).toBe(200);
+  expect((await send(token, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:00.001Z" })).status).toBe(200);
 });
 
 test("the body survives writes that do not touch it, and an eviction", async () => {
@@ -461,9 +478,10 @@ test("a create takes no If-Match, and a revocation that cannot mean what was int
   const conditional = await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "One" }, { ...idem("a"), "if-match": '"7"' });
   expect([conditional.status, (await get(w.token, `${w.namespace}/issues/one`)).status]).toEqual([400, 404]);
   const revokes = await Promise.all(
-    [{ before: Date.now() }, { before: Math.floor(Date.now() / 1000) + 86_400 }, { token_id: "nope" }, { token_id: crypto.randomUUID(), expires_at: 1 }].map((body) => send(w.token, "POST", "/v1/tokens/revoke", body)),
+    // a number (seconds or milliseconds: it cannot be told which), a day ahead, a date with no time, a bad id, an expiry
+    [{ before: Date.now() }, { before: Math.floor(Date.now() / 1000) }, { before: new Date(Date.now() + 86_400_000).toISOString() }, { before: "2026-12-05" }, { token_id: "nope" }, { token_id: crypto.randomUUID(), expires_at: 1 }].map((body) => send(w.token, "POST", "/v1/tokens/revoke", body)),
   );
-  expect(revokes.map((r) => r.status)).toEqual([400, 400, 400, 400]);
+  expect(revokes.map((r) => r.status)).toEqual(Array(6).fill(400));
   expect((await get(w.token, w.namespace)).status).toBe(200); // the account is not locked out
 });
 
@@ -493,13 +511,13 @@ test("a filter value of a single dash is a value, not 'unset'", async () => {
 test("round-4 contract gaps: upper-case revoke, a near-future mark, the create key on a patch, If-Match on a namespace create, non-text parameters", async () => {
   const w = await world("round4");
   const minted = await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 60 });
-  const victim = getOr(map(read(minted, object({ token: str, token_id: str, expires_at: int })), (b) => b), { token: "", token_id: "", expires_at: 0 });
+  const victim = getOr(map(read(minted, object({ token: str, token_id: str, expires_at: str })), (b) => b), { token: "", token_id: "", expires_at: "" });
   const revoked = await send(w.token, "POST", "/v1/tokens/revoke", { token_id: victim.token_id.toUpperCase() });
   expect([revoked.status, (await get(victim.token, "/v1/namespaces")).status]).toEqual([200, 401]);
 
-  const ahead = await send(w.token, "POST", "/v1/tokens/revoke", { before: Math.floor(Date.now() / 1000) + 30 });
-  const mark = getOr(map(read(ahead, object({ revoked_before: int })), (b) => b.revoked_before), -1);
-  expect([ahead.status, mark <= Math.floor(Date.now() / 1000)]).toEqual([200, true]);
+  const ahead = await send(w.token, "POST", "/v1/tokens/revoke", { before: new Date(Date.now() + 30_000).toISOString() });
+  const mark = getOr(map(read(ahead, object({ revoked_before: str })), (b) => Date.parse(b.revoked_before)), Infinity);
+  expect([ahead.status, mark <= Date.now()]).toEqual([200, true]);
 
   const fresh = await mint("acme-round4");
   await call(fresh, "PUT", "/v1/namespaces/r4", none, idem("n"));

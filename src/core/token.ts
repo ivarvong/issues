@@ -1,7 +1,12 @@
 // Stateless signed bearer tokens: parse, check, authorize, mint. The MAC itself is computed by the shell
 // (it needs WebCrypto); everything decided about a token is decided here.
 //
-//   iss_v4.{kid}.{claims}.{mac}    mac = HMAC-SHA256 over "iss_v4.{kid}.{claims}"
+//   iss_v5.{kid}.{claims}.{mac}    mac = HMAC-SHA256 over "iss_v5.{kid}.{claims}"
+//
+// Every token belongs to a family: a root (minted by an operator's magic token) and everything minted from
+// it, at any depth. Each token carries its root's issue time, unchanged from the root. A revocation by time
+// is judged on that root time, never on the token's own: a token minted from a revoked one, whenever and
+// through whatever stale copy of the revocation record, is as revoked as the token that minted it.
 
 import { array, b64url, int, json, maybe, object, oneOf, str, unb64url } from "./decode.ts";
 import type { Decoder } from "./decode.ts";
@@ -37,13 +42,14 @@ export type Claims = Readonly<{
   location_hint: Location;
   scope: string; // "*", "{namespace}" or "{namespace}/{key}", normalized
   actions: readonly Action[];
-  issued_at: number; // seconds
-  expires_at: number; // seconds, at most 90 days after issued_at
+  issued_at: number; // ms
+  root_issued_at: number; // ms. The issue time of the operator-minted token it descends from; a root's is its own issued_at
+  expires_at: number; // ms, on a whole second, at most 90 days after issued_at
 }>;
 
 export const MAX_TTL_S = 90 * 24 * 60 * 60;
 export const MAX_DEPTH = 8; // how many generations a token can be minted from another
-export const PREFIX = "iss_v4";
+export const PREFIX = "iss_v5";
 
 const validScope = (scope: string): boolean => {
   const parts = scope.split("/");
@@ -66,12 +72,16 @@ const claimsShape: Decoder<Claims> = object({
   scope: str,
   actions: array(oneOf(ACTIONS)),
   issued_at: int,
+  root_issued_at: int,
   expires_at: int,
 });
 
+// A root's root time is its own issue time; nothing is issued before its root.
+const rootTimeOk = (c: Claims): boolean => (c.ancestors.length === 0 ? c.root_issued_at === c.issued_at : c.root_issued_at <= c.issued_at);
+
 export const decodeClaims = (u: unknown): Option<Claims> =>
   andThen(claimsShape(u), (c) =>
-    isSome(names.account(c.account)) && c.account === c.account.toLowerCase() && validScope(c.scope) && c.ancestors.length <= MAX_DEPTH && c.expires_at > c.issued_at && c.expires_at - c.issued_at <= MAX_TTL_S
+    isSome(names.account(c.account)) && c.account === c.account.toLowerCase() && validScope(c.scope) && c.ancestors.length <= MAX_DEPTH && rootTimeOk(c) && c.expires_at > c.issued_at && c.expires_at - c.issued_at <= MAX_TTL_S * 1000
       ? some(c)
       : none,
   );
@@ -95,12 +105,16 @@ export const signingInput = (kid: string, claims: Claims): string => `${PREFIX}.
 
 // ---- validity ------------------------------------------------------------------------------------
 
+// revoked_before: ms. Every token whose root was issued strictly before it is revoked.
+// revoked: token ids. Each revokes that token and every token minted from it, at any depth.
 export type Revocations = Readonly<{ revoked_before: number; revoked: readonly string[] }>;
 export const noRevocations: Revocations = { revoked_before: 0, revoked: [] };
 
 export type Validity = "valid" | "expired" | "revoked";
-export const validity = (c: Claims, now_s: number, r: Revocations): Validity =>
-  c.expires_at <= now_s ? "expired" : [c.token_id, ...c.ancestors].some((t) => r.revoked.includes(t)) || c.issued_at < r.revoked_before ? "revoked" : "valid";
+// `now` in ms. The comparison with revoked_before is strict, so "mint a replacement root, then revoke before
+// the replacement's issued_at" keeps the replacement and its family, and ends every family rooted earlier.
+export const validity = (c: Claims, now: number, r: Revocations): Validity =>
+  c.expires_at <= now ? "expired" : [c.token_id, ...c.ancestors].some((t) => r.revoked.includes(t)) || c.root_issued_at < r.revoked_before ? "revoked" : "valid";
 
 // ---- authorization -------------------------------------------------------------------------------
 
@@ -125,10 +139,16 @@ export type MintRequest = Readonly<{
 }>;
 // invalid_account, invalid_scope: malformed. too_deep: one generation too many. forbidden: more than the minter holds.
 export type MintError = "invalid_account" | "invalid_scope" | "too_deep" | "forbidden";
-export type MintEnv = Readonly<{ now_s: number; token_id: string }>;
+export type MintEnv = Readonly<{ now: number; token_id: string }>; // now: ms
 
-const drafted = ({ account, place, ancestors, request: r, env }: Readonly<{ account: string; place: Place; ancestors: readonly string[]; request: MintRequest; env: MintEnv }>): Result<Claims, MintError> => {
-  const claims: Claims = { token_id: env.token_id, ancestors, account, jurisdiction: place.jurisdiction, location_hint: place.location_hint, scope: r.scope, actions: r.actions, issued_at: env.now_s, expires_at: env.now_s + r.ttl_seconds };
+// Expiry falls on a whole second: the second of issue plus the lifetime. A token minted in the same second as
+// its parent, with the same lifetime, expires with it and not a few milliseconds after, which would be refused.
+const expiryOf = (now: number, ttl_seconds: number): number => (Math.floor(now / 1000) + ttl_seconds) * 1000;
+
+// `root_issued_at`: none for a root (its own issue time), the minter's for a token minted from another.
+type Draft = Readonly<{ account: string; place: Place; ancestors: readonly string[]; root_issued_at: Option<number>; request: MintRequest; env: MintEnv }>;
+const drafted = ({ account, place, ancestors, root_issued_at, request: r, env }: Draft): Result<Claims, MintError> => {
+  const claims: Claims = { token_id: env.token_id, ancestors, account, jurisdiction: place.jurisdiction, location_hint: place.location_hint, scope: r.scope, actions: r.actions, issued_at: env.now, root_issued_at: getOr(root_issued_at, env.now), expires_at: expiryOf(env.now, r.ttl_seconds) };
   const account_ok = isSome(names.account(account)) && account === account.toLowerCase();
   return !account_ok
     ? err("invalid_account")
@@ -142,10 +162,10 @@ const drafted = ({ account, place, ancestors, request: r, env }: Readonly<{ acco
 export const mint = (minter: Minter, r: MintRequest, env: MintEnv): Result<Claims, MintError> => {
   switch (minter.t) {
     case "magic":
-      return r.account.t === "some" ? drafted({ account: r.account.value, place: { jurisdiction: getOr(r.jurisdiction, ""), location_hint: getOr(r.location_hint, "") }, ancestors: [], request: r, env }) : err("invalid_account");
+      return r.account.t === "some" ? drafted({ account: r.account.value, place: { jurisdiction: getOr(r.jurisdiction, ""), location_hint: getOr(r.location_hint, "") }, ancestors: [], root_issued_at: none, request: r, env }) : err("invalid_account");
     case "token": {
       const m = minter.claims;
-      const draft = drafted({ account: m.account, place: { jurisdiction: m.jurisdiction, location_hint: m.location_hint }, ancestors: [...m.ancestors, m.token_id], request: r, env });
+      const draft = drafted({ account: m.account, place: { jurisdiction: m.jurisdiction, location_hint: m.location_hint }, ancestors: [...m.ancestors, m.token_id], root_issued_at: some(m.root_issued_at), request: r, env });
       const allowed =
         m.actions.includes("mint") &&
         (r.account.t === "none" || r.account.value === m.account) &&
@@ -153,7 +173,7 @@ export const mint = (minter: Minter, r: MintRequest, env: MintEnv): Result<Claim
         getOr(r.location_hint, m.location_hint) === m.location_hint &&
         within(r.scope === "*" ? "" : r.scope, m.scope) &&
         r.actions.every((a) => m.actions.includes(a)) &&
-        env.now_s + r.ttl_seconds <= m.expires_at;
+        expiryOf(env.now, r.ttl_seconds) <= m.expires_at;
       return draft.t === "err" ? draft : allowed ? draft : err("forbidden");
     }
   }

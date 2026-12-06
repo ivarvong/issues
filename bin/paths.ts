@@ -88,7 +88,7 @@ const path = ({ id, group, claim, expect, needs, send, save }: Omit<Path, "withi
   save,
 });
 const eventually = (within_ms: number, p: Path): Path => ({ ...p, within_ms });
-const tokenOf = (name: string): Path["save"] => (_got, body) => ({ [`token.${name}`]: text(body, "token"), [`token_id.${name}`]: text(body, "token_id"), [`expires_at.${name}`]: String(number(body, "expires_at")) });
+const tokenOf = (name: string): Path["save"] => (_got, body) => ({ [`token.${name}`]: text(body, "token"), [`token_id.${name}`]: text(body, "token_id"), [`expires_at.${name}`]: text(body, "expires_at") });
 const etagAs = (name: string): Path["save"] => (got) => ({ [name]: getOr(option(got.headers.get("etag")), ""), ...readToken(got) });
 const readToken = (got: Got): Flat => match(option(got.headers.get("x-read-token")), { some: (rt) => ({ rt }), none: () => ({}) });
 const nextPage = (got: Got): Flat => ({ next: getOr(map(option(/<https?:\/\/[^/]+([^>]+)>/.exec(getOr(option(got.headers.get("link")), ""))), (m) => String(m[1])), "") });

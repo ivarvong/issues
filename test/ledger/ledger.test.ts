@@ -24,7 +24,7 @@ test("minting a token touches nothing, by any route", async () => {
 
 test("revoking a token touches the account config object once", async () => {
   const w = await world("ledger-revoke");
-  const revoked = await send(w.token, "POST", "/v1/tokens/revoke", { before: 0 });
+  const revoked = await send(w.token, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:00.000Z" });
   expect([revoked.status, direct(revoked)]).toEqual([200, { issue: 0, namespace: 0, shard: 0, config: 1 }]);
 });
 

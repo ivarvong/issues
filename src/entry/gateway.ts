@@ -28,7 +28,7 @@ import type { Authn, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
 import { followPool, forget, locateNamespace, namespaceTag, noteNamespace, noteRevocations, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
-import { commentJson, errorJson, issueJson, namespaceJson } from "./http.ts";
+import { commentJson, errorJson, iso, issueJson, namespaceJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
 
@@ -290,10 +290,13 @@ const mintSpec = fields({
   jurisdiction: optional(oneOf(T.JURISDICTIONS), `must be one of ${T.JURISDICTIONS.join(", ")}`),
   location_hint: optional(oneOf(T.LOCATIONS), `must be one of ${T.LOCATIONS.join(", ")}`),
 });
+// An ISO 8601 timestamp with a zone. Date.parse alone takes far more ("12", "0").
+const isIsoTime = (t: string): boolean => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(t) && Number.isFinite(Date.parse(t));
 const revokeSpec = fields({
   token_id: optional(str, "must be a token id: a UUID as returned when the token was minted", (t) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)),
-  // Seconds, not milliseconds, and not the future: a time ahead of now would also revoke tokens not yet minted.
-  before: optional(int, "must be a Unix time in seconds, no later than now", (n) => n >= 0 && n <= Math.floor(Date.now() / 1000) + 60),
+  // A timestamp, never a number: seconds and milliseconds cannot be told apart, and a wrong guess revokes the
+  // wrong tokens. Not the future: a time ahead of now would also revoke tokens not yet minted.
+  before: optional(str, "must be an ISO 8601 timestamp such as 2026-12-05T18:00:00.000Z, no later than now", (t) => isIsoTime(t) && Date.parse(t) >= 0 && Date.parse(t) <= Date.now() + 60_000),
 });
 const commentQuery = params({
   after: optional(intText, "must be a whole number, 0 or more", (n) => n >= 0),
@@ -302,7 +305,7 @@ const commentQuery = params({
 const listCommon = (states: readonly string[]) => ({
   state: optional(oneOf(states), `must be one of ${states.join(", ")}`),
   creator: optional(str, RULE.person, person),
-  since: optional(str, "must be an ISO 8601 timestamp such as 2026-12-05T18:00:00Z", (t) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(t) && Number.isFinite(Date.parse(t))),
+  since: optional(str, "must be an ISO 8601 timestamp such as 2026-12-05T18:00:00Z", isIsoTime),
   sort: optional(oneOf(["created", "updated"]), 'must be "created" or "updated"'),
   direction: optional(oneOf(["asc", "desc"]), 'must be "asc" or "desc"'),
   per_page: optional(intText, "must be a whole number from 0 to 100", (n) => n >= 0 && n <= 100),
@@ -686,7 +689,7 @@ const mintToken = async ({ env, request, principal, now }: Readonly<{ env: Cloud
   const lacking = body.t === "ok" && principal.t === "magic" && body.value[1].account.t === "none";
   const minted =
     body.t === "ok" && !lacking
-      ? some(T.mint(minter, { ...body.value[1], actions: body.value[1].actions }, { now_s: Math.floor(now / 1000), token_id: crypto.randomUUID() }))
+      ? some(T.mint(minter, { ...body.value[1], actions: body.value[1].actions }, { now, token_id: crypto.randomUUID() }))
       : none;
   const token = minted.t === "some" && minted.value.t === "ok" ? await sign(env, KID, minted.value.value) : none;
   return body.t === "err"
@@ -705,7 +708,7 @@ const mintToken = async ({ env, request, principal, now }: Readonly<{ env: Cloud
           ? refuse({ status: 503, code: "unavailable", message: "signing key unavailable", touched: [] })
           : jsonOk({
               status: 201,
-              body: { token: token.value, token_id: minted.value.value.token_id, account: minted.value.value.account, ...placeJson(minted.value.value), scope: minted.value.value.scope, actions: minted.value.value.actions, expires_at: minted.value.value.expires_at },
+              body: { token: token.value, token_id: minted.value.value.token_id, account: minted.value.value.account, ...placeJson(minted.value.value), scope: minted.value.value.scope, actions: minted.value.value.actions, issued_at: iso(minted.value.value.issued_at), expires_at: iso(minted.value.value.expires_at) },
               headers: { "cache-control": "no-store" }, // a response that carries a credential is never stored
               outcome: "ok",
               touched: [],
@@ -717,9 +720,9 @@ const revokeToken = async (c: Call): Promise<Answer> => {
   const sent = await readBody(c);
   const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
   const config = stubOf({ namespace: c.ctx.exports.AccountConfigDO, place: c.where, name: names.accountName(c.account), bound_ms: P.LIMITS.rpc_config_ms });
-  // Exactly one form: {token_id} for one token, or {before} for every token issued earlier. The caller does not
-  // say when the token expires: a wrong answer would end the revocation early. It is held for the longest a
-  // token can live.
+  // Exactly one form: {token_id} for one token and every token minted from it, or {before} for every token
+  // whose root was issued earlier. The caller does not say when the token expires: a wrong answer would end
+  // the revocation early. It is held for the longest a token can live.
   const revoke: Option<Revoke> =
     body.t === "err"
       ? none
@@ -727,22 +730,22 @@ const revokeToken = async (c: Call): Promise<Answer> => {
           b.token_id.t === "some" && b.before.t === "none"
             ? some({ t: "token", token_id: b.token_id.value.toLowerCase(), expires_at: Math.floor(c.now / 1000) + MAX_TTL_S }) // a UUID in any case is the same token
             : b.before.t === "some" && b.token_id.t === "none"
-              ? some({ t: "before", before: Math.min(b.before.value, Math.floor(c.now / 1000)) }) // a fast client clock revokes up to now, never ahead
+              ? some({ t: "before", before: Math.min(Date.parse(b.before.value), c.now) }) // a fast client clock revokes up to now, never ahead
               : none)(body.value[1]);
   const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_ms) : none;
   await (answer.t === "some" ? forget(c.ctx, revocationsTag(c.account)) : Promise.resolve());
   return body.t === "err"
     ? invalid(body.error)
     : revoke.t === "none"
-      ? invalid({ reason: "revoke form", message: "give either {token_id} to revoke one token or {before} to revoke every token issued before that time, not both" })
+      ? invalid({ reason: "revoke form", message: "give either {token_id} to revoke one token and every token minted from it, or {before} to revoke every token whose first token was issued before that time, not both" })
       : match(answer, {
           none: () => unavailable([]),
           some: (r) => {
             // Even when refused the record is the current one: note it.
             noteRevocations({ place: c.home, account: c.account, record: { revoked_before: r.revoked_before, revoked: r.revoked }, now: c.now });
             return r.full
-              ? refuse({ status: 409, code: "revocation_limit", message: `this account already holds ${r.revoked.length} single-token revocations, the most it can: revoke by time with {"before": <unix seconds>}`, touched: r.touched })
-              : jsonOk({ status: 200, body: { revoked_before: r.revoked_before, revoked: r.revoked.length }, headers: {}, outcome: "ok", touched: r.touched, attrs: {} });
+              ? refuse({ status: 409, code: "revocation_limit", message: `this account already holds ${r.revoked.length} single-token revocations, the most it can: revoke by time with {"before": "<ISO 8601 timestamp>"}`, touched: r.touched })
+              : jsonOk({ status: 200, body: { revoked_before: iso(r.revoked_before), revoked: r.revoked.length }, headers: {}, outcome: "ok", touched: r.touched, attrs: {} });
           },
         });
 };

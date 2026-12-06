@@ -223,20 +223,24 @@ Tokens are stateless signed bearer tokens. Verifying one on a warm isolate perfo
 
 ### Format
 
-`iss_v1.{kid}.{claims}.{mac}`
+`iss_v5.{kid}.{claims}.{mac}`
 
 - `kid` names the signing key. Keys are Worker secrets `TOKEN_KEY_{kid}`.
 - `claims` is base64url of a JSON object.
-- `mac` is base64url of HMAC-SHA256 over `iss_v1.{kid}.{claims}`.
+- `mac` is base64url of HMAC-SHA256 over `iss_v5.{kid}.{claims}`.
 
 | Claim | Type | Meaning |
 | --- | --- | --- |
 | `token_id` | string | Token ID, a v4 UUID |
+| `ancestors` | string array | The IDs of the tokens it descends from, oldest first. Empty for a root (a token minted by a magic token). At most 8 |
 | `account` | string | Account ID |
 | `scope` | string | `*`, `{namespace}` or `{namespace}/{key}`, normalized |
 | `actions` | string array | Any of `read`, `write`, `admin`, `mint` |
-| `issued_at` | number | Issued at, seconds |
-| `expires_at` | number | Expiry, seconds. At most 90 days after `issued_at` |
+| `issued_at` | number | Issued at, milliseconds |
+| `root_issued_at` | number | `issued_at` of its root, milliseconds, copied unchanged at every mint. A root's is its own `issued_at` |
+| `expires_at` | number | Expiry, milliseconds, on a whole second (the second of issue plus the lifetime). At most 90 days after `issued_at` |
+
+Claims with `root_issued_at` after `issued_at`, or a root whose `root_issued_at` is not its `issued_at`, are not accepted.
 
 ### Authorization
 
@@ -252,7 +256,7 @@ Account-level calls require `scope` of `*`.
 
 1. Split the token, look up the key by `kid`, and verify the MAC with a constant-time comparison.
 2. Reject if `expires_at` has passed.
-3. Reject if `token_id` is in the account's revocation record, or `issued_at` is before its `revoked_before`.
+3. Reject if `token_id` or any of `ancestors` is in the account's revocation record, or `root_issued_at` is strictly before its `revoked_before`. The token's own `issued_at` is not consulted: a child minted by a revoked token, at any time and through any stale copy of the record, is revoked with it.
 4. Apply the authorization check.
 
 Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for at most 5 minutes or until `expires_at`. Step 3 still runs on every request.
@@ -268,7 +272,10 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 ### Revocation
 
 - `POST /v1/tokens/revoke` with `{token_id}` or `{before}`. Requires `admin` with scope `*`.
-- `AccountConfigDO` stores `revoked_before` and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes.
+- `{token_id}` covers that token and every token that lists it in `ancestors`.
+- `{before}` is an ISO 8601 timestamp with a zone, read to the millisecond; a number is `400`, as is a time more than 60 seconds ahead; a time slightly ahead is taken as now. It covers every token whose `root_issued_at` is strictly before it. Rotation: mint a replacement root, revoke `before` its `issued_at` (returned at mint). The replacement's family lives and every family rooted earlier ends. Two roots issued in the same millisecond are not separated by time: revoke one by `token_id`.
+- The mint response carries `issued_at` and `expires_at`, and the revoke response `revoked_before`, as ISO 8601 timestamps.
+- `AccountConfigDO` stores `revoked_before` (milliseconds, only ever raised) and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes.
 - The gateway reads the record through a cached entrypoint with `max-age=30, stale-while-revalidate=30, stale-if-error=3600`, and also keeps it in isolate memory for 30 seconds.
 - After a revoke, purge the record's cache tag, best effort.
 
@@ -414,7 +421,7 @@ getPool(pool: string): { outcome; record: PoolRecord; touched }
 grow(pool: string, seen_version: number): { outcome; record: PoolRecord; touched }
 seal(pool: string, shard: string): { outcome; record: PoolRecord; touched }
 getRevocations(): { outcome; revoked_before: number; revoked: string[]; touched }
-revoke(i: { token_id?: string; before?: number }): { outcome; touched }
+revoke(i: { token_id?: string; before?: number }): { outcome; touched }   // before: milliseconds
 
 interface PoolRecord {
   version: number;

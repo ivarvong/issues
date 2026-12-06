@@ -64,7 +64,7 @@ export const runCanary = async (ctx: ExecutionContext, env: Cloudflare.Env, hand
   const claims = T.mint(
     { t: "magic" },
     { account: some(ACCOUNT), scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 300, jurisdiction: none, location_hint: none },
-    { now_s: Math.floor(now / 1000), token_id: crypto.randomUUID() },
+    { now, token_id: crypto.randomUUID() },
   );
   const token = claims.t === "ok" ? await sign(env, "k1", claims.value) : none;
   const send: Send = async ({ method, url, body, headers }) => {

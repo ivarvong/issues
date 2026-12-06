@@ -80,7 +80,7 @@ export const authenticate = async ({ ctx, env, header, now }: Readonly<{ ctx: Ex
           // Unreadable and no copy under an hour old: fail closed.
           none: () => denied(503, "revocations_unavailable"),
           some: (r): Authn => {
-            switch (T.validity(claims.value, Math.floor(now / 1000), r.value)) {
+            switch (T.validity(claims.value, now, r.value)) {
               case "valid":
                 return { t: "ok", principal: { t: "token", claims: claims.value, account: account.value }, touched: r.touched };
               case "expired":

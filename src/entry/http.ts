@@ -3,7 +3,7 @@ import type { Comment, Live } from "../core/entity.ts";
 import { none, nullable, some } from "../core/option.ts";
 import type { Row } from "../core/types.ts";
 
-const iso = (ms: number): string => new Date(ms).toISOString();
+export const iso = (ms: number): string => new Date(ms).toISOString();
 
 export const issueJson = (l: Live): unknown =>
   l.data.t === "issue"

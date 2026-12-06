@@ -39,6 +39,8 @@ export const poolRecordOf: Decoder<P.PoolRecord> = object({ version: int, listab
 
 export type PoolReply = Readonly<{ outcome: Outcome; record: P.PoolRecord; touched: Touched }>;
 export type RevocationsReply = Readonly<{ outcome: Outcome; full: boolean; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
+// token: that token and every token minted from it; `expires_at` (seconds) is when the entry may be dropped.
+// before: ms. Every token whose root was issued before it. The mark only ever moves forward.
 export type Revoke = Readonly<{ t: "token"; token_id: string; expires_at: number }> | Readonly<{ t: "before"; before: number }>;
 
 type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;

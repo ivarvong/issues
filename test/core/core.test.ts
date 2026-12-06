@@ -19,7 +19,7 @@ test("names: validate first, then fold; reserved and non-ASCII characters are re
   expect(names.parseShard("idx:acme/main#12")).toEqual(some({ pool: "idx:acme/main", n: 12 }));
 });
 
-const claims: T.Claims = { token_id: "t", ancestors: [], account: "acme", jurisdiction: "", location_hint: "", scope: "main", actions: ["read", "write", "mint"], issued_at: 100, expires_at: 1000 };
+const claims: T.Claims = { token_id: "t", ancestors: [], account: "acme", jurisdiction: "", location_hint: "", scope: "main", actions: ["read", "write", "mint"], issued_at: 100, root_issued_at: 100, expires_at: 1_000_000 };
 
 test("tokens: scope levels and actions", () => {
   expect(T.allows(claims, "read", "main")).toBe(true);
@@ -33,26 +33,51 @@ test("tokens: scope levels and actions", () => {
 });
 
 test("tokens: expiry and revocation", () => {
-  expect(T.validity(claims, 999, T.noRevocations)).toBe("valid");
-  expect(T.validity(claims, 1000, T.noRevocations)).toBe("expired");
+  expect(T.validity(claims, 999_999, T.noRevocations)).toBe("valid");
+  expect(T.validity(claims, 1_000_000, T.noRevocations)).toBe("expired");
   expect(T.validity(claims, 500, { revoked_before: 0, revoked: ["t"] })).toBe("revoked");
   expect(T.validity(claims, 500, { revoked_before: 101, revoked: [] })).toBe("revoked");
+  expect(T.validity(claims, 500, { revoked_before: 100, revoked: [] })).toBe("valid"); // strictly before
+});
+
+test("tokens: a revocation by time is judged on the root's issue time, so a rotation keeps the replacement and ends the old family", () => {
+  const ask = { scope: "*", actions: ["read", "admin", "mint"] as const, ttl_seconds: 600, jurisdiction: none, location_hint: none };
+  const rootAt = (now: number, token_id: string): T.Claims => {
+    const made = T.mint({ t: "magic" }, { ...ask, account: some("acme") }, { now, token_id });
+    return made.t === "ok" ? made.value : claims;
+  };
+  const childAt = (parent: T.Claims, now: number): T.Claims => {
+    const made = T.mint({ t: "token", claims: parent }, { ...ask, account: none, ttl_seconds: 60 }, { now, token_id: `${parent.token_id}-child-${now}` });
+    return made.t === "ok" ? made.value : claims;
+  };
+  // Two roots one millisecond apart in the same second. The operator revokes before the replacement's issue time.
+  const [old, replacement] = [rootAt(5_000_100, "old"), rootAt(5_000_101, "replacement")];
+  const cut: T.Revocations = { revoked_before: replacement.issued_at, revoked: [] };
+  const before = childAt(old, 5_000_100);
+  // Minted after the cut by the revoked root (an isolate still holding the old record lets the mint through).
+  const after = childAt(old, 5_009_000);
+  const grandchild = childAt(after, 5_009_500);
+  expect([after.issued_at > cut.revoked_before, after.root_issued_at, grandchild.root_issued_at]).toEqual([true, old.issued_at, old.issued_at]);
+  expect([old, before, after, grandchild].map((c) => T.validity(c, 5_010_000, cut))).toEqual(Array(4).fill("revoked"));
+  expect([replacement, childAt(replacement, 5_000_101), childAt(replacement, 5_009_000)].map((c) => T.validity(c, 5_010_000, cut))).toEqual(Array(3).fill("valid"));
+  // Claims that lie about the root are not claims: a root whose root time is not its own, a child older than its root.
+  expect([{ ...old, root_issued_at: old.issued_at + 1 }, { ...old, root_issued_at: old.issued_at - 1 }, { ...after, root_issued_at: after.issued_at + 1 }].map(T.decodeClaims)).toEqual(Array(3).fill(none));
 });
 
 test("tokens: parse round-trips and rejects malformed input", () => {
   const token = `${T.signingInput("k1", claims)}.mac`;
   expect(T.parse(token)).toMatchObject({ t: "some", value: { kid: "k1", mac: "mac", claims } });
-  expect([token.replace("iss_v4", "iss_v5"), "a.b.c", `iss_v4.k1.${btoa("{}")}.m`, ""].map(T.parse)).toEqual(Array(4).fill(none));
+  expect([token.replace("iss_v5", "iss_v4"), "a.b.c", `iss_v5.k1.${btoa("{}")}.m`, ""].map(T.parse)).toEqual(Array(4).fill(none));
 });
 
 test("tokens: a token cannot mint wider scope, more actions, a later expiry or another account", () => {
   const minter: T.Minter = { t: "token", claims };
-  const env = { now_s: 200, token_id: "new" };
+  const env = { now: 200, token_id: "new" };
   const ask = (over: Partial<T.MintRequest>): string =>
     T.mint(minter, { account: none, scope: "main/k1", actions: ["read"], ttl_seconds: 100, jurisdiction: none, location_hint: none, ...over }, env).t;
   expect(ask({})).toBe("ok");
   expect(ask({ scope: "main" })).toBe("ok");
-  expect([ask({ scope: "*" }), ask({ scope: "other" }), ask({ actions: ["admin"] }), ask({ ttl_seconds: 801 }), ask({ account: some("evil") })]).toEqual(
+  expect([ask({ scope: "*" }), ask({ scope: "other" }), ask({ actions: ["admin"] }), ask({ ttl_seconds: 1001 }), ask({ account: some("evil") })]).toEqual(
     Array(5).fill("err"),
   );
   expect(T.mint({ t: "token", claims: { ...claims, actions: ["read"] } }, { account: none, scope: "main", actions: ["read"], ttl_seconds: 1, jurisdiction: none, location_hint: none }, env).t).toBe("err");
@@ -139,17 +164,17 @@ test("index retries are bounded without a counter: waits grow with the change's 
 });
 
 test("tokens: a place is set by an operator, inherited by every minted token, and never changed", () => {
-  const env = { now_s: 200, token_id: "new" };
+  const env = { now: 200, token_id: "new" };
   const ask = { account: some("acme"), scope: "*", actions: ["read", "mint"] as const, ttl_seconds: 100 };
   const root = T.mint({ t: "magic" }, { ...ask, jurisdiction: some("eu"), location_hint: some("weur") }, env);
   const rootClaims = root.t === "ok" ? root.value : claims;
   expect([rootClaims.jurisdiction, rootClaims.location_hint]).toEqual(["eu", "weur"]);
   const child = (jurisdiction: Option<T.Jurisdiction>, location_hint: Option<T.Location>) =>
-    T.mint({ t: "token", claims: rootClaims }, { account: none, scope: "*", actions: ["read"], ttl_seconds: 10, jurisdiction, location_hint }, { now_s: 201, token_id: "c" });
+    T.mint({ t: "token", claims: rootClaims }, { account: none, scope: "*", actions: ["read"], ttl_seconds: 10, jurisdiction, location_hint }, { now: 201, token_id: "c" });
   const inherited = child(none, none);
   expect(inherited.t === "ok" ? [inherited.value.jurisdiction, inherited.value.location_hint] : []).toEqual(["eu", "weur"]);
   expect([child(some("eu"), some("weur")).t, child(some("us"), none).t, child(none, some("apac")).t, child(some(""), none).t]).toEqual(["ok", "err", "err", "err"]);
   // a token from before places existed decodes as placed nowhere
-  expect(map(T.decodeClaims({ token_id: "t", ancestors: [], account: "acme", scope: "*", actions: ["read"], issued_at: 1, expires_at: 2 }), (c) => [c.jurisdiction, c.location_hint])).toEqual(some(["", ""]));
-  expect(T.decodeClaims({ token_id: "t", ancestors: [], account: "acme", jurisdiction: "mars", scope: "*", actions: ["read"], issued_at: 1, expires_at: 2 })).toEqual(none);
+  expect(map(T.decodeClaims({ token_id: "t", ancestors: [], account: "acme", scope: "*", actions: ["read"], issued_at: 1, root_issued_at: 1, expires_at: 2 }), (c) => [c.jurisdiction, c.location_hint])).toEqual(some(["", ""]));
+  expect(T.decodeClaims({ token_id: "t", ancestors: [], account: "acme", jurisdiction: "mars", scope: "*", actions: ["read"], issued_at: 1, root_issued_at: 1, expires_at: 2 })).toEqual(none);
 });
