@@ -159,7 +159,7 @@ Measured in production over the 12 hours to 2026-12-06 15:48 UTC (`node bin/boun
 | Site | Call | Calls | p99.9 | Max | Was | Now | When the bound is hit |
 |---|---|---|---|---|---|---|---|
 | `entity` (read) | gateway to an issue or namespace object: `GET` of an issue, its comments, a namespace, an audit verdict | 200,892 (`issue.get`) | 68 | 224 | 5,000, second send at 1,500 | 1,000, second send at 250 | Sent once more at 250 ms, first answer wins (`rpc.hedged`, `rpc.entity.hedged`). Neither answers in 1,000: `503` + `Retry-After`. With `hedge_entity_reads` off: one send, 1,000 |
-| `entity` (write) | gateway to an issue or namespace object: create, patch, comment add, edit, remove | 29,692 (`issue.create`) | 376 | 1,455 | 5,000, second send at 1,500 | 2,000, second send at 600 | Sent once more at 600 ms with the same operation id, so the work is done once. Neither answers in 2,000: `503` + `Retry-After`, outcome unknown, and the same `Idempotency-Key` gives the exact answer |
+| `entity` (write) | gateway to an issue or namespace object: create, patch, comment add, edit, remove | 29,692 (`issue.create`) | 376 | 1,455 | 5,000, second send at 1,500 | 2,000, second send at 1,000 | Sent once more at 600 ms with the same operation id, so the work is done once. Neither answers in 2,000: `503` + `Retry-After`, outcome unknown, and the same `Idempotency-Key` gives the exact answer |
 | `config` | gateway through the cache to `ConfigEntry`: a namespace record or a revocation record, by a request whose isolate holds no copy recent enough | 201,823 | 174 | 636 | 5,000, then 5,000 more for the body | 1,250, body included | The isolate's last copy, up to an hour old (`gate.source: stale`, `revocations.source: stale`). No copy at all: `503` + `Retry-After` (`unavailable`, `revocations_unavailable`), fail closed |
 | `config.source` | `ConfigEntry` (behind the cache) to a namespace object or the account's config object; the gateway's `revoke` and the operator's override calls | 1,894 | 636 | 664 | 5,000 | 1,000 | `ConfigEntry` answers `503 no-store`, and the cache serves the copy it holds for up to an hour (`stale-if-error=3600`). `revoke` and the override calls: `503` + `Retry-After`; both are safe to send again |
 | `config.purge` | gateway to `ConfigEntry.forget`, after an archive, a revocation or a flag change | 59 | 93 | 93 | 5,000 | 500 | The write stands. The change shows when the cached copy runs out, which is the staleness bound already stated for that record; a purge only hurries it. One `config.purge` line says so |
@@ -176,7 +176,7 @@ Measured in production over the 12 hours to 2026-12-06 15:48 UTC (`node bin/boun
 Why each number:
 
 - **Entity reads, second send at 250 ms:** past p99.9 (68) and past a read of an object in another region (92 to 117 ms from EWR to the EU; a first setting of 100 ms sent every such read twice, 7 of 7, and the second never won). Bound 1,000: room for a sleeping object (664 at `config.source`), and the second send still has 900.
-- **Entity writes, second send at 600 ms:** a create waits up to 500 ms inside the object for its index (`awaited_create_ms`), and that is not lateness. 600 is past that wait and past p99.9 (376). Bound 2,000: the slowest create seen was 1,455, and the second send has 1,400.
+- **Entity writes, second send at 1,000 ms** (600 until the shard-put-stall experiment of 2026-12-06 showed a create with a stalled index put taking 780 to 850 ms at p99, so each was sent twice for nothing)**:** a create waits up to 500 ms inside the object for its index (`awaited_create_ms`), and that is not lateness. 600 is past that wait and past p99.9 (376). Bound 2,000: the slowest create seen was 1,455, and the second send has 1,400.
 - **`config.source` 1,000, `config` 1,250:** the slowest object read behind the cache was 664. The gateway's bound is longer so that the cache hears the entrypoint's `503` and can answer from its copy.
 - **`shard.put` 1,000:** the slowest was 429. Nothing waits on it, and a bound that is too short only sends a row twice (the shard answers "already have it"), so it has more headroom than a bound a request waits on.
 - **`shard.read` 2,000, second send at 900:** 1,012 calls is too few to know a p99.9, so the bound stays at twice the maximum, and the second send is not made until a read is slower than all but one in a thousand seen. A shard read can also be slow because its query is (a selective filter on a large shard, see [sql.md](sql.md)); a second send does not help that case, and costs one more query per list.
@@ -208,7 +208,7 @@ Before, each read through the cache could also wait its bound a second time for 
 ## Hedged calls to an issue or namespace object
 
 The gateway's call to an issue or namespace object is sent once more if it has not answered in time, and the
-first answer wins: a read after 250 ms (`rpc_read_hedge_ms`) inside a 1 s bound, a write after 600 ms
+first answer wins: a read after 250 ms (`rpc_read_hedge_ms`) inside a 1 s bound, a write after 1,000 ms
 (`rpc_hedge_ms`) inside a 2 s bound. `ListEntry`'s read of a shard is hedged the same way (900 ms inside 2 s).
 Total time stays inside the bound: the second send gets what is left of it. This is safe because every
 method is idempotent and both sends carry the same operation id (`Call.op`: the `Idempotency-Key`, or one id

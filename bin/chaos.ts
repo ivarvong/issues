@@ -194,7 +194,9 @@ type Sample = Readonly<{ got: Got; expected: boolean; key: string }>;
 const versionOf = (got: Got): number => getOr(map(andThen(got.body, object({ version: int })), (b) => b.version), -1);
 // One request of the load. `named`: the rule each request names, for an experiment that names it.
 const one = async ({ experiment, world, named, index }: Readonly<{ experiment: Experiment; world: World; named: Readonly<Record<string, string>>; index: number }>): Promise<Sample> => {
-  const key = `${experiment.load.t}-${index}`;
+  // Every request has its own key: the requests before the rule and the requests under it never share one
+  // (they did, and the first creates under a rule were answered as replays of the ones before it).
+  const key = `${experiment.load.t}-${crypto.randomUUID().slice(0, 8)}-${index}`;
   const within = (got: Got): boolean => experiment.expect.statuses.includes(got.status);
   switch (experiment.load.t) {
     case "read_issue": {
@@ -259,8 +261,13 @@ const experimentRun = async (experiment: Experiment): Promise<Verdict> => {
   const minted = await operator({ method: "POST", path: "/v1/tokens", body: some({ account: ACCOUNT, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 900 }), headers: {} });
   const token = getOr(map(andThen(minted.body, object({ token: str })), (b) => b.token), "");
   const world: World = { token, namespace: `/v1/namespaces/${run_id}`, issue: `/v1/namespaces/${run_id}/issues/probe` };
-  const made = token === "" ? [] : [await call({ token, method: "PUT", path: world.namespace, body: none, headers: { "idempotency-key": run_id } }), await call({ token, method: "PUT", path: world.issue, body: some({ title: "probe" }), headers: { "idempotency-key": run_id } })];
-  const ready = before.t === "some" && before.value.injection === "by_rule" && standing.length === 0 && made.length === 2 && made.every((got) => got.status === 201);
+  // A new namespace is usable everywhere within about 10 seconds, not at once: the probe issue is tried until then.
+  const probing = async (tries: number): Promise<Got> => {
+    const got = await call({ token, method: "PUT", path: world.issue, body: some({ title: "probe" }), headers: { "idempotency-key": run_id } });
+    return got.status === 201 || got.status === 200 || tries <= 1 ? got : (await pause(2_000), probing(tries - 1));
+  };
+  const made = token === "" ? [] : [await call({ token, method: "PUT", path: world.namespace, body: none, headers: { "idempotency-key": run_id } }), await probing(8)];
+  const ready = before.t === "some" && before.value.injection === "by_rule" && standing.length === 0 && made.length === 2 && made.every((got) => got.status === 201 || got.status === 200);
   const refusal =
     before.t === "none"
       ? "GET /v1/faults did not answer 200 with the rules (is MAGIC_TOKEN set, and step 2 deployed?)"
