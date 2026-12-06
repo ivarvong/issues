@@ -16,6 +16,10 @@ export type Route =
   | Readonly<{ t: "flags_put" }>
   | Readonly<{ t: "overrides_get"; account: string }>
   | Readonly<{ t: "overrides_put"; account: string }>
+  // The operator's fault-rule endpoints (docs/chaos.md). DELETE is the kill switch.
+  | Readonly<{ t: "faults_get" }>
+  | Readonly<{ t: "faults_put" }>
+  | Readonly<{ t: "faults_kill" }>
   | Readonly<{ t: "namespace_list" }>
   | Readonly<{ t: "namespace_create"; namespace: Namespace; display_name: string }>
   | Readonly<{ t: "namespace_get"; namespace: Namespace }>
@@ -52,6 +56,9 @@ const table: readonly Readonly<{ method: string; pattern: string; make: (vars: V
   { method: "POST", pattern: "/v1/tokens/revoke", make: () => some({ t: "token_revoke" }) },
   { method: "GET", pattern: "/v1/flags", make: () => some({ t: "flags_get" }) },
   { method: "PUT", pattern: "/v1/flags", make: () => some({ t: "flags_put" }) },
+  { method: "GET", pattern: "/v1/faults", make: () => some({ t: "faults_get" }) },
+  { method: "PUT", pattern: "/v1/faults", make: () => some({ t: "faults_put" }) },
+  { method: "DELETE", pattern: "/v1/faults", make: () => some({ t: "faults_kill" }) },
   { method: "GET", pattern: "/v1/accounts/:account/flags", make: (x) => some({ t: "overrides_get", account: v(x, "account") }) },
   { method: "PUT", pattern: "/v1/accounts/:account/flags", make: (x) => some({ t: "overrides_put", account: v(x, "account") }) },
   { method: "GET", pattern: "/v1/namespaces", make: () => some({ t: "namespace_list" }) },
@@ -110,6 +117,9 @@ export type Op =
   | "flags.put"
   | "overrides.get"
   | "overrides.put"
+  | "faults.get"
+  | "faults.put"
+  | "faults.kill"
   | "none";
 
 // What each endpoint is called in telemetry, which action it needs, and which resource it is about.
@@ -131,6 +141,12 @@ export const need = (r: Route): Need => {
       return { op: "overrides.get", action: "admin", resource: account };
     case "overrides_put":
       return { op: "overrides.put", action: "admin", resource: account };
+    case "faults_get":
+      return { op: "faults.get", action: "admin", resource: account };
+    case "faults_put":
+      return { op: "faults.put", action: "admin", resource: account };
+    case "faults_kill":
+      return { op: "faults.kill", action: "admin", resource: account };
     case "namespace_list":
       return { op: "namespace.list", action: "read", resource: account };
     case "namespace_create":

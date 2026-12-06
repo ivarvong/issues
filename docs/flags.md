@@ -24,6 +24,8 @@ Adding a flag: add it to `REGISTRY`, `FLAG_NAMES`, `decideAll` and `DEFAULT_DECI
 
 ## Two records
 
+The global ruleset also carries a second section, `faults`: the fault rules of [chaos.md](chaos.md). The replicas store it without reading it, a flags write carries it forward (less the rules that have expired), and it shares the ruleset's version: a write of either section moves the version both are conditional on.
+
 **The global ruleset**, one for the whole service:
 
 ```json
@@ -201,7 +203,7 @@ An account's overrides are written by one object in one transaction, so that wri
 
 ## Measuring a degraded run
 
-`FLAGS_STALL` is a deploy-time setting like the `CACHE_*` settings: a comma-separated list of replica indices, for example `FLAGS_STALL=0,2 npx cf deploy`. The reads of those replicas by the ruleset's route never answer, so each runs into its 300 ms bound, as a stalled replica would. It changes nothing else: stores, the operator API and the replicas themselves are untouched. Empty, or anything that is not a list of 0 to 2, stalls none.
+A replica is degraded on purpose with a fault rule ([chaos.md](chaos.md)), on a running deploy, with an end time: for example `{ "fault": { "t": "stall" }, "where": { "side": "client", "object": "FlagReplicaDO", "site": "flags.replica.1", "message_kind": "read" }, "target": { "accounts": [], "percentage": 100 }, "widened": true, ... }` makes the reads of replica 1 by the ruleset's route never answer, so each runs into its 300 ms bound, as a stalled replica would. The operator API is never faulted by a rule. (The measurements below were made with `FLAGS_STALL`, a deploy-time setting that did the same thing and that the rules replaced.)
 
 ## What is guaranteed, and what is not
 

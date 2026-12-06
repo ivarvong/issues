@@ -42,7 +42,7 @@ The local runtime does not implement jurisdictions, so they are checked in produ
 
 A stub is made for the one send that uses it and never kept: a stub that threw may be broken for good ([rpc.md](rpc.md) has Cloudflare's wording), so a second send always has its own.
 
-Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`, and for feature flags `flags`, `overrides`, `flags.replica.0` to `flags.replica.2` (a read of that replica, or its part in agreeing on a write) and `flags.store`. In production the door does nothing. [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).
+Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`, and for feature flags `flags`, `overrides`, `flags.replica.0` to `flags.replica.2` (a read of that replica, or its part in agreeing on a write) and `flags.store`. In production the door itself does nothing; faults are injected in production by rule, just inside it ([chaos.md](chaos.md)). [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).
 
 A fault is either **dropped** (the call is never sent) or **reply lost** (the call runs and its answer is lost). They are different failures, and the second is the one that makes idempotency necessary.
 
@@ -115,6 +115,7 @@ bin/ship.sh            # every gate, then deploy, then smoke-test production
 |---|---|
 | [`bin/examples.ts`](../bin/examples.ts) | Runs this document's examples against the live service and prints the exchanges |
 | [`bin/smoke.ts`](../bin/smoke.ts) | End-to-end check of a deployment |
+| [`bin/chaos.ts`](../bin/chaos.ts) | Chaos experiments against a deployment, and the kill switch ([chaos.md](chaos.md)) |
 | [`bin/trace.ts`](../bin/trace.ts) | Renders a production trace to a picture |
 | [`bin/q.ts`](../bin/q.ts) | Checks the invariants, the SLO and its burn-rate alerts against production traces |
 | [`bin/cost.ts`](../bin/cost.ts) | What each operation and each object method costs in Durable Objects, from production telemetry ("Cost", below) |

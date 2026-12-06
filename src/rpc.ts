@@ -4,20 +4,22 @@
 // Version skew: an object can run older or newer code than its caller for minutes after a deploy.
 // Every RPC takes ONE plain-data argument and returns plain data, and changes to either are additive.
 import { json, num, record, str } from "./core/decode.ts";
+import type { Armed, Call as FaultedCall, Injection, Site } from "./core/faults.ts";
+import { armedIn, armedJson, faultFor } from "./core/faults.ts";
 import type { Option } from "./core/option.ts";
-import { andThen, getOr, none, option, some } from "./core/option.ts";
+import { andThen, getOr, map, none, option, some } from "./core/option.ts";
 import { JURISDICTIONS, LOCATIONS } from "./core/token.ts";
 import { LIMITS } from "./core/pool.ts";
 import type { Limits } from "./core/pool.ts";
 import type { Place } from "./core/token.ts";
 import { env as bindings, waitUntil } from "cloudflare:workers";
-import { memoMs } from "./settings.ts";
+import { faultInjection, memoMs } from "./settings.ts";
 import type { Address, Namespace, Sending, Sent } from "./rpc/client.ts";
-import { send as sendWith } from "./rpc/client.ts";
+import { faulted, send as sendWith } from "./rpc/client.ts";
 import type { Faults, Sink, Tagged } from "./rpc/protocol.ts";
 import { noFaults } from "./rpc/protocol.ts";
 import { touchedOf } from "./core/cost.ts";
-import { costAttrs, line, mark, noted, scoped, summed, tally } from "./telemetry.ts";
+import { arm, armedHere, costAttrs, injectedHere, line, mark, noted, scoped, summed, tally } from "./telemetry.ts";
 
 // none: the call failed or outlived its bound. Either way the outcome is unknown.
 export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T>> => {
@@ -40,9 +42,32 @@ export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T
 // that is how every trouble branch gets a positive and a negative control.
 // `flags`, `overrides`: the gateway's read of a flag record through the cache. `flags.replica.N`: a read of
 // one replica of the global ruleset, or its prepare or accept in a write. `flags.store`: a store to a replica.
-export type ReplicaSite = "flags.replica.0" | "flags.replica.1" | "flags.replica.2";
-export type Site = "shard.put" | "shard.read" | "shard.pool" | "entity" | "config" | "config.source" | "config.ask" | "config.purge" | "stream.send" | "list" | "flags" | "overrides" | ReplicaSite | "flags.store";
+// The names are data in core/faults.ts, because a fault rule names the site it applies to.
+export type { ReplicaSite, Site } from "./core/faults.ts";
 export const door = { pass: <T>(_site: Site, work: () => Promise<T>): Promise<T> => work() };
+
+// ---- fault injection in production (core/faults.ts, docs/chaos.md) -----------------------------------------
+// Whoever starts a unit of work decides, once, which fault rules apply to it, and arms it with them: the
+// gateway from the rules its isolate holds, an object from what its caller sent along in the argument, the
+// ruleset's own route from what it last read. From then on every call the unit makes asks `planned`, here,
+// before it is sent. A unit with nothing armed (every unit, when no rule is in force) pays one array length.
+const disabled = (): boolean => faultInjection() === "off";
+export const arming = (armed: readonly Armed[]): void => (armed.length === 0 || disabled() ? void 0 : arm(armed));
+// What is armed here, as it travels to an object in the RPC argument's field `faults`.
+export const carried = (): readonly unknown[] => armedHere().map(armedJson);
+// The object's end of that: arm this invocation with what the argument carries, then do the work.
+export const carrying = <R>({ argument, work }: Readonly<{ argument: unknown; work: () => R }>): R => {
+  arming(armedIn(argument));
+  return work();
+};
+// The fault to inject into one attempt of one call, if any. The hard switch is read here too, at the point of
+// injection: with FAULT_INJECTION=off nothing is injected whatever was armed, and by whom.
+const planned = (call: FaultedCall): Option<Injection> => {
+  const armed = armedHere();
+  const hit = armed.length === 0 || disabled() ? none : faultFor({ armed, call, random: Math.random });
+  map(hit, (injection) => injectedHere(injection.rule));
+  return hit;
+};
 // A named call with its bound. `work` is started inside the door, so a fault can stop it from being sent.
 // A call that is not answered is always reported: which call, whether it failed or outlived its bound, how
 // long it took, and what the runtime said about the failure (Durable Object errors say whether they are
@@ -55,10 +80,15 @@ export type Asked<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "ti
 // same site would overwrite), and is summed on the span it was made from: `rpc.<site>.count`, `.total_ms`,
 // `.max_ms`. Bounds are set from the lines: a bound belongs near the call's own p99.9 to p99.99 (bin/bounds.ts).
 // `kind`: what was asked, where the caller can say ("" otherwise): a config read's kind.
-const asking = async <T>({ site, kind, work, bound_ms }: Readonly<{ site: Site; kind: string; work: () => T | Promise<T>; bound_ms: number }>): Promise<Asked<T>> => {
+// `attempt`: 1, or 2 for the second send of a hedged call. A fault rule can tell them apart.
+const asking = async <T>({ site, kind, work, bound_ms, attempt }: Readonly<{ site: Site; kind: string; work: () => T | Promise<T>; bound_ms: number; attempt: number }>): Promise<Asked<T>> => {
   const started = Date.now();
+  // An injected fault takes the place of the send, inside the door, and from there on is a real one: a
+  // thrown error with the platform's marks, a send that never answers, or the send itself, late.
+  const injection = planned({ side: "client", site, object: "", message_kind: kind, attempt });
+  const sending = (): Promise<T> => Promise.resolve().then(work);
   const ran = await bounded(
-    door.pass(site, () => Promise.resolve().then(work)).then(
+    door.pass(site, injection.t === "some" ? () => faulted({ fault: injection.value.fault, deliver: sending }) : sending).then(
       (value): Ran<T> => ({ t: "answered", value }),
       (e: unknown): Ran<T> => ({ t: "threw", name: e instanceof Error ? e.name : "unknown", retryable: flag(e, "retryable"), overloaded: flag(e, "overloaded") }),
     ),
@@ -68,12 +98,13 @@ const asking = async <T>({ site, kind, work, bound_ms }: Readonly<{ site: Site; 
   const answer: Asked<T> = ran.t === "none" ? { t: "timeout" } : ran.value.t === "answered" ? { t: "answered", value: ran.value.value } : { t: "error" };
   const trouble = ran.t === "some" && ran.value.t === "threw" ? { "error.name": ran.value.name, "error.retryable": ran.value.retryable, "error.overloaded": ran.value.overloaded } : {};
   // The same fields as a library call's line, as far as a call that predates the library has them (bin/bounds.ts groups by them).
-  line("rpc.call", { call_id: crypto.randomUUID(), site, object: "", kind, outcome: answer.t, took_ms, bound_ms, caller_build: buildId(), server_build: "", ...trouble });
+  const fault = injection.t === "some" ? { "fault.kind": injection.value.fault.t, "fault.side": "client", "fault.rule": injection.value.rule } : {};
+  line("rpc.call", { call_id: crypto.randomUUID(), site, object: "", kind, outcome: answer.t, took_ms, bound_ms, caller_build: buildId(), server_build: "", ...trouble, "fault.injected": injection.t === "some", ...fault });
   tally({ key: `rpc.${site}`, took_ms });
   (answer.t === "answered" ? [] : [answer.t]).forEach((outcome) => line("rpc.unanswered", { site, bound_ms, took_ms, outcome, ...trouble }));
   return answer;
 };
-export const ask = <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Asked<T>> => asking({ site, kind: "", work, bound_ms: ms });
+export const ask = <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Asked<T>> => asking({ site, kind: "", work, bound_ms: ms, attempt: 1 });
 export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Option<T>> => {
   const asked = await ask(site, work, ms);
   return asked.t === "answered" ? some(asked.value) : none;
@@ -85,11 +116,15 @@ export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number
 // `bound_ms` of the first being sent. It is reported: a `rpc.hedged` line says which send answered, so a
 // stalling object shows up as a count.
 export const hedged = async <T>({ site, work, bound_ms, hedge_ms }: Readonly<{ site: Site; work: () => T | Promise<T>; bound_ms: number; hedge_ms: number }>): Promise<Option<T>> => {
-  const first = call(site, work, bound_ms);
+  const sent = async ({ attempt, ms }: Readonly<{ attempt: number; ms: number }>): Promise<Option<T>> => {
+    const asked = await asking({ site, kind: "", work, bound_ms: ms, attempt });
+    return asked.t === "answered" ? some(asked.value) : none;
+  };
+  const first = sent({ attempt: 1, ms: bound_ms });
   const early = await bounded(first, Math.min(bound_ms, hedge_ms));
   const answered = (p: Promise<Option<T>>): Promise<Option<T>> => p.then((a) => (a.t === "some" ? a : Promise.reject(new Error("unanswered"))));
   const late = async (): Promise<Option<T>> => {
-    const second = call(site, work, Math.max(1, bound_ms - hedge_ms));
+    const second = sent({ attempt: 2, ms: Math.max(1, bound_ms - hedge_ms) });
     const winner = await Promise.any([answered(first).then((a) => ({ a, by: "first" })), answered(second).then((a) => ({ a, by: "second" }))]).catch(() => ({ a: none, by: "neither" }));
     line("rpc.hedged", { site, after_ms: hedge_ms, outcome: winner.by });
     return winner.a;
@@ -138,6 +173,7 @@ export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonl
       return { response, text: await response.text() };
     },
     bound_ms,
+    attempt: 1,
   });
   const got = asked.t === "answered" ? some(asked.value) : none;
   noteRead({
@@ -203,9 +239,11 @@ export const sinkServed: Sink = ({ line: name, fields }) => {
   line(name, fields);
   mark(Object.fromEntries(Object.entries(fields).map(([key, value]) => [`rpc.${key}`, value] as const)));
 };
-// The faults injected into library calls, on both sides: none. `faults.decide` is the one place a control
-// plane (or a test) puts a decision function; nothing in production sets it yet (docs/rpc.md "Fault injection").
+// `faults.decide` is where a test puts a decision function of its own; in production it says nothing, and a
+// library call's faults come from what is armed on the unit of work that makes it (`planned`, above).
 export const faults: { decide: Faults } = { decide: noFaults };
+// An object's own hook: it decides nothing by itself. The fault it injects is the one its caller sent in the
+// call's envelope (docs/rpc.md "Fault injection").
 export const injecting: Faults = (attempt) => faults.decide(attempt);
 // An object's address from a place, as every other stub here is addressed.
 export const addressOf = ({ namespace, place, name }: Readonly<{ namespace: Namespace; place: Place; name: string }>): Address => ({
@@ -215,8 +253,19 @@ export const addressOf = ({ namespace, place, name }: Readonly<{ namespace: Name
   location_hint: place.location_hint === "" ? none : some(place.location_hint),
 });
 // `send`, through this service's door and into its telemetry.
-export const send = <M extends Tagged, R>(sending: Omit<Sending<M, R>, "client" | "site"> & Readonly<{ site: Site }>): Promise<Sent<R>> =>
-  sendWith({ ...sending, client: { build: buildId, sink: sinkCall, pass: (work) => door.pass(sending.site, work), faults: injecting, now: Date.now, random: Math.random, id: () => crypto.randomUUID() } });
+// The caller decides both sides' faults for each attempt (the object's travels in the envelope), and the
+// call's line names the rules that injected: `fault.rule`, beside the library's own `fault.injected`.
+export const send = <M extends Tagged, R>(sending: Omit<Sending<M, R>, "client" | "site"> & Readonly<{ site: Site }>): Promise<Sent<R>> => {
+  const rules = new Set<string>();
+  const deciding: Faults = (attempt) => {
+    const given = faults.decide(attempt);
+    const hit = given.t === "some" ? none : planned({ side: attempt.side, site: sending.site, object: attempt.object, message_kind: attempt.message_kind, attempt: attempt.attempt });
+    map(hit, (injection) => rules.add(injection.rule));
+    return given.t === "some" ? given : map(hit, (injection) => injection.fault);
+  };
+  const sink: Sink = (event) => sinkCall(rules.size === 0 ? event : { line: event.line, fields: { ...event.fields, "fault.rule": [...rules].join(",") } });
+  return sendWith({ ...sending, client: { build: buildId, sink, pass: (work) => door.pass(sending.site, work), faults: deciding, now: Date.now, random: Math.random, id: () => crypto.randomUUID() } });
+};
 
 // ---- addressing --------------------------------------------------------------------------------------
 // The one way to reach an object. An account's objects all live in its jurisdiction, so the jurisdiction is

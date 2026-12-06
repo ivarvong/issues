@@ -27,7 +27,7 @@ const DEFAULTS = {
   CACHE_OVERRIDES: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
 } as const;
 type Name = keyof typeof DEFAULTS;
-const given = (name: Name | "MEMO_MS" | "CACHE_FORGET" | "FLAGS_STALL"): Option<string> => option(bindings[name]);
+const given = (name: Name | "MEMO_MS" | "CACHE_FORGET" | "FAULT_INJECTION"): Option<string> => option(bindings[name]);
 const sound = (name: Name): Option<string> => {
   const value = getOr(given(name), "");
   return SHAPE.test(value) ? some(value) : none;
@@ -42,11 +42,7 @@ export const memoMs = (): number => {
   const value = getOr(given("MEMO_MS"), "");
   return /^\d{1,6}$/.test(value) ? Number(value) : 5_000;
 };
-// A measurement setting, for runs with the flag replicas degraded: FLAGS_STALL=0,2 makes the READS of replicas
-// 0 and 2 by the ruleset's entrypoint (entry/config.ts) never answer, so each runs into its bound. Nothing
-// else changes: stores, the operator API and the replicas themselves are untouched. Replica indices 0 to 2,
-// comma-separated; anything else, or nothing, stalls none.
-export const flagsStall = (): readonly number[] => {
-  const value = getOr(given("FLAGS_STALL"), "");
-  return /^[0-2](,[0-2]){0,2}$/.test(value) ? value.split(",").map(Number) : [];
-};
+// The hard switch for fault injection (docs/chaos.md): FAULT_INJECTION=off npx cf deploy. With it, no fault is
+// injected anywhere in this deploy, whatever the fault rules say and whatever a request carries; the rules can
+// still be read, written and cleared. Anything else, or nothing, leaves injection to the rules.
+export const faultInjection = (): "off" | "by_rule" => (getOr(given("FAULT_INJECTION"), "") === "off" ? "off" : "by_rule");

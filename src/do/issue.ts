@@ -10,7 +10,8 @@ import { andThen, getOr, is, map, match, none, nullable, orElse, some } from "..
 import { LIMITS } from "../core/pool.ts";
 import type { CommentReply, CommentsReply, EntityReply, Kind } from "./entity.ts";
 import { EntityDO, awaitIndexOf } from "./entity.ts";
-import { placeOf, spaceOf } from "../rpc.ts";
+import { armedIn } from "../core/faults.ts";
+import { arming, carrying, placeOf, spaceOf } from "../rpc.ts";
 import { one } from "./sql.ts";
 
 // The whole issue in one row: its identity (the first line of columns: written at create, never changed) and
@@ -128,8 +129,9 @@ export type CreateIssue = Readonly<{
   shards: readonly string[];
   archived: boolean; // the namespace takes no new writes; a replay is still answered
   await_index: boolean; // wait for the index put before answering (see `awaitIndexOf`: absent means true)
+  faults: readonly unknown[]; // the fault rules armed for the request (rpc.ts `carrying`: absent means none)
 }>;
-export type PatchIssue = Readonly<{ op: string; hash: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[]; archived: boolean; await_index: boolean }>;
+export type PatchIssue = Readonly<{ op: string; hash: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[]; archived: boolean; await_index: boolean; faults: readonly unknown[] }>;
 
 export class IssueDO extends EntityDO {
   protected kind(): Kind {
@@ -144,7 +146,7 @@ export class IssueDO extends EntityDO {
   }
 
   create(i: CreateIssue): Promise<EntityReply> {
-    return this.served({ method: "create", work: () => this.creating(i) });
+    return this.served({ method: "create", work: () => carrying({ argument: i, work: () => this.creating(i) }) });
   }
   private creating(i: CreateIssue): Promise<EntityReply> {
     const identity = { account: i.account, namespace: i.namespace, id: i.key, display: i.display_key, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
@@ -166,7 +168,7 @@ export class IssueDO extends EntityDO {
   }
 
   patch(i: PatchIssue): Promise<EntityReply> {
-    return this.served({ method: "patch", work: () => this.patching(i) });
+    return this.served({ method: "patch", work: () => carrying({ argument: i, work: () => this.patching(i) }) });
   }
   private patching(i: PatchIssue): Promise<EntityReply> {
     const seen = this.seen(i.op, i.hash);
@@ -176,10 +178,11 @@ export class IssueDO extends EntityDO {
       : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: i.change, shards: i.shards }, awaitIndexOf(i));
   }
 
-  addComment(i: Readonly<{ op: string; hash: string; author: string; body: string; archived: boolean; await_index: boolean }>): Promise<CommentReply> {
+  addComment(i: Readonly<{ op: string; hash: string; author: string; body: string; archived: boolean; await_index: boolean; faults: readonly unknown[] }>): Promise<CommentReply> {
     return this.served({
       method: "addComment",
       work: () => {
+        arming(armedIn(i)); // the fault rules armed for the request (rpc.ts)
         const replay = this.tables.has("comment") ? one({ sql: this.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE op = ?", bindings: [i.op] }) : none;
         return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, { archived: i.archived, await_index: awaitIndexOf(i) });
       },
@@ -190,8 +193,8 @@ export class IssueDO extends EntityDO {
     return this.served({ method: "editComment", work: () => this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) }, { archived: i.archived, await_index: true }) });
   }
 
-  removeComment(i: Readonly<{ op: string; seq: number; archived: boolean; await_index: boolean }>): Promise<CommentReply> {
-    return this.served({ method: "removeComment", work: () => this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, { archived: i.archived, await_index: awaitIndexOf(i) }) });
+  removeComment(i: Readonly<{ op: string; seq: number; archived: boolean; await_index: boolean; faults: readonly unknown[] }>): Promise<CommentReply> {
+    return this.served({ method: "removeComment", work: () => carrying({ argument: i, work: () => this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, { archived: i.archived, await_index: awaitIndexOf(i) }) }) });
   }
 
   // One page: at most `limit` comments and at most LIMITS.comment_page_bytes of body text, and never fewer

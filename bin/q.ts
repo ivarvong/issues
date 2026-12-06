@@ -89,12 +89,32 @@ const REQUESTS: readonly Filter[] = [{ key: "status", operation: "exists", type:
 // Tooling (smoke, canary, sweeps) runs under accounts named internal-*. The SLO is judged on everything; the
 // customer line leaves those accounts out, so a quiet customer is not hidden behind healthy canary traffic.
 const INTERNAL = f("account", "starts_with", "internal-");
+// Fault injection (docs/chaos.md): a request a fault rule was armed for carries `fault.armed` on its wide
+// event. An experiment on an internal account is expected to fail requests, and must not page anybody or
+// spend the budget: those requests are counted on a line of their own and left out of the SLI and the burn.
+// A WIDENED rule reaches customers, and what it breaks a customer really saw: those requests stay in the SLI,
+// the burn and the customer line, and are counted beside them so the cause is in view.
+const FAULTED: Filter = { key: "fault.armed", operation: "exists", type: "string" };
+const BAD = f("status", "gte", 500);
 const tally = (filters: readonly Filter[], since: number): number => total(run({ filters, calculations: [count], groupBy: [], since }));
-const sli = (mins: number): Readonly<{ all: number; bad: number; burn: number; internal: number; internal_bad: number }> => {
+type Sli = Readonly<{ all: number; bad: number; burn: number; internal: number; internal_bad: number; faulted: number; faulted_bad: number; experiment: number; experiment_bad: number }>;
+const sli = (mins: number): Sli => {
   const since = to - mins * 60_000;
-  const all = tally(REQUESTS, since);
-  const bad = tally([...REQUESTS, f("status", "gte", 500)], since);
-  return { all, bad, burn: all === 0 ? 0 : bad / all / (1 - SLO), internal: tally([...REQUESTS, INTERNAL], since), internal_bad: tally([...REQUESTS, INTERNAL, f("status", "gte", 500)], since) };
+  // experiment: faulted and internal. widened: faulted and not internal (the difference).
+  const [faulted, faulted_bad, experiment, experiment_bad] = [[FAULTED], [FAULTED, BAD], [FAULTED, INTERNAL], [FAULTED, INTERNAL, BAD]].map((filters) => tally([...REQUESTS, ...filters], since));
+  const all = tally(REQUESTS, since) - getOr(option(experiment), 0);
+  const bad = tally([...REQUESTS, BAD], since) - getOr(option(experiment_bad), 0);
+  return {
+    all,
+    bad,
+    burn: all === 0 ? 0 : bad / all / (1 - SLO),
+    internal: tally([...REQUESTS, INTERNAL], since) - getOr(option(experiment), 0),
+    internal_bad: tally([...REQUESTS, INTERNAL, BAD], since) - getOr(option(experiment_bad), 0),
+    faulted: getOr(option(faulted), 0),
+    faulted_bad: getOr(option(faulted_bad), 0),
+    experiment: getOr(option(experiment), 0),
+    experiment_bad: getOr(option(experiment_bad), 0),
+  };
 };
 const week = sli(7 * DAY);
 const budget = week.all * (1 - SLO);
@@ -113,6 +133,8 @@ const by = run({ filters: [...REQUESTS, f("status", "gte", 500)], calculations: 
 console.log(`
 ${week.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% over 7 days: ${(availability * 100).toFixed(4)}%   ${week.bad} bad of ${week.all}   budget ${budget.toFixed(1)}, ${((week.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent
      customer traffic: ${week.bad - week.internal_bad} bad of ${week.all - week.internal}   internal (accounts internal-*): ${week.internal_bad} bad of ${week.internal}
+     faulted on purpose, internal accounts (not in any figure above): ${week.experiment_bad} bad of ${week.experiment}
+${week.faulted - week.experiment === 0 ? "ok  " : "NOTE"} faulted on purpose, customer accounts (a widened rule; counted above, and in the burn): ${week.faulted_bad - week.experiment_bad} bad of ${week.faulted - week.experiment}
      bad by op: ${[...by].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}`);
 
 const lag = run({

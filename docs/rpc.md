@@ -172,7 +172,7 @@ type Faults = (attempt: { side: "client" | "server"; object: string; message_kin
 type Fault = { t: "delay"; ms: number } | { t: "stall" } | { t: "transient" } | { t: "overloaded" } | { t: "fatal" } | { t: "unsupported" } | { t: "reply_lost" };
 ```
 
-`send` asks once per attempt (`Client.faults`); the object's shell asks once per message it understood (`Serving.faults`). `noFaults` is the value for none. This is only the hook: nothing in production gives a decision function yet (`faults.decide` in [`src/rpc.ts`](../src/rpc.ts) is `noFaults`), and the rules that will drive it are the next piece of work.
+`send` asks once per attempt, for both sides (`Client.faults`): its own fault, and the object's, which it sends in the call's envelope (`fault`). The object's shell asks its own hook once per message it understood (`Serving.faults`) and, when that says nothing, injects what the envelope carries. `noFaults` is the value for none. In this service the object's hook always says nothing, so an object decides nothing about faults, and the caller's decision comes from the fault rules armed on the unit of work that makes the call ([chaos.md](chaos.md)); `faults.decide` in [`src/rpc.ts`](../src/rpc.ts) is where a test puts a decision of its own. The envelope field is optional both ways: an object from before it ignores it, and an envelope without it, or with a fault the object does not know, is an ordinary call.
 
 | Fault | At the caller (in place of the send) | At the object | What the call does with it |
 |---|---|---|---|
@@ -187,7 +187,7 @@ type Fault = { t: "delay"; ms: number } | { t: "stall" } | { t: "transient" } | 
 Three rules.
 
 - **After the injection point there is no special case.** The fault is a thrown error with the platform's own marks, a promise that never settles, or an ordinary `unsupported` answer; classification, retry, backoff, timeouts and the outcome are the code a real fault goes through. The tests assert the outcome of every kind on both sides, and a real object's faults across a real wire (`test/core/rpc.test.ts`, `test/faults/rpc.test.ts`).
-- **Every injected fault is marked.** `rpc.call` has `fault.injected` (true or false, on every line) and `attempt.N.fault` (`client:<kind>`, `server:<kind>`, or `server:thrown` when the object threw the injected error); `rpc.served` has `fault.injected` and `fault.kind`. An SLO query excludes `fault.injected = true`. The object's fault reaches the caller's line through the reply's facts, or through the thrown error's name (`InjectedFault`).
+- **Every injected fault is marked.** `rpc.call` has `fault.injected` (true or false, on every line) and `attempt.N.fault` (`client:<kind>`, `server:<kind>`, or `server:thrown` when the object threw the injected error); `rpc.served` has `fault.injected` and `fault.kind`. A call faulted by a rule also has `fault.rule`. How the SLO treats faulted requests is in [chaos.md](chaos.md), "Telemetry". The object's fault reaches the caller's line through the reply's facts, or through the thrown error's name (`InjectedFault`).
 - **None costs one function call.** No allocation, no clock read, no await on the caller's side; on the object's side one already-resolved promise is awaited.
 
 `reply_lost` is the test of idempotency: with a reply memory a non-idempotent message is applied once, and the control in the same test (the same message declared `natural`) is applied twice.

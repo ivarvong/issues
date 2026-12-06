@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { tracing } from "cloudflare:workers";
 import type { Entity } from "./core/entity.ts";
 import { costIn, sum } from "./core/cost.ts";
+import type { Armed } from "./core/faults.ts";
 import type { Option } from "./core/option.ts";
 import { getOr, map, none, option } from "./core/option.ts";
 import type { Touched } from "./core/types.ts";
@@ -19,13 +20,15 @@ export type Attrs = Readonly<Record<string, string | number | boolean>>;
 //   spent    storage used: SQL statements and the rows they read and wrote (the counted port, src/do/sql.ts),
 //            and alarms set and deleted
 //   behind   the work the unit left running when it replied; the unit is over when all of it has ended
+//   armed    the fault rules that apply to this unit (docs/chaos.md), and `injected`, the rule of each fault
+//            injected into a call it made
 type Sum = Readonly<{ count: number; total_ms: number; max_ms: number }>;
 export type Spending = Readonly<{ statements: number; rows_read: number; rows_written: number; alarms_set: number; alarms_deleted: number }>;
 export const NOTHING_SPENT: Spending = { statements: 0, rows_read: 0, rows_written: 0, alarms_set: 0, alarms_deleted: 0 };
-type Unit = { readonly sums: Map<string, Sum>; readonly noted: Map<string, string | number | boolean>; spent: Spending; readonly behind: Promise<unknown>[] };
+type Unit = { readonly sums: Map<string, Sum>; readonly noted: Map<string, string | number | boolean>; spent: Spending; readonly behind: Promise<unknown>[]; armed: readonly Armed[]; readonly injected: string[] };
 const units = new AsyncLocalStorage<Unit>();
 const unit = (): Option<Unit> => option(units.getStore());
-export const scoped = <T>(work: () => T): T => units.run({ sums: new Map<string, Sum>(), noted: new Map<string, string | number | boolean>(), spent: NOTHING_SPENT, behind: [] }, work);
+export const scoped = <T>(work: () => T): T => units.run({ sums: new Map<string, Sum>(), noted: new Map<string, string | number | boolean>(), spent: NOTHING_SPENT, behind: [], armed: [], injected: [] }, work);
 // `method` and `outcome` name the line they are on, and a unit has several lines: its wide event states its own.
 const OWN = ["method", "outcome"];
 const note = (attrs: Attrs): void => void map(unit(), (held) => Object.entries(attrs).forEach(([key, value]) => (OWN.includes(key) ? none : held.noted.set(key, value))));
@@ -60,6 +63,22 @@ export const tally = ({ key, took_ms }: Readonly<{ key: string; took_ms: number 
 // once add up to more than the clock did.
 export const summed = (chosen: (key: string) => boolean): Readonly<{ count: number; total_ms: number }> =>
   getOr(map(unit(), (held) => [...held.sums].filter(([key]) => chosen(key))), []).reduce((total, [, each]) => ({ count: total.count + each.count, total_ms: total.total_ms + each.total_ms }), { count: 0, total_ms: 0 });
+
+// ---- fault injection (docs/chaos.md) -----------------------------------------------------------------------
+// The fault rules that apply to this unit of work, decided once by whoever started it (src/rpc.ts `arming`),
+// and read by every call it makes. Outside any unit nothing is armed.
+export const arm = (armed: readonly Armed[]): void =>
+  void map(unit(), (held) => {
+    held.armed = [...held.armed, ...armed];
+  });
+export const armedHere = (): readonly Armed[] => getOr(map(unit(), (held) => held.armed), []);
+// A fault was injected into a call of this unit: counted on its span, and so on its wide event, as
+// `fault.count` and `fault.rules` (the rules that injected, each once).
+export const injectedHere = (rule: string): void =>
+  void map(unit(), (held) => {
+    held.injected.push(rule);
+    mark({ "fault.count": held.injected.length, "fault.rules": [...new Set(held.injected)].join(",") });
+  });
 
 // Storage used by this unit. Outside any unit it is not counted.
 export const spend = (more: Spending): void =>

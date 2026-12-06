@@ -13,6 +13,8 @@ import type { Aged, Memo } from "../cache.ts";
 import { memo, fresh } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
 import { array, bool, int, intOf, json, maybe, object, str } from "../core/decode.ts";
+import type { FaultRule } from "../core/faults.ts";
+import { armedFor, rulesIn } from "../core/faults.ts";
 import * as F from "../core/flags.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
@@ -25,8 +27,8 @@ import { poolRecordOf } from "../do/account-config.ts";
 import type { Place } from "../core/token.ts";
 import { ANYWHERE, jurisdictionOf, locationOf } from "../core/token.ts";
 import type { Site } from "../rpc.ts";
-import { bounded, cachedFetch, call, named, origin, placeFrom, stubOf } from "../rpc.ts";
-import { cachePolicy, flagsStall, forgetMode, memoMs } from "../settings.ts";
+import { arming, bounded, cachedFetch, call, named, origin, placeFrom, stubOf } from "../rpc.ts";
+import { cachePolicy, forgetMode, memoMs } from "../settings.ts";
 import { annotate } from "../telemetry.ts";
 import { asking, chosenOf, repair, replicaAttrs, soonest } from "./flags.ts";
 
@@ -88,10 +90,24 @@ const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Ac
 // (version, change_id) among the first two to answer is the answer (one, if only one answers). None: 503, so the
 // cache keeps serving what it has (stale-if-error). A replica that answered with less is sent the greater
 // one behind the answer. Every such read says how each replica did: one `flags.replicas` line.
+//
+// Fault rules ride this record, and this read is the one place they come from, so it is the one read a rule
+// must never be able to shut for good (docs/chaos.md, "Self-healing"). A fault here is armed only from what
+// THIS isolate read from the replicas ITSELF at most LIMITS.trust_ms ago (`direct`): never from the cache's
+// copy, which the cache would go on serving while this read fails. A rule that stops this read from
+// answering therefore stops renewing itself, and within trust_ms the read is sent clean again and sees
+// whatever the replicas hold by then: the same rule, or the kill switch's empty section. Only a rule that
+// names no account is aimed at this read (core/faults.ts `armedFor` with no request).
+const direct: { read: Option<Readonly<{ ruleset: F.Ruleset; at: number }>> } = { read: none };
 const serveFlags = async (ctx: Ctx): Promise<Response> => {
-  const asks = asking(ctx, flagsStall());
+  const now = Date.now();
+  arming(armedFor({ rules: getOr(map(direct.read, (held) => (now - held.at <= P.LIMITS.trust_ms ? rulesIn(held.ruleset.faults) : [])), []), now, context: none }));
+  const asks = asking(ctx);
   const answers = await soonest(asks, 2);
   const chosen = chosenOf(answers);
+  map(chosen, (ruleset) => {
+    direct.read = some({ ruleset: getOr(map(direct.read, (held) => F.storeStep(held.ruleset, ruleset)), ruleset), at: now });
+  });
   // The line and the repair wait for all three, behind the answer.
   ctx.waitUntil(
     Promise.all(asks).then((all) => {
@@ -468,8 +484,16 @@ export const loadRuleset = async (ctx: Ctx, now: number): Promise<LoadedRuleset>
       return { loaded: { t: "defaults", reason: got.reason }, ruleset: none, touched: got.touched };
   }
 };
-// The isolate that wrote a ruleset holds it at once.
-export const noteRuleset = (ruleset: F.Ruleset, now: number): void => rulesets.set(RULESET_KEY, getOr(map(rulesets.get(RULESET_KEY, now), (h) => F.storeStep(h.value, ruleset)), ruleset), now);
+// The isolate that wrote a ruleset holds it at once, as a reader and as the ruleset's own route (`direct`:
+// its age is left alone, so a write never extends how long that route trusts what it holds).
+export const noteRuleset = (ruleset: F.Ruleset, now: number): void => {
+  rulesets.set(RULESET_KEY, getOr(map(rulesets.get(RULESET_KEY, now), (h) => F.storeStep(h.value, ruleset)), ruleset), now);
+  direct.read = map(direct.read, (held) => ({ ruleset: F.storeStep(held.ruleset, ruleset), at: held.at }));
+};
+// The fault rules this isolate may act on now: those of the ruleset it holds, if it read that at most
+// LIMITS.trust_ms ago. An older copy, or none, is no rules at all: when the record cannot be read, nothing is
+// injected. Asking costs no read and no wait.
+export const heldFaults = (now: number): readonly FaultRule[] => getOr(map(fresh(rulesets.get(RULESET_KEY, now), P.LIMITS.trust_ms), (ruleset) => rulesIn(ruleset.faults)), []);
 
 // A full record is 16 KiB encoded: 4 MiB holds about 120 of those, or thousands of empty ones.
 const overrides = memo<F.Overrides>({ budget_bytes: 4 * 1024 * 1024, weigh: (o) => encodedBytes(F.overridesJson(o)) });

@@ -88,12 +88,12 @@ const within = async <T>(work: Promise<T>, ms: number): Promise<Option<T>> => {
 };
 
 // An attempt with a fault injected: what is sent, or not, in place of `deliver`. From here on it is a real fault.
-const faulted = ({ fault, deliver }: Readonly<{ fault: Fault; deliver: () => Promise<unknown> }>): Promise<unknown> => {
+export const faulted = <T>({ fault, deliver }: Readonly<{ fault: Fault; deliver: () => Promise<T> }>): Promise<T> => {
   switch (fault.t) {
     case "delay":
       return pause(fault.ms).then(deliver);
     case "stall":
-      return new Promise<unknown>(() => none);
+      return new Promise<T>(() => none);
     case "transient":
       return Promise.reject(injectedError({ retryable: true, overloaded: false }));
     case "overloaded":
@@ -135,8 +135,11 @@ export const send = async <M extends Tagged, R>({ client, protocol, address, sit
     const attempt = run.made;
     const began = client.now();
     starts.push(began);
-    const call: Call = { message, call_id, operation_id: getOr(operation_id, call_id), attempt, caller_build, fault: none };
-    const fault = client.faults({ side: "client", object: protocol.object, message_kind: message.t, attempt, operation_id: call.operation_id });
+    // Both sides' faults are decided here, by the caller: its own, and the object's, which travels in the
+    // envelope (an object decides nothing about faults; what it injected comes back in its facts).
+    const asked = { object: protocol.object, message_kind: message.t, attempt, operation_id: getOr(operation_id, call_id) };
+    const call: Call = { message, call_id, operation_id: asked.operation_id, attempt, caller_build, fault: client.faults({ side: "server", ...asked }) };
+    const fault = client.faults({ side: "client", ...asked });
     map(fault, (f) => injected.set(attempt, `client:${f.t}`));
     // The stub is made inside the door, for this attempt alone, and is dropped with it.
     const deliver = async (): Promise<unknown> => stubAt({ address, policy }).rpc(call);
