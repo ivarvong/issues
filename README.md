@@ -487,7 +487,7 @@ There is no request rate limit today.
 - **Objective:** 99.9% of requests answered without a server error while the service is in alpha, and 99.99% at release.
 - **Typical latency** inside the service: read 15 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 500 ms for the list index, and normally hears back in about 70 ms). Reuse connections: a new connection adds about 120 ms.
 
-Current figures, the measurement method and the design are in [docs/internals.md](docs/internals.md).
+Current figures, the measurement method and the design are in [docs/internals.md](docs/internals.md). Cache measurements for one object read through Workers Cache are in [docs/workers-cache-reads.md](docs/workers-cache-reads.md).
 
 ## For agents
 
