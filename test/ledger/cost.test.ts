@@ -96,7 +96,7 @@ const PINNED: Pinned = {
   // Every statement a list's two shard reads run: two, or three when one shard has no tables yet (it is asked for its schema twice).
   list_miss_statements: [2, 3],
   // A replace of the flags, on the gateway's event: [statements, rows read, rows written] of its twelve calls.
-  flags_put_first: [15, 15, 21],
+  flags_put_first: [18, 18, 27], // a replica's first write also makes the (empty) fault_rules table: one statement more per replica
   flags_put: [9, 9, 9],
 };
 

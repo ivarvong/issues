@@ -215,7 +215,7 @@ test("two operators replace the same version at once: one is answered 200, the o
 
 test("a writer that stopped once two replicas had accepted its ruleset: the next write finishes that one and loses to it, and the same document again is the write that happened", async () => {
   const [current] = await shown();
-  const stopped: F.Ruleset = { version: current + 1, change_id: "stopped", flags: { index_await_put: { percentage: 33, salt: "" } } };
+  const stopped: F.Ruleset = { version: current + 1, change_id: "stopped", flags: { index_await_put: { percentage: 33, salt: "" } }, faults: [] };
   expect(await acceptedAt({ indices: [0, 1], ballot: { round: 7, writer: "stopped" }, ruleset: stopped })).toEqual([true, true]);
   expect((await shown())[0]).toBe(current); // accepted is not held: no read shows it yet
   const other = await put(percent(66), current);
@@ -231,7 +231,7 @@ test("a write answered 200 while one replica was unreachable stands when that re
   const [current] = await shown();
   // the other writer reached replica 2 alone, under a ballot that outranks any other, and stopped
   const ballot: F.Ballot = { round: 99, writer: "zzzz" };
-  const other: F.Ruleset = { version: current + 1, change_id: "zzzz", flags: { index_await_put: { percentage: 1, salt: "" } } };
+  const other: F.Ruleset = { version: current + 1, change_id: "zzzz", flags: { index_await_put: { percentage: 1, salt: "" } }, faults: [] };
   expect(await acceptedAt({ indices: [2], ballot, ruleset: other })).toEqual([true]);
   // replica 2 is unreachable for the whole write: its read, its part in the agreement, and its store (stores
   // are sent to replicas 0, 1 and 2 in that order)

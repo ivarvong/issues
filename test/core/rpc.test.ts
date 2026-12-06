@@ -56,7 +56,7 @@ const sqlite = (): Sql => {
   };
 };
 const remembering = (bounds: Readonly<{ max_count: number; max_age_ms: number }>) => (): Option<Replies> => some(sqlReplies({ sql: sqlite(), ...bounds }));
-const call = (message: unknown, operation_id: string): Call => ({ message, call_id: `call-${operation_id}`, operation_id, attempt: 1, caller_build: "build-caller" });
+const call = (message: unknown, operation_id: string): Call => ({ message, call_id: `call-${operation_id}`, operation_id, attempt: 1, caller_build: "build-caller", fault: none });
 
 test("the shell: a message is decoded, stepped and answered with the server's facts; what it cannot read is `unsupported`, changes nothing and never throws", async () => {
   const { server, stored, loads, lines } = counter(remembering({ max_count: 8, max_age_ms: 1_000 }));
@@ -246,6 +246,18 @@ test("each injected fault takes the path of the real one, on either side, and th
   expect(await injectedInto("server", { t: "unsupported" })).toEqual(["unknown_kind", 0, 1, true, "server:unsupported", 1]);
   // a stall is the caller's to inject: the object ignores it, and nothing is marked
   expect(await injectedInto("server", { t: "stall" })).toEqual(["answered by 1", 1, 1, false, "", 0]);
+});
+
+test("the object injects the fault its caller sent in the envelope, and an envelope without one, or with one it does not know, is an ordinary call", async () => {
+  const { server, stored, lines } = counter(remembering({ max_count: 8, max_age_ms: 60_000 }));
+  const add = (operation_id: string): Call => call({ t: "add", by: 1 }, operation_id);
+  const carried = await server.handle({ ...add("a"), fault: some({ t: "unsupported" }) });
+  // a caller from before the field, and a caller from after this code with a fault this code has never heard of
+  const { fault: _none, ...old } = add("b");
+  const plain = await server.handle(old);
+  const newer = await server.handle({ ...add("c"), fault: { t: "some", value: { t: "explode" } } });
+  expect([carried.t, carried.facts.fault, plain.t, plain.facts.fault, newer.t, newer.facts.fault, stored(), lines.map((line) => line["fault.injected"])]).toEqual(["unsupported", "unsupported", "answered", "", "answered", "", 2, [true, false, false]]);
+  await expect(server.handle({ ...add("d"), fault: some({ t: "fatal" }) })).rejects.toMatchObject({ name: "InjectedFault" });
 });
 
 test("a reply lost after the step was committed: an `add`, which is not idempotent, is still applied once, because the next attempt replays the reply", async () => {
