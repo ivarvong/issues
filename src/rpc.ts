@@ -3,7 +3,7 @@
 //
 // Version skew: an object can run older or newer code than its caller for minutes after a deploy.
 // Every RPC takes ONE plain-data argument and returns plain data, and changes to either are additive.
-import { json, num, record } from "./core/decode.ts";
+import { json, num, record, str } from "./core/decode.ts";
 import type { Option } from "./core/option.ts";
 import { andThen, getOr, none, option, some } from "./core/option.ts";
 import { JURISDICTIONS, LOCATIONS } from "./core/token.ts";
@@ -12,7 +12,10 @@ import type { Limits } from "./core/pool.ts";
 import type { Place } from "./core/token.ts";
 import { env as bindings, waitUntil } from "cloudflare:workers";
 import { memoMs } from "./settings.ts";
-import { annotate, mark } from "./telemetry.ts";
+import type { Address, Namespace, Sending, Sent } from "./rpc/client.ts";
+import { send as sendWith } from "./rpc/client.ts";
+import type { Sink, Tagged } from "./rpc/protocol.ts";
+import { line, mark, scoped, tally } from "./telemetry.ts";
 
 // none: the call failed or outlived its bound. Either way the outcome is unknown.
 export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T>> => {
@@ -44,27 +47,31 @@ export const door = { pass: <T>(_site: Site, work: () => Promise<T>): Promise<T>
 // retryable and whether the object is overloaded). No message text: it is free text.
 type Ran<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "threw"; name: string; retryable: boolean; overloaded: boolean }>;
 const flag = (e: unknown, k: string): boolean => e instanceof Error && Reflect.get(e, k) === true;
-// What became of a call, for a caller that reports on each one (the flag replicas).
+// What became of a call, for a caller that reports on each one.
 export type Asked<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "timeout" }> | Readonly<{ t: "error" }>;
-export const ask = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Asked<T>> => {
+// Every call, answered or not, is one `rpc.call` line of its own (never an attribute that the next call to the
+// same site would overwrite), and is summed on the span it was made from: `rpc.<site>.count`, `.total_ms`,
+// `.max_ms`. Bounds are set from the lines: a bound belongs near the call's own p99.9 to p99.99 (bin/bounds.ts).
+// `kind`: what was asked, where the caller can say ("" otherwise): a config read's kind.
+const asking = async <T>({ site, kind, work, bound_ms }: Readonly<{ site: Site; kind: string; work: () => T | Promise<T>; bound_ms: number }>): Promise<Asked<T>> => {
   const started = Date.now();
   const ran = await bounded(
     door.pass(site, () => Promise.resolve().then(work)).then(
       (value): Ran<T> => ({ t: "answered", value }),
       (e: unknown): Ran<T> => ({ t: "threw", name: e instanceof Error ? e.name : "unknown", retryable: flag(e, "retryable"), overloaded: flag(e, "overloaded") }),
     ),
-    ms,
+    bound_ms,
   );
   const took_ms = Date.now() - started;
   const answer: Asked<T> = ran.t === "none" ? { t: "timeout" } : ran.value.t === "answered" ? { t: "answered", value: ran.value.value } : { t: "error" };
-  // How long every call took, answered or not, on the span it was made from: `rpc.<site>.ms` (the last such
-  // call of the invocation). Bounds are set from these: a bound belongs near the call's own p99.9 to p99.99.
-  mark({ [`rpc.${site}.ms`]: took_ms, [`rpc.${site}.bound_ms`]: ms });
-  (ran.t === "none" ? [{ outcome: "timeout" }] : ran.value.t === "threw" ? [{ outcome: "error", "error.name": ran.value.name, "error.retryable": ran.value.retryable, "error.overloaded": ran.value.overloaded }] : []).forEach(
-    (trouble) => annotate("rpc.unanswered", { site, bound_ms: ms, took_ms, ...trouble }),
-  );
+  const trouble = ran.t === "some" && ran.value.t === "threw" ? { "error.name": ran.value.name, "error.retryable": ran.value.retryable, "error.overloaded": ran.value.overloaded } : {};
+  // The same fields as a library call's line, as far as a call that predates the library has them (bin/bounds.ts groups by them).
+  line("rpc.call", { call_id: crypto.randomUUID(), site, object: "", kind, outcome: answer.t, took_ms, bound_ms, caller_build: buildId(), server_build: "", ...trouble });
+  tally({ key: `rpc.${site}`, took_ms });
+  (answer.t === "answered" ? [] : [answer.t]).forEach((outcome) => line("rpc.unanswered", { site, bound_ms, took_ms, outcome, ...trouble }));
   return answer;
 };
+export const ask = <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Asked<T>> => asking({ site, kind: "", work, bound_ms: ms });
 export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Option<T>> => {
   const asked = await ask(site, work, ms);
   return asked.t === "answered" ? some(asked.value) : none;
@@ -73,8 +80,8 @@ export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number
 // A call that is slow to answer is sent once more, and whichever answers first is the answer. Safe only
 // because every method is idempotent and `work` builds the same request each time it runs. It costs a second
 // call only when the first is already late (`hedge_ms`, near the call's p99.9), and both sends end within
-// `bound_ms` of the first being sent. It is reported: a `rpc.hedged` line, and `rpc.<site>.hedged` on the span
-// says which send answered, so a stalling object shows up as a count.
+// `bound_ms` of the first being sent. It is reported: a `rpc.hedged` line says which send answered, so a
+// stalling object shows up as a count.
 export const hedged = async <T>({ site, work, bound_ms, hedge_ms }: Readonly<{ site: Site; work: () => T | Promise<T>; bound_ms: number; hedge_ms: number }>): Promise<Option<T>> => {
   const first = call(site, work, bound_ms);
   const early = await bounded(first, Math.min(bound_ms, hedge_ms));
@@ -82,8 +89,7 @@ export const hedged = async <T>({ site, work, bound_ms, hedge_ms }: Readonly<{ s
   const late = async (): Promise<Option<T>> => {
     const second = call(site, work, Math.max(1, bound_ms - hedge_ms));
     const winner = await Promise.any([answered(first).then((a) => ({ a, by: "first" })), answered(second).then((a) => ({ a, by: "second" }))]).catch(() => ({ a: none, by: "neither" }));
-    mark({ [`rpc.${site}.hedged`]: winner.by });
-    annotate("rpc.hedged", { site, after_ms: hedge_ms, outcome: winner.by });
+    line("rpc.hedged", { site, after_ms: hedge_ms, outcome: winner.by });
     return winner.a;
   };
   return early.t === "some" ? early.value : late();
@@ -104,23 +110,27 @@ export const hedged = async <T>({ site, work, bound_ms, hedge_ms }: Readonly<{ s
 export type ReadLine = Readonly<{ layer: "cache" | "origin"; read: string; cache: string; status: number; took_ms: number; jurisdiction: string; policy: string }>;
 // The Cache-Control the answer carries: which setting produced this measurement.
 const policyOf = (res: Response): string => getOr(option(res.headers.get("cache-control")), "");
-export const noteRead = (line: ReadLine): void => {
-  annotate("read", { "read.layer": line.layer, "read.kind": line.read, "read.cache": line.cache, "read.status": line.status, "read.took_ms": line.took_ms, "read.policy": line.policy, "read.memo_ms": memoMs(), jurisdiction: line.jurisdiction });
-  waitUntil(call("stream.send", () => bindings.READS.send([{ ts: new Date().toISOString(), ...line, memo_ms: memoMs() }]), LIMITS.rpc_stream_ms));
+export const noteRead = (read: ReadLine): void => {
+  line("read", { "read.layer": read.layer, "read.kind": read.read, "read.cache": read.cache, "read.status": read.status, "read.took_ms": read.took_ms, "read.policy": read.policy, "read.memo_ms": memoMs(), jurisdiction: read.jurisdiction });
+  // A request makes several reads (revocations, namespace, flags, overrides): each kind is summed under its own key.
+  tally({ key: `read.${read.layer}.${read.read}`, took_ms: read.took_ms });
+  waitUntil(call("stream.send", () => bindings.READS.send([{ ts: new Date().toISOString(), ...read, memo_ms: memoMs() }]), LIMITS.rpc_stream_ms));
 };
 // A fetch through Workers Cache to one of this Worker's own cached entrypoints, measured. The answer's body is
 // read inside the same bound: `bound_ms` is the caller's whole wait.
 export type Fetched = Readonly<{ response: Response; text: string }>;
 export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonly<{ site: Site; read: string; place: Place; work: () => Promise<Response>; bound_ms: number }>): Promise<Option<Fetched>> => {
   const started = Date.now();
-  const got = await call(
+  const asked = await asking({
     site,
-    async (): Promise<Fetched> => {
+    kind: read,
+    work: async (): Promise<Fetched> => {
       const response = await work();
       return { response, text: await response.text() };
     },
     bound_ms,
-  );
+  });
+  const got = asked.t === "answered" ? some(asked.value) : none;
   noteRead({
     layer: "cache",
     read,
@@ -133,17 +143,48 @@ export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonl
   return got;
 };
 // The entrypoint behind the cache, measured: it runs only when the cache did not answer by itself.
-export const origin = async ({ read, place, work }: Readonly<{ read: string; place: Place; work: () => Promise<Response> }>): Promise<Response> => {
-  const started = Date.now();
-  const res = await work();
-  noteRead({ layer: "origin", read, cache: "", status: res.status, took_ms: Date.now() - started, jurisdiction: place.jurisdiction, policy: policyOf(res) });
-  return res;
-};
+// It is an invocation of its own, so the calls it makes are summed on its own span (telemetry.ts `scoped`).
+export const origin = ({ read, place, work }: Readonly<{ read: string; place: Place; work: () => Promise<Response> }>): Promise<Response> =>
+  scoped(async () => {
+    const started = Date.now();
+    const res = await work();
+    noteRead({ layer: "origin", read, cache: "", status: res.status, took_ms: Date.now() - started, jurisdiction: place.jurisdiction, policy: policyOf(res) });
+    return res;
+  });
 
 // Stub options: the runtime may retry a retryable method, but starts no retry after our bound has passed.
 export const within = (ms: number): DurableObjectNamespaceGetDurableObjectOptions => ({
   retry: { maxRetries: 2, timeoutMs: Math.min(60_000, Math.max(500, ms)) },
 });
+
+// ---- the RPC library, wired to this service (src/rpc, docs/rpc.md) --------------------------------------
+// The build id of the running code: the id of the Worker version it was uploaded as (the version metadata
+// binding). A caller and an object that differ here are running different deploys. "unknown": no binding.
+export const buildId = (): string => getOr(andThen(option(bindings.VERSION), (version) => str(version.id)), "unknown");
+const text = (fields: Readonly<Record<string, unknown>>, key: string): string => getOr(andThen(option(fields[key]), str), "");
+const number = (fields: Readonly<Record<string, unknown>>, key: string): number => getOr(andThen(option(fields[key]), num), 0);
+// The caller's line: logged whole, summed on the span by site like every other call, and, unanswered, also the
+// `rpc.unanswered` line that every unanswered call writes.
+const sinkCall: Sink = ({ line: name, fields }) => {
+  line(name, fields);
+  tally({ key: `rpc.${text(fields, "site")}`, took_ms: number(fields, "took_ms") });
+  (["timeout", "error"].includes(text(fields, "outcome")) ? [fields] : []).forEach(() => line("rpc.unanswered", { site: text(fields, "site"), bound_ms: number(fields, "bound_ms"), took_ms: number(fields, "took_ms"), outcome: text(fields, "outcome") }));
+};
+// The object's line: logged whole, and on the object's own span under `rpc.`, where the trace shows it.
+export const sinkServed: Sink = ({ line: name, fields }) => {
+  line(name, fields);
+  mark(Object.fromEntries(Object.entries(fields).map(([key, value]) => [`rpc.${key}`, value] as const)));
+};
+// An object's address from a place, as every other stub here is addressed.
+export const addressOf = ({ namespace, place, name }: Readonly<{ namespace: Namespace; place: Place; name: string }>): Address => ({
+  namespace,
+  name,
+  jurisdiction: place.jurisdiction === "" ? none : some(place.jurisdiction),
+  location_hint: place.location_hint === "" ? none : some(place.location_hint),
+});
+// `send`, through this service's door and into its telemetry.
+export const send = <M extends Tagged, R>(sending: Omit<Sending<M, R>, "client" | "site"> & Readonly<{ site: Site }>): Promise<Sent<R>> =>
+  sendWith({ ...sending, client: { build: buildId, sink: sinkCall, pass: (work) => door.pass(sending.site, work), now: Date.now, random: Math.random, id: () => crypto.randomUUID() } });
 
 // ---- addressing --------------------------------------------------------------------------------------
 // The one way to reach an object. An account's objects all live in its jurisdiction, so the jurisdiction is

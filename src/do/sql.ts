@@ -3,9 +3,10 @@ import type { Decoder } from "../core/decode.ts";
 import { object, str } from "../core/decode.ts";
 import type { Option } from "../core/option.ts";
 import { head, somes } from "../core/option.ts";
+import type { Sql } from "../rpc/sqlite.ts";
 import { annotate } from "../telemetry.ts";
 
-type Asked<T> = Readonly<{ sql: SqlStorage; decoder: Decoder<T>; query: string; bindings: readonly SqlStorageValue[] }>;
+type Asked<T> = Readonly<{ sql: Sql; decoder: Decoder<T>; query: string; bindings: readonly SqlStorageValue[] }>;
 
 export const all = <T>({ sql, decoder, query, bindings }: Asked<T>): readonly T[] => {
   const raw = sql.exec(query, ...bindings).toArray();
@@ -20,5 +21,5 @@ export const all = <T>({ sql, decoder, query, bindings }: Asked<T>): readonly T[
 export const one = <T>(asked: Asked<T>): Option<T> => head(all(asked));
 
 // Asking whether a table exists writes nothing: a probe of a missing name leaves storage empty.
-export const hasTable = (sql: SqlStorage, name: string): boolean =>
+export const hasTable = (sql: Sql, name: string): boolean =>
   all({ sql, decoder: object({ name: str }), query: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", bindings: [name] }).length > 0;

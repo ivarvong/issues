@@ -12,8 +12,12 @@ export default defineConfig({
     entrypoint: "src/index.ts",
     // Workers Observability only. Full sampling until traffic makes that impractical.
     observability: { enabled: true, traces: { enabled: true, headSamplingRate: 1 } },
+    // AsyncLocalStorage alone (node:async_hooks): one request's RPC tally, see src/telemetry.ts.
+    compatibilityFlags: ["nodejs_als"],
     env: {
       MODE: bindings.text("production"),
+      // The id of the Worker version this code was uploaded as: the build id every RPC carries both ways (docs/rpc.md).
+      VERSION: bindings.versionMetadata(),
       LIMITS: bindings.text("{}"),
       // Cache settings (src/settings.ts). Empty means the default in code; set in the environment of `cf deploy`.
       CACHE_NAMESPACE: bindings.text(setting("CACHE_NAMESPACE")),

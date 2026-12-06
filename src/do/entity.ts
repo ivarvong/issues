@@ -12,7 +12,7 @@ import { LIMITS } from "../core/pool.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
 import { bool, maybe, object, str } from "../core/decode.ts";
 import { ask, bounded, call, placeOf, stubOf } from "../rpc.ts";
-import { annotate, transition } from "../telemetry.ts";
+import { annotate, line, mark, transition } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
 export type EntityReply = Readonly<{
@@ -117,6 +117,10 @@ export abstract class EntityDO extends DurableObject {
         const identity = hasTable(sql, "identity") ? one({ sql, decoder: this.identityOf(), query: "SELECT * FROM identity", bindings: [] }) : none;
         const live = match(identity, { some: (i) => this.kind().load(sql, i), none: () => none });
         const s = E.recover(getOr<E.Entity>(live, E.absent));
+        // A wake: this call found the object without its state in memory and read it from SQL. On the span
+        // (`entity.woke`) and as a line, so a slow call can be told from a call that had to wake its object.
+        mark({ "entity.woke": true, "entity.wake_found": live.t === "some" });
+        line("entity.wake", { cls: this.kind().cls, method: "load", outcome: live.t === "some" ? "live" : "absent" });
         this.state = some(s);
         return s;
       },
@@ -229,10 +233,10 @@ export abstract class EntityDO extends DurableObject {
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
     this.sent += 1;
     const seq = this.sent;
-    const stub = stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: e.shard, bound_ms: LIMITS.rpc_shard_write_ms });
     // The row is filed under this object's own name, so the shard's row leads straight back here.
     const row = { ...e.row, id: getOr(option(this.ctx.id.name), e.row.id) };
-    const answer = await call("shard.put", () => stub.put({ shard: e.shard, row }), LIMITS.rpc_shard_write_ms);
+    // The stub is made for this one send. A put that is sent again (the retry alarm) comes back through here and gets its own.
+    const answer = await call("shard.put", () => stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: e.shard, bound_ms: LIMITS.rpc_shard_write_ms }).put({ shard: e.shard, row }), LIMITS.rpc_shard_write_ms);
     const result: E.ShardResult = match(answer, { some: (a) => a.outcome, none: () => "error" });
     [...this.watches].filter((w) => seq > w.since).forEach((w) => {
       w.touched.push({ cls: "shard", name: e.shard, via: "direct" });

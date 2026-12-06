@@ -24,7 +24,7 @@ import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
 import { bounded, cachedFetch, call, hedged, named, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
-import { annotate, touchCounts } from "../telemetry.ts";
+import { annotate, scoped, touchCounts } from "../telemetry.ts";
 import type { Authn, FlagRecords, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
@@ -736,7 +736,8 @@ const mintToken = async ({ env, request, principal, now, sent }: Readonly<{ env:
 const revokeToken = async (c: Call): Promise<Answer> => {
   const sent = readBody(c);
   const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
-  const config = stubOf({ namespace: c.ctx.exports.AccountConfigDO, place: c.where, name: names.accountName(c.account), bound_ms: P.LIMITS.rpc_config_source_ms });
+  // A stub is made for the one call that uses it: a stub that threw may be broken, and is never kept.
+  const config = () => stubOf({ namespace: c.ctx.exports.AccountConfigDO, place: c.where, name: names.accountName(c.account), bound_ms: P.LIMITS.rpc_config_source_ms });
   // Exactly one form: {token_id} for one token and every token minted from it, or {before} for every token
   // whose root was issued earlier. The caller does not say when the token expires: a wrong answer would end
   // the revocation early. It is held for the longest a token can live.
@@ -749,7 +750,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
             : b.before.t === "some" && b.token_id.t === "none"
               ? some({ t: "before", before: Math.min(Date.parse(b.before.value), c.now) }) // a fast client clock revokes up to now, never ahead
               : none)(body.value[1]);
-  const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_source_ms) : none;
+  const answer = revoke.t === "some" ? await call("config.source", () => config().revoke(revoke.value), P.LIMITS.rpc_config_source_ms) : none;
   await (answer.t === "some" ? forget(c.ctx, revocationsTag(c.account)) : Promise.resolve());
   return body.t === "err"
     ? invalid(body.error)
@@ -1057,8 +1058,8 @@ const accountFlags = async ({ ctx, request, url, now, sent, account: raw, write 
           ? invalid(flags.error)
           : (async (): Promise<Answer> => {
               const where: T.Place = { jurisdiction: getOr(query.value.jurisdiction, ""), location_hint: getOr(query.value.location_hint, "") };
-              const config = stubOf({ namespace: ctx.exports.AccountConfigDO, place: where, name: names.accountName(account.value), bound_ms: P.LIMITS.rpc_config_source_ms });
-              const answer = await call("config.source", () => (write ? config.setFlagOverrides({ if_version: input.value[1], flags: flags.value }) : config.getFlagOverrides()), P.LIMITS.rpc_config_source_ms);
+              const config = () => stubOf({ namespace: ctx.exports.AccountConfigDO, place: where, name: names.accountName(account.value), bound_ms: P.LIMITS.rpc_config_source_ms });
+              const answer = await call("config.source", () => (write ? config().setFlagOverrides({ if_version: input.value[1], flags: flags.value }) : config().getFlagOverrides()), P.LIMITS.rpc_config_source_ms);
               (write ? [getOr(map(answer, (a) => ({ version: a.overrides.version, outcome: a.outcome === "ok" ? "written" : "stale" })), { version: -1, outcome: "unavailable" })] : []).forEach((w) => wrote("overrides", w.version, w.outcome));
               const changed = write && getOr(map(answer, (a) => a.outcome === "ok"), false);
               map(changed ? answer : none, (a) => noteOverrides({ place: where, account: account.value, record: a.overrides, now }));
@@ -1225,7 +1226,13 @@ export const handle = (ctx: Ctx, env: Cloudflare.Env, request: Request): Promise
 };
 
 export default class Gateway extends WorkerEntrypoint {
-  override async fetch(request: Request): Promise<Response> {
+  // One request is one scope: the calls it makes are summed on its span, waitUntil work included.
+  override fetch(request: Request): Promise<Response> {
+    return scoped(() => this.answer(request));
+  }
+
+  private async answer(request: Request): Promise<Response> {
+    const started = Date.now();
     // A 500 is a bug, never an expected answer. If anything throws, say so in telemetry (the error's class
     // only: its text may hold request content) and answer in the service's own error shape.
     const { answer, attrs } = await handle(this.ctx, this.env, request).catch(
@@ -1234,7 +1241,9 @@ export default class Gateway extends WorkerEntrypoint {
         attrs: { op: "none", "error.unhandled": e instanceof Error ? e.name : "unknown" },
       }),
     );
-    annotate("gateway", { ...attrs, ...answer.attrs, outcome: answer.outcome, status: answer.status, ...touchCounts(answer.touched) });
+    // `answer_ms`: until the response was returned. The span itself also covers what runs behind the answer
+    // (waitUntil: flag refreshes, purges, pool follow-ups), so its duration is not what the client waited.
+    annotate("gateway", { ...attrs, ...answer.attrs, outcome: answer.outcome, status: answer.status, answer_ms: Date.now() - started, ...touchCounts(answer.touched) });
     return new Response(nullable(answer.body), {
       status: answer.status,
       // Responses are per token: never stored by a shared cache, and revalidated (ETag) by a private one.

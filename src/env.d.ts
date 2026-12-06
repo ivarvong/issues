@@ -6,6 +6,7 @@ declare namespace Cloudflare {
   }
   interface Env {
     MAGIC_TOKEN_HASHES: string;
+    VERSION: WorkerVersionMetadata; // { id, tag, timestamp } of the running Worker version: the RPC build id (src/rpc.ts)
     MODE: string; // "test" returns X-Touched and accepts LIMITS overrides; anything else is production
     // Pipelines stream `issues_events` -> Basin table issues.events (ops/basin/events.schema.json).
     // Pipelines stream `issues_reads` -> Basin table issues.reads (ops/basin/reads.schema.json).

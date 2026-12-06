@@ -18,6 +18,7 @@ import type { Touched } from "../core/types.ts";
 import type { AgreementReply, ReplicaReply } from "../do/flag-replica.ts";
 import type { ReplicaSite } from "../rpc.ts";
 import { ask, call, stubOf } from "../rpc.ts";
+import { policy } from "../rpc/policy.ts";
 import type { Attrs } from "../telemetry.ts";
 
 type Ctx = ExecutionContext;
@@ -27,6 +28,9 @@ export const REPLICAS: readonly Replica[] = [
   { index: 1, name: "flags-1", site: "flags.replica.1", location_hint: "weur" },
   { index: 2, name: "flags-2", site: "flags.replica.2", location_hint: "apac" },
 ];
+// Every call to a replica: an outcome within 300 ms. A send that fails at once with a transient error is made
+// once more, on a new stub, inside the same 300 ms; nothing else is tried again (docs/rpc.md has the table).
+export const REPLICA_POLICY = policy({ total_ms: LIMITS.rpc_flag_replica_ms, attempt_ms: LIMITS.rpc_flag_replica_ms, attempts: 2, backoff: { base_ms: 10, max_ms: 50, jitter: "full" }, hedge: none, runtime_retries: 0 });
 // Two of three: any two such sets share a replica, so a read of two sees every write that two confirmed.
 const MAJORITY = 2;
 

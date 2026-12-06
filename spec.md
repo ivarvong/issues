@@ -293,6 +293,8 @@ Listing an account's tokens. That needs a `TokenDO` per token and an index, writ
 
 There are five classes: the four below, and `FlagReplicaDO`, which holds a replica of the global feature-flag ruleset and is described in [docs/flags.md](docs/flags.md). All calls between Workers and Durable Objects are RPC methods, and every method returns an `outcome` from a fixed set plus the list of objects it touched.
 
+This surface is a public API with version skew: an object can run the code of the previous deploy for up to five minutes after a deploy. So a method or a message kind is added in one deploy and called in the next, and `bin/rpc-lock.ts` (run by `bin/ship.sh` against `rpc.lock`) refuses a deploy that does both. `FlagReplicaDO` is on the RPC library ([docs/rpc.md](docs/rpc.md)): one wire method, a message ADT decoded on both sides, a typed `unsupported` reply, a policy of bounds on every call. The four classes below move to it later.
+
 ```ts
 type Outcome =
   | 'ok' | 'conflict' | 'not_found' | 'precondition_failed'
@@ -765,7 +767,13 @@ Use Workers Observability only. Tracing is automatic for RPC calls into Durable 
 - **`ListEntry` root span:** `pool.k`, `shards.read`, `rows.fetched`, `rows.returned`, `refills`, `pool.refetched`.
 - **Each Durable Object method:** `method`, `outcome`, and for entities `revision` and `indexed_revision`.
 - **Each `put` and `remove`:** `id` and `revision`, so shard spans can be matched to an entity when they are not in the same trace.
-- **Every RPC, on the span it was made from:** `rpc.<site>.ms` and `rpc.<site>.bound_ms` (how long the call took and the bound it ran under), and `rpc.<site>.hedged` (`first`, `second` or `neither`: which send answered) when it was sent a second time. A call that was not answered is one `rpc.unanswered` line; a second send is one `rpc.hedged` line.
+- **Every RPC is one `rpc.call` line of its own**, written by the caller and keyed by `call_id`, so several calls to one site in one request never overwrite each other. Every call has `site`, `object` and `kind` (empty for a call that is not yet on the RPC library, except a config read's kind), `outcome`, `took_ms`, `bound_ms`, `caller_build` and `server_build`. A call made through the library ([docs/rpc.md](docs/rpc.md)) adds: `ended` (which limit ended it), `attempts`, `answered_by`, `hedged`, `backoff_ms`, each attempt's `attempt.N.outcome` and `attempt.N.ms`, `skew` (the builds differ), the object's own facts `ran_ms`, `woke` (it loaded its state from storage for this call), `sql_statements`, `replayed`, and `transit_ms` (the answering attempt less `ran_ms`). A call that was not answered is also one `rpc.unanswered` line; a second send of a hedged call that is not on the library is one `rpc.hedged` line.
+- **Every RPC is also summed on the span it was made from,** by site: `rpc.<site>.count`, `rpc.<site>.total_ms`, `rpc.<site>.max_ms`. The sums are per invocation of an entrypoint (the gateway, `ListEntry`, `ConfigEntry`) and include what runs behind the answer. A call made from inside an object has its line and no sum.
+- **Each call served by a library-based object** is one `rpc.served` line, and the same fields on the object's span under `rpc.`: `call_id`, `attempt`, `object`, `kind`, `outcome` (`answered`, `unsupported` with a `reason`), both builds and `skew`, `ran_ms`, `woke`, `sql_statements`, `replayed`, `rerun` (the same attempt arrived twice: a retry by the runtime).
+- **The gateway's line and span carry `answer_ms`:** the time until the response was returned. The span's own duration also covers `waitUntil` work, so it is not what the client waited.
+- **An issue or namespace object that had to load its state from SQL** (a wake) marks its span `entity.woke` and writes one `entity.wake` line (`cls`, `outcome`: `live` or `absent`).
+- **Reads through the cache are summed by kind,** like calls: `read.cache.<kind>.count`, `.total_ms`, `.max_ms` on the caller's span (kinds `namespace`, `revocations`, `flags`, `overrides`, `pool`, `list`) and `read.origin.<kind>.*` on the entrypoint's. Each is also one `read` line.
+- **No telemetry carries a token, a body, a title, an operation id or any free text.** Errors are named by their class.
 
 ### Transition log
 
@@ -805,12 +813,14 @@ src/
     entity.ts           transitions for IssueDO and NamespaceDO, index sync, re-homing
     shard.ts            transitions for IndexShard over an abstract row store
     pool.ts             limits, default record, placement, growth and seal steps
-    flags.ts            feature flags: registry, records, evaluation, the replicas' agreement on a write (docs/flags.md)
+    flags.ts            feature flags: registry, records, evaluation, the replicas' agreement on a write and their protocol (docs/flags.md)
     merge.ts            top-k merge, dedupe, cursor, fetch size, ETag
   do/
     issue.ts  namespace.ts  shard.ts  account-config.ts  flag-replica.ts
   entry/
     gateway.ts  list.ts  config.ts  canary.ts
+  rpc/                  the RPC library: protocol, policy, client, server (docs/rpc.md). Nothing in it knows this service
+  rpc.ts                bounds, the door, addressing, and the library wired to this service
   telemetry.ts
 test/
   core/                 unit tests for every core module

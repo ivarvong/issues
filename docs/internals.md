@@ -40,6 +40,8 @@ The local runtime does not implement jurisdictions, so they are checked in produ
 
 ## Fault injection
 
+A stub is made for the one send that uses it and never kept: a stub that threw may be broken for good ([rpc.md](rpc.md) has Cloudflare's wording), so a second send always has its own.
+
 Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`, and for feature flags `flags`, `overrides`, `flags.replica.0` to `flags.replica.2` (a read of that replica, or its part in agreeing on a write) and `flags.store`. In production the door does nothing. [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).
 
 A fault is either **dropped** (the call is never sent) or **reply lost** (the call runs and its answer is lost). They are different failures, and the second is the one that makes idempotency necessary.
@@ -123,10 +125,13 @@ Every trouble path has a line, so a wrong answer can be traced to its cause:
 
 | Line (`span`) | Says |
 |---|---|
-| `gateway` | one per request: operation, status, outcome, touches |
+| `gateway` | one per request: operation, status, outcome, touches, and `answer_ms`, the time until the response was returned (the span's duration also covers work behind the answer) |
 | `gate` | what a write believed about its namespace (`gate.namespace`), where that came from (`gate.source`: `memory`, `config`, `stale`, `default`) and how old it was (`gate.age_ms`) |
 | `revocations` | what a request checked its token against: source, age and count |
+| `rpc.call` | every call between a Worker and an object, one line each, keyed by `call_id`: `site`, `object`, `kind`, `outcome`, `took_ms`, `bound_ms`, both build ids; for a call on the RPC library also its attempts, which one answered, `skew`, and the object's own facts ([rpc.md](rpc.md)) |
+| `rpc.served` | a library-based object's side of a call: `kind`, `outcome`, both builds, `woke`, `sql_statements`, `rerun` |
 | `rpc.unanswered` | a call that failed or outlived its bound: `site`, `outcome` (`timeout` or `error`), `took_ms`, `bound_ms`, and for errors the runtime's `retryable` and `overloaded` flags |
+| `entity.wake` | an issue or namespace object loaded its state from SQL for this call |
 | `rpc.hedged` | a call that was late and was sent once more: `site`, `after_ms`, `outcome` (which send answered: `first`, `second`, `neither`) |
 | `index.behind`, `index.retry` | an index write was not confirmed; the retry timer fired |
 | `idempotency.replay` | a write was answered as a replay, or refused as a re-used key |
@@ -139,9 +144,9 @@ Every span carries the code version that ran it. Storage is documented in [sql.m
 
 ## RPC bounds
 
-Every call that leaves a Worker or an object races a timer (`call`, `ask` and `hedged` in [`src/rpc.ts`](../src/rpc.ts)); the bounds are `LIMITS.rpc_*` in [`src/core/pool.ts`](../src/core/pool.ts). Three rules set them:
+Every call that leaves a Worker or an object races a timer: `send` in the RPC library for an object that is on it ([rpc.md](rpc.md); today `FlagReplicaDO`), and `call`, `ask` and `hedged` in [`src/rpc.ts`](../src/rpc.ts) for the rest. The bounds are `LIMITS.rpc_*` in [`src/core/pool.ts`](../src/core/pool.ts). Three rules set them:
 
-- **A bound sits near the call's own p99.9 to maximum**, with headroom for an object that has to wake. Each call records `rpc.<site>.ms` and `rpc.<site>.bound_ms` on the span it was made from, and [`bin/bounds.ts`](../bin/bounds.ts) prints one against the other.
+- **A bound sits near the call's own p99.9 to maximum**, with headroom for an object that has to wake. Each call writes one `rpc.call` line with its `took_ms` and `bound_ms` (and is summed on its span as `rpc.<site>.count`, `.total_ms`, `.max_ms`), and [`bin/bounds.ts`](../bin/bounds.ts) prints one against the other by site, object and message kind, with the count of calls answered by another build than the caller's. Until 2026-12-06 a call set `rpc.<site>.ms` on its span, and the last call to a site overwrote the others.
 - **Every bound has a named fallback**, so a tighter bound is not more `503`s: a second send, a stale copy, the retry alarm, or as the last resort a `503` with `Retry-After: 1`.
 - **Bounds nest.** A bound a caller waits on is longer than the bounds of the calls made inside it, so the inner call gives up first: the entrypoint behind the cache answers `503` and the cache serves the copy it holds (`stale-if-error`), instead of both giving up at the same instant. A core test pins the order.
 
@@ -204,8 +209,7 @@ first answer wins: a read after 250 ms (`rpc_read_hedge_ms`) inside a 1 s bound,
 Total time stays inside the bound: the second send gets what is left of it. This is safe because every
 method is idempotent and both sends carry the same operation id (`Call.op`: the `Idempotency-Key`, or one id
 made up once per request; a create carries its `Idempotency-Key` as `create_token`). Each hedge is one
-`rpc.hedged` line: `site`, `after_ms`, `outcome` (`first`, `second`, `neither`), and the span carries
-`rpc.<site>.hedged` with the same outcome. A create or comment whose first send did the work and whose second
+`rpc.hedged` line: `site`, `after_ms`, `outcome` (`first`, `second`, `neither`). A create or comment whose first send did the work and whose second
 send answered is a `200`, not a `201`. A write that is only waiting for its index is not late: a replayed
 create waits for the index like the first send, so it does not answer ahead of it.
 

@@ -8,12 +8,13 @@
 // registry's default. A record that is missing only removes its steps. `decide` is total: it always
 // answers a boolean and never throws.
 import type { Decoder } from "./decode.ts";
-import { anything, bool, int, maybe, num, object, record, slotAt, str } from "./decode.ts";
+import { anything, bool, int, maybe, num, object, optionOf, record, slotAt, str } from "./decode.ts";
 import * as names from "./names.ts";
 import type { Option } from "./option.ts";
 import { andThen, getOr, head, lookup, map, none, some, somes } from "./option.ts";
 import type { Result } from "./types.ts";
 import { err, ok } from "./types.ts";
+import type { Protocol } from "../rpc/protocol.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------
 
@@ -160,32 +161,55 @@ export const NEW_REPLICA: Replica = { held: EMPTY_RULESET, proposal: { version: 
 export const ballotOf: Decoder<Ballot> = object({ round: int, writer: str });
 export const acceptedOf: Decoder<Accepted> = object({ ballot: ballotOf, ruleset: rulesetOf });
 
+//   read     say what is held
 //   prepare  promise to accept nothing under a lesser ballot, and say what was accepted already
 //   accept   accept this ruleset, unless a greater ballot was promised since
 //   store    hold this ruleset, which two replicas accepted (or which another replica already holds)
 export type ReplicaMessage =
+  | Readonly<{ t: "read" }>
   | Readonly<{ t: "prepare"; version: number; ballot: Ballot }>
   | Readonly<{ t: "accept"; ballot: Ballot; ruleset: Ruleset }>
   | Readonly<{ t: "store"; ruleset: Ruleset }>;
-// `granted`: the promise was made, the ruleset was accepted, or the ruleset was stored. A message about a
-// version that is not the open one is not granted. The same message again is granted again and changes nothing.
-export type ReplicaStep = Readonly<{ replica: Replica; granted: boolean }>;
-export const replicaStep = (replica: Replica, message: ReplicaMessage): ReplicaStep => {
-  const open = openProposal(replica);
+// `ruleset`: what the replica holds after the message. `promised`: the greatest ballot it has promised in the
+// agreement on the next version. `granted`: the promise was made, the ruleset was accepted, or the ruleset was
+// stored (a read is always granted). A message about a version that is not the open one is not granted. The
+// same message again is granted again and changes nothing. `accepted`: what it has accepted for the next
+// version, if anything; a read never shows it.
+export type ReplicaReply = Readonly<{ ruleset: Ruleset; promised: Ballot; granted: boolean; accepted: Option<Accepted> }>;
+export type ReplicaStep = Readonly<{ state: Replica; reply: ReplicaReply }>;
+// A ruleset over the size cap is neither accepted nor stored: the operator API never sends one.
+export const fits = (message: ReplicaMessage): boolean => message.t === "read" || message.t === "prepare" || JSON.stringify(message.ruleset.flags).length <= FLAG_LIMITS.ruleset_bytes;
+const stepped = ({ state, message }: Readonly<{ state: Replica; message: ReplicaMessage }>): Readonly<{ state: Replica; granted: boolean }> => {
+  const open = openProposal(state);
   switch (message.t) {
+    case "read":
+      return { state, granted: true };
     case "prepare": {
       const granted = message.version === open.version && atLeast(message.ballot, open.promised);
-      return { replica: granted ? { held: replica.held, proposal: { ...open, promised: message.ballot } } : replica, granted };
+      return { state: granted ? { held: state.held, proposal: { ...open, promised: message.ballot } } : state, granted };
     }
     case "accept": {
       const granted = message.ruleset.version === open.version && atLeast(message.ballot, open.promised);
-      return { replica: granted ? { held: replica.held, proposal: { version: open.version, promised: message.ballot, accepted: some({ ballot: message.ballot, ruleset: message.ruleset }) } } : replica, granted };
+      return { state: granted ? { held: state.held, proposal: { version: open.version, promised: message.ballot, accepted: some({ ballot: message.ballot, ruleset: message.ruleset }) } } : state, granted };
     }
     case "store": {
-      const held = storeStep(replica.held, message.ruleset);
-      return { replica: held === replica.held ? replica : { held, proposal: replica.proposal }, granted: held !== replica.held };
+      const held = storeStep(state.held, message.ruleset);
+      return { state: held === state.held ? state : { held, proposal: state.proposal }, granted: held !== state.held };
     }
   }
+};
+// One step of a replica: pure, and every message is naturally idempotent.
+export const replicaStep = ({ state, message }: Readonly<{ state: Replica; message: ReplicaMessage }>): ReplicaStep => {
+  const next = fits(message) ? stepped({ state, message }) : { state, granted: false };
+  const open = openProposal(next.state);
+  return { state: next.state, reply: { ruleset: next.state.held, promised: open.promised, granted: next.granted, accepted: message.t === "read" ? none : open.accepted } };
+};
+// The replica's protocol: what crosses the wire to a FlagReplicaDO, and back (src/rpc, docs/rpc.md).
+export const REPLICA_PROTOCOL: Protocol<ReplicaMessage, ReplicaReply> = {
+  object: "FlagReplicaDO",
+  idempotency: { read: "natural", prepare: "natural", accept: "natural", store: "natural" },
+  fields: { read: {}, prepare: { version: int, ballot: ballotOf }, accept: { ballot: ballotOf, ruleset: rulesetOf }, store: { ruleset: rulesetOf } },
+  reply: object({ ruleset: rulesetOf, promised: ballotOf, granted: bool, accepted: optionOf(acceptedOf) }),
 };
 
 // What a writer holding promises must ask the replicas to accept: the ruleset accepted under the greatest

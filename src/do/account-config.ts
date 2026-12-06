@@ -90,8 +90,7 @@ export class AccountConfigDO extends DurableObject {
     const calls = st.effects.flatMap((e) => (e.t === "set_pool" ? [e] : []));
     const answers = await Promise.all(
       calls.map(async (c) => {
-        const stub = stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: c.shard, bound_ms: P.LIMITS.rpc_shard_write_ms });
-        const answer = await call("shard.pool", () => stub.setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable }), P.LIMITS.rpc_shard_write_ms);
+        const answer = await call("shard.pool", () => stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: c.shard, bound_ms: P.LIMITS.rpc_shard_write_ms }).setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable }), P.LIMITS.rpc_shard_write_ms);
         return { call: c, acked: answer.t === "some" };
       }),
     );

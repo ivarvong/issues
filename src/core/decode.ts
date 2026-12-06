@@ -143,3 +143,20 @@ export const anything: Decoder<unknown> = (u) => (u === undefined ? none : some(
 export const intText: Decoder<number> = (u) => andThen(str(u), intOf);
 // The slot a record holds under a key. Unlike `lookup`, a stored null stays a null.
 export const slotAt = (m: Readonly<Record<string, unknown>>, k: string): Slot => (Object.hasOwn(m, k) ? slot(m[k]) : { t: "missing" });
+
+// An Option as it crosses a wire: { t: "none" } or { t: "some", value }.
+export const optionOf =
+  <T>(d: Decoder<T>): Decoder<Option<T>> =>
+  (u) =>
+    andThen(object({ t: oneOf(["some", "none"]) })(u), ({ t }) => (t === "none" ? some(none) : map(object({ value: d })(u), ({ value }) => some(value))));
+
+// A tagged union (an ADT whose tag is `t`), decoded by its tag: one shape of field decoders per variant.
+// The shapes are data, so the name of every variant and of each of its fields can be read back (bin/rpc-lock.ts).
+type Tagged = Readonly<{ t: string }>;
+export type Variants<M extends Tagged> = { readonly [K in M["t"]]: { readonly [F in Exclude<keyof Extract<M, Readonly<{ t: K }>>, "t">]: Decoder<Extract<M, Readonly<{ t: K }>>[F]> } };
+export const variant =
+  <M extends Tagged>(shapes: Variants<M>): Decoder<M> =>
+  (u) =>
+    andThen(object({ t: str })(u), ({ t }) =>
+      Object.hasOwn(shapes, t) ? map(object((shapes as Readonly<Record<string, Shape>>)[t] as Shape)(u), (fields) => ({ ...fields, t }) as unknown as M) : none,
+    );
