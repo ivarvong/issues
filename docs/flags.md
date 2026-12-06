@@ -81,6 +81,8 @@ Each record is resolved in this order, and the result is a value, never an error
 3. **`stale`**: this isolate's copy, however old.
 4. **`defaults`**: nothing. Every flag is decided without this record. The reason is recorded: `timeout`, `error`, `undecodable`, or `never_written` (the ordinary state before the first write).
 
+**Refresh behind the answer.** Once the isolate's copy is 1 s old (`LIMITS.refresh_after_ms`), the request that notices reads the record again after it has answered, one read at a time per record. A busy isolate therefore never waits on the cache; only a new isolate, or one idle for more than `MEMO_MS`, does. The same applies to the revocation and namespace records. The staleness promise is unchanged, because no copy older than `MEMO_MS` is trusted.
+
 A read the request stopped waiting for is not abandoned: it carries on behind the answer (`waitUntil`, at most `LIMITS.rpc_flags_fill_ms`, 1 s) and fills the isolate's copy for the next request. An isolate never replaces the ruleset or the overrides it holds with an older version.
 
 Flags are decided once per request (`flagged` in the gateway) into a plain value, `{ hedge_entity_reads, index_await_put }`, which is passed down. Nothing evaluates a flag inside a Durable Object: `index_await_put` reaches the issue as the field `await_index` of the RPC argument. That field is additive: an issue object running older code ignores it, and one running newer code that receives no such field waits, as before.
@@ -240,3 +242,16 @@ p99.9 29, p99.99 48, max 50.
 - Every isolate in the all-stalled step was new, so none held an old copy: the `stale` source was not seen in
   production (it is covered by the fault tests).
 - One location only. A reader near the apac replica would see different replica timings.
+
+### Refresh behind the answer (2026-12-06)
+
+300 reads of one issue at 20 a second for 15 s, default settings, before and after the change (Workers
+Observability, account `internal-sweep`):
+
+| | Requests | Waited on the cache for flags | Waited for revocations | Client p50 | p99 | max |
+|---|---|---|---|---|---|---|
+| Before | 310 | 3 | 3 | 32 ms | 104 ms | 105 ms |
+| After | 312 | 0 | 1 (the first) | 32 ms | 46 ms | 74 ms |
+
+Before, one request per `MEMO_MS` per isolate waited (15 s / 5 s = 3). The sample is small: the counts show
+the mechanism, the client percentiles are indicative only.

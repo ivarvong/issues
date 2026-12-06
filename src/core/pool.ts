@@ -42,6 +42,9 @@ export const LIMITS = {
   // rpc_flags_fill_ms, and fills the isolate's copy for the next request.
   rpc_flags_ms: 50,
   rpc_flags_fill_ms: 1_000,
+  // A config record this old in an isolate is read again behind the answer (entry/config.ts `behind`), so a
+  // busy isolate holds a copy about this old and its requests do not wait on the cache.
+  refresh_after_ms: 1_000,
   // One flag replica's read or store. Three are asked at once, so this is also how long the ruleset's
   // entrypoint can take behind the cache.
   rpc_flag_replica_ms: 300,
