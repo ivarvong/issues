@@ -123,14 +123,82 @@ export const DEFAULT_DECISIONS: Decisions = { hedge_entity_reads: REGISTRY.hedge
 
 // ---- the replica's store rule ------------------------------------------------------------------------
 
-// (version, change_id), compared in that order. Two writers that both make version n+1 are told apart by
-// their change ids, and every replica settles on the same one.
+// (version, change_id), compared in that order. Only a ruleset that the replicas agreed on is ever stored
+// (below), and they agree on one per version, so in practice the version decides. The change id still
+// breaks a tie, so that replicas converge whatever they are handed.
 export const newer = (a: Ruleset, b: Ruleset): boolean => a.version > b.version || (a.version === b.version && a.change_id > b.change_id);
 // A replica keeps the greater of what it holds and what it is offered. Idempotent, commutative and
 // associative: stores may be lost, repeated or arrive in any order, and replicas that have seen the same
 // offers hold the same ruleset.
 export const storeStep = (held: Ruleset, offered: Ruleset): Ruleset => (newer(offered, held) ? offered : held);
 export const newest = (rulesets: readonly Ruleset[]): Option<Ruleset> => rulesets.reduce<Option<Ruleset>>((best, r) => some(best.t === "some" ? storeStep(best.value, r) : r), none);
+
+// ---- one agreement per version -----------------------------------------------------------------------
+// Which ruleset becomes version n + 1 is agreed by the replicas before any of them stores it: single-decree
+// Paxos, once per version (docs/flags.md has the argument). A writer first asks for promises under its
+// ballot, then asks for its ruleset to be accepted, and stores it only once two of three have accepted it.
+// What a replica has merely accepted is not what it holds: a read never shows it.
+
+// `round`: one more than the greatest the writer saw promised. `writer`: the write's change id, which makes
+// every ballot distinct. Compared in that order.
+export type Ballot = Readonly<{ round: number; writer: string }>;
+export const NO_BALLOT: Ballot = { round: 0, writer: "" };
+const atLeast = (a: Ballot, b: Ballot): boolean => a.round > b.round || (a.round === b.round && a.writer >= b.writer);
+export const outranks = (a: Ballot, b: Ballot): boolean => !atLeast(b, a);
+// A ruleset a replica has accepted, and the ballot it was accepted under.
+export type Accepted = Readonly<{ ballot: Ballot; ruleset: Ruleset }>;
+// The agreement on one version, as one replica knows it: the greatest ballot it has promised or accepted
+// under, and the last ruleset it accepted.
+export type Proposal = Readonly<{ version: number; promised: Ballot; accepted: Option<Accepted> }>;
+export type Replica = Readonly<{ held: Ruleset; proposal: Proposal }>;
+// The only agreement still open at a replica is the one on the version after the one it holds. Whatever it
+// knows about another version is over: that version is held, or the replica is behind and takes no part.
+export const openProposal = (replica: Replica): Proposal =>
+  replica.proposal.version === replica.held.version + 1 ? replica.proposal : { version: replica.held.version + 1, promised: NO_BALLOT, accepted: none };
+export const NEW_REPLICA: Replica = { held: EMPTY_RULESET, proposal: { version: 1, promised: NO_BALLOT, accepted: none } };
+
+export const ballotOf: Decoder<Ballot> = object({ round: int, writer: str });
+export const acceptedOf: Decoder<Accepted> = object({ ballot: ballotOf, ruleset: rulesetOf });
+
+//   prepare  promise to accept nothing under a lesser ballot, and say what was accepted already
+//   accept   accept this ruleset, unless a greater ballot was promised since
+//   store    hold this ruleset, which two replicas accepted (or which another replica already holds)
+export type ReplicaMessage =
+  | Readonly<{ t: "prepare"; version: number; ballot: Ballot }>
+  | Readonly<{ t: "accept"; ballot: Ballot; ruleset: Ruleset }>
+  | Readonly<{ t: "store"; ruleset: Ruleset }>;
+// `granted`: the promise was made, the ruleset was accepted, or the ruleset was stored. A message about a
+// version that is not the open one is not granted. The same message again is granted again and changes nothing.
+export type ReplicaStep = Readonly<{ replica: Replica; granted: boolean }>;
+export const replicaStep = (replica: Replica, message: ReplicaMessage): ReplicaStep => {
+  const open = openProposal(replica);
+  switch (message.t) {
+    case "prepare": {
+      const granted = message.version === open.version && atLeast(message.ballot, open.promised);
+      return { replica: granted ? { held: replica.held, proposal: { ...open, promised: message.ballot } } : replica, granted };
+    }
+    case "accept": {
+      const granted = message.ruleset.version === open.version && atLeast(message.ballot, open.promised);
+      return { replica: granted ? { held: replica.held, proposal: { version: open.version, promised: message.ballot, accepted: some({ ballot: message.ballot, ruleset: message.ruleset }) } } : replica, granted };
+    }
+    case "store": {
+      const held = storeStep(replica.held, message.ruleset);
+      return { replica: held === replica.held ? replica : { held, proposal: replica.proposal }, granted: held !== replica.held };
+    }
+  }
+};
+
+// What a writer holding promises must ask the replicas to accept: the ruleset accepted under the greatest
+// ballot among those the promising replicas reported, and its own only when they reported none. A ruleset
+// that two replicas accepted is always among those reports, so it is the only one ever proposed again.
+export const proposalFor = (mine: Ruleset, reported: readonly Accepted[]): Ruleset =>
+  getOr(
+    map(
+      reported.reduce<Option<Accepted>>((best, a) => (best.t === "some" && atLeast(best.value.ballot, a.ballot) ? best : some(a)), none),
+      (a) => a.ruleset,
+    ),
+    mine,
+  );
 
 // ---- what an operator may write ----------------------------------------------------------------------
 

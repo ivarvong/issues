@@ -34,7 +34,7 @@ export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T
 // does nothing. Tests replace `door.pass` (vi.spyOn) to make a named call fail, lose its answer, or stall:
 // that is how every trouble branch gets a positive and a negative control.
 // `flags`, `overrides`: the gateway's read of a flag record through the cache. `flags.replica.N`: a read of
-// one replica of the global ruleset. `flags.store`: a store to a replica.
+// one replica of the global ruleset, or its prepare or accept in a write. `flags.store`: a store to a replica.
 export type ReplicaSite = "flags.replica.0" | "flags.replica.1" | "flags.replica.2";
 export type Site = "shard.put" | "shard.read" | "shard.pool" | "entity" | "config" | "config.source" | "config.ask" | "config.purge" | "stream.send" | "list" | "flags" | "overrides" | ReplicaSite | "flags.store";
 export const door = { pass: <T>(_site: Site, work: () => Promise<T>): Promise<T> => work() };

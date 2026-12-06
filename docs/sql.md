@@ -69,16 +69,20 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS revocation_version (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL);
 ```
 
-`flag_overrides` was added inside epoch 8, without a new epoch (2026-12-06): no existing statement changed, an object written before it has no such table and is read as holding no overrides, and the table appears with the object's next write. `schema.lock` was re-recorded with `node bin/schema.ts --write`.
+`flag_overrides` was added inside epoch 8, without a new epoch (2026-12-06): no existing statement changed, an object written before it has no such table and is read as holding no overrides, and the table appears with the object's next write. `schema.lock` was re-recorded with `node bin/schema.ts --write`. `revocation_version` was added the same way (2026-12-06): an object written before it is at version 0, and gets the table with its next revoke.
 
 ### Flag replica (`src/do/flag-replica.ts`)
 
 ```sql
 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, change_id TEXT NOT NULL, flags TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, promised TEXT NOT NULL, accepted TEXT NOT NULL);
 ```
+
+`proposal` was added inside epoch 8 in the same way as `flag_overrides` (2026-12-06): a replica written before it has promised and accepted nothing. `promised` is a ballot as JSON; `accepted` is a JSON list holding no ruleset or one, with the ballot it was accepted under ([flags.md](flags.md)).
 
 Three objects (`flags-0`, `flags-1`, `flags-2`) each hold this one row: see [flags.md](flags.md). Their names carry no epoch.
 
@@ -129,8 +133,8 @@ An issue or namespace object creates its whole schema once, in the transaction t
 |---|---|---|
 | Pool read | `SELECT record FROM pool WHERE name = ?` | primary key seek |
 | Pool change | `INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)` | 1 row |
-| Revocations read | `SELECT revoked_before FROM revocation`, `SELECT token_id FROM revoked WHERE expires_at > ?` | at most 1,000 rows |
-| Revoke | `DELETE FROM revoked WHERE expires_at <= ?`, `SELECT count(*) AS n FROM revoked WHERE token_id != ?`, then `INSERT OR REPLACE INTO revoked ...` or the `revocation` upsert | at most 1,000 rows read |
+| Revocations read | `SELECT version FROM revocation_version`, `SELECT revoked_before FROM revocation`, `SELECT token_id FROM revoked WHERE expires_at > ?` | at most 1,000 rows |
+| Revoke | `DELETE FROM revoked WHERE expires_at <= ?`, the `revocation_version` upsert (version + 1), `SELECT count(*) AS n FROM revoked WHERE token_id != ?`, then `INSERT OR REPLACE INTO revoked ...` or the `revocation` upsert | at most 1,000 rows read |
 
 | Flag overrides read | `SELECT version, flags FROM flag_overrides` | 1 row, at most 16 KiB |
 | Flag overrides replace | the read above, then `INSERT OR REPLACE INTO flag_overrides (one, version, flags) VALUES (1, ?, ?)` | 1 row, in one transaction |
@@ -139,8 +143,9 @@ An issue or namespace object creates its whole schema once, in the transaction t
 
 | When | Query | How it is answered |
 |---|---|---|
-| Read | `SELECT version, change_id, flags FROM ruleset` | 1 row, at most 256 KiB |
+| Read | `SELECT version, change_id, flags FROM ruleset`, `SELECT version, promised, accepted FROM proposal` | 1 row each, at most 256 KiB each |
 | Store | the read above, then `INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES (1, ?, ?, ?)` when the offer is greater | 1 row, in one transaction |
+| Prepare, accept | the read above, then `INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VALUES (1, ?, ?, ?)` when granted | 1 row, in one transaction |
 
 ## Audit of 2026-12-05
 

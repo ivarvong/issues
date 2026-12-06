@@ -660,7 +660,7 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
         // A replayed create answers with the namespace as it is now, which may be archived: note what it says.
         map(
           andThen(answer, (r) => r.entity),
-          (live) => (live.data.t === "namespace" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place }, now: c.now }) : none),
+          (live) => (live.data.t === "namespace" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place, revision: live.sync.revision }, now: c.now }) : none),
         );
         // No purge here: purges are scarce (5 a minute, see config.ts) and a cached "missing" lasts 5 s at most (and 5 s more in an isolate's memo).
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
@@ -682,7 +682,7 @@ const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> =>
           andThen(answer, (r) => r.entity),
           (live) =>
             live.data.t === "namespace"
-              ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place }, now: c.now })
+              ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place, revision: live.sync.revision }, now: c.now })
               : none,
         );
         await (answer.t === "some" ? forget(c.ctx, namespaceTag(c.account, namespace)) : Promise.resolve());
@@ -759,7 +759,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
           none: () => unavailable([]),
           some: (r) => {
             // Even when refused the record is the current one: note it.
-            noteRevocations({ place: c.home, account: c.account, record: { revoked_before: r.revoked_before, revoked: r.revoked }, now: c.now });
+            noteRevocations({ place: c.home, account: c.account, record: { version: r.version, revoked_before: r.revoked_before, revoked: r.revoked }, now: c.now });
             return r.full
               ? refuse({ status: 409, code: "revocation_limit", message: `this account already holds ${r.revoked.length} single-token revocations, the most it can: revoke by time with {"before": "<ISO 8601 timestamp>"}`, touched: r.touched })
               : jsonOk({ status: 200, body: { revoked_before: iso(r.revoked_before), revoked: r.revoked.length }, headers: {}, outcome: "ok", touched: r.touched, attrs: {} });
@@ -1022,7 +1022,7 @@ const putFlags = async ({ ctx, request, url, now, sent }: Readonly<{ ctx: Ctx; r
       ? invalid(rules.error)
       : (async (): Promise<Answer> => {
           const { written, touched } = await writeRuleset({ ctx, if_version: input.value[1], flags: rules.value, change_id: crypto.randomUUID() });
-          wrote("ruleset", written.t === "written" ? written.ruleset.version : written.t === "unavailable" ? -1 : written.current.version, written.t);
+          wrote("ruleset", written.t === "written" ? written.ruleset.version : written.t === "unavailable" || written.t === "contended" ? -1 : written.current.version, written.t);
           switch (written.t) {
             case "written":
               noteRuleset(written.ruleset, now);
@@ -1032,6 +1032,8 @@ const putFlags = async ({ ctx, request, url, now, sent }: Readonly<{ ctx: Ctx; r
               return stale("the flags", touched);
             case "lost":
               return refuse({ status: 409, code: "conflict", message: "another change to the flags was written at the same time and is the one that stands: read them again", touched });
+            case "contended":
+              return refuse({ status: 409, code: "conflict", message: "another change to the flags was being written at the same time, and this one was not written: read them again", touched });
             case "unavailable":
               return refuse({ status: 503, code: "unavailable", message: "fewer than two of the three flag replicas confirmed: whether the change was made is not known. Send the same request again", touched });
           }

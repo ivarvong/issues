@@ -113,6 +113,8 @@ export const noRevocations: Revocations = { revoked_before: 0, revoked: [] };
 export type Validity = "valid" | "expired" | "revoked";
 // `now` in ms. The comparison with revoked_before is strict, so "mint a replacement root, then revoke before
 // the replacement's issued_at" keeps the replacement and its family, and ends every family rooted earlier.
+// Root issue times are not unique: two roots issued in the same millisecond are kept or ended together by any
+// revoked_before, and only a token id separates them.
 export const validity = (c: Claims, now: number, r: Revocations): Validity =>
   c.expires_at <= now ? "expired" : [c.token_id, ...c.ancestors].some((t) => r.revoked.includes(t)) || c.root_issued_at < r.revoked_before ? "revoked" : "valid";
 

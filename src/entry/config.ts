@@ -12,7 +12,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Aged, Memo } from "../cache.ts";
 import { memo, fresh } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, int, intOf, json, object, oneOf, str } from "../core/decode.ts";
+import { array, bool, int, intOf, json, maybe, object, oneOf, str } from "../core/decode.ts";
 import * as F from "../core/flags.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
@@ -70,8 +70,8 @@ const serveNamespace = async ({ ctx, place, account, namespace }: Readonly<{ ctx
     none: unavailable,
     some: (a) =>
       a.entity.t === "some" && a.entity.value.data.t === "namespace"
-        ? reply({ status: 200, body: { exists: true, archived: a.entity.value.data.archived, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, cache: cachePolicy("CACHE_NAMESPACE"), tag, touched: a.touched })
-        : reply({ status: 404, body: { exists: false, archived: false, jurisdiction: "", location_hint: "" }, cache: NAMESPACE_MISSING, tag, touched: a.touched }),
+        ? reply({ status: 200, body: { exists: true, revision: a.entity.value.sync.revision, archived: a.entity.value.data.archived, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, cache: cachePolicy("CACHE_NAMESPACE"), tag, touched: a.touched })
+        : reply({ status: 404, body: { exists: false, revision: 0, archived: false, jurisdiction: "", location_hint: "" }, cache: NAMESPACE_MISSING, tag, touched: a.touched }),
   });
 };
 
@@ -79,7 +79,7 @@ const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Ac
   const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getRevocations(), P.LIMITS.rpc_config_source_ms) : none;
   return match(answer, {
     none: unavailable,
-    some: (a) => reply({ status: 200, body: { revoked_before: a.revoked_before, revoked: a.revoked }, cache: cachePolicy("CACHE_REVOCATIONS"), tag: revocationsTag(getOr<string>(account, "")), touched: a.touched }),
+    some: (a) => reply({ status: 200, body: { version: a.version, revoked_before: a.revoked_before, revoked: a.revoked }, cache: cachePolicy("CACHE_REVOCATIONS"), tag: revocationsTag(getOr<string>(account, "")), touched: a.touched }),
   });
 };
 
@@ -255,6 +255,16 @@ const ageOf = <V>(held: Option<Aged<V>>): number => getOr(map(held, (h) => h.age
 // now (through the edge cache). stale: config was unreadable and an older copy was used. default: nothing held.
 export type Source = "memory" | "config" | "stale" | "default";
 export type Read<T> = Readonly<{ value: T; touched: Touched; source: Source; age_ms: number }>;
+// An isolate's copy of a record never goes backwards. A read behind the answer that began before a newer write
+// (or before a newer read) can land after it, and the cache may briefly answer with less than the isolate has
+// already seen. So an answer is kept only when it is at least as new as the copy held; an older one changes
+// nothing, neither the copy nor its age. Answers what the isolate holds afterwards.
+type Learning<T> = Readonly<{ held: Memo<T>; key: string; offered: T; versionOf: (record: T) => number; now: number }>;
+const learn = <T>({ held: memory, key, offered, versionOf, now }: Learning<T>): T =>
+  match(andThen(memory.get(key, now), (h) => (versionOf(h.value) > versionOf(offered) ? some(h.value) : none)), {
+    some: (newer) => newer,
+    none: () => (memory.set(key, offered, now), offered),
+  });
 
 // Pool record: memory, then the cached entrypoint, then stale memory, then the built-in default.
 // A stale record is always safe for writers, and the version echo makes it safe for listers.
@@ -292,10 +302,12 @@ export const readPoolVersion = async ({ ctx, place, pool, version, now }: Versio
 export type NamespaceStatus = "active" | "archived" | "missing" | "unknown";
 // What the gateway needs to know about a namespace: whether it takes writes, and where it lives.
 // `place`: where the namespace's issues and shards live. It never changes once the namespace exists.
-export type NamespaceView = Readonly<{ status: NamespaceStatus; place: Place }>;
+// `revision`: the namespace object's revision, which rises with every change to it (0: it does not exist, or
+// is unknown). Of two views of one namespace, the one with the greater revision is the newer.
+export type NamespaceView = Readonly<{ status: NamespaceStatus; place: Place; revision: number }>;
 // Unreadable and nothing recent held. Writes are refused (503). Lists are still served, at the degraded lifetime
 // (see entry/gateway.ts `list`).
-const UNKNOWN: NamespaceView = { status: "unknown", place: ANYWHERE };
+const UNKNOWN: NamespaceView = { status: "unknown", place: ANYWHERE, revision: 0 };
 // How stale a namespace record or a revocation list may be: an archive or a revocation is in force
 // everywhere within this memo's lifetime plus the edge cache's behind it (see settings.ts).
 const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>): Readonly<{ source: Source; age_ms: number }> => ({
@@ -303,25 +315,26 @@ const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>):
   age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
 });
 const namespaces = memo<NamespaceView>({ budget_bytes: 4 * 1024 * 1024, weigh: () => 200 });
-const namespaceRecord = object({ exists: bool, archived: bool, jurisdiction: jurisdictionOf, location_hint: locationOf });
+// `revision`, like the revocation record's `version`, may be missing: an answer from code that did not send
+// it yet (version skew, see rpc.ts) is the oldest there is.
+const namespaceRecord = object({ exists: bool, revision: maybe(int), archived: bool, jurisdiction: jurisdictionOf, location_hint: locationOf });
 type Sought = Readonly<{ ctx: Ctx; place: Place; account: names.Account; namespace: names.Namespace; now: number }>;
-const viewOf = (r: Readonly<{ exists: boolean; archived: boolean; jurisdiction: Place["jurisdiction"]; location_hint: Place["location_hint"] }>): NamespaceView => ({
+const viewOf = (r: Readonly<{ exists: boolean; revision: Option<number>; archived: boolean; jurisdiction: Place["jurisdiction"]; location_hint: Place["location_hint"] }>): NamespaceView => ({
   status: !r.exists ? "missing" : r.archived ? "archived" : "active",
   place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint },
+  revision: getOr(r.revision, 0),
 });
+const learnNamespace = (key: string, view: NamespaceView, now: number): NamespaceView => learn({ held: namespaces, key, offered: view, versionOf: (v) => v.revision, now });
 const readNamespaceBehind = async ({ ctx, place, account, namespace, now }: Sought): Promise<void> => {
   const fetched = await readAt({ ctx, place, asked: { read: "namespace", account, namespace }, decoder: namespaceRecord, site: "config", bound_ms: P.LIMITS.rpc_flags_fill_ms });
-  return void map(andThen(fetched, (f) => f.value), (r) => namespaces.set(inPlace(place, names.namespaceName(account, namespace)), viewOf(r), now));
+  return void map(andThen(fetched, (f) => f.value), (r) => learnNamespace(inPlace(place, names.namespaceName(account, namespace)), viewOf(r), now));
 };
 export const readNamespace = async ({ ctx, place, account, namespace, now }: Sought): Promise<Read<NamespaceView>> => {
   const key = inPlace(place, names.namespaceName(account, namespace));
   const held = namespaces.get(key, now);
   const recent = held.t === "some" && held.value.age_ms <= memoMs() ? some(held.value.value) : none;
   const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "namespace", account, namespace }, decoder: namespaceRecord });
-  const view = andThen(fetched, (f) =>
-    map(f.value, viewOf),
-  );
-  map(view, (v) => namespaces.set(key, v, now));
+  const view = andThen(fetched, (f) => map(f.value, (r) => learnNamespace(key, viewOf(r), now)));
   behind({ ctx, record: `namespace:${key}`, age_ms: ageOf(held), trust_ms: memoMs(), now, refresh: () => readNamespaceBehind({ ctx, place, account, namespace, now }) });
   return {
     value: getOr(recent.t === "some" ? recent : view.t === "some" ? view : fresh(held, 3_600_000), UNKNOWN),
@@ -338,18 +351,21 @@ export const locateNamespace = async (sought: Sought): Promise<Read<NamespaceVie
   return known ? { value: held.value.value, touched: [], source: "memory", age_ms: held.value.age_ms } : readNamespace(sought);
 };
 export const noteNamespace = ({ place, account, namespace, view, now }: Readonly<{ place: Place; account: names.Account; namespace: names.Namespace; view: NamespaceView; now: number }>): void =>
-  namespaces.set(inPlace(place, names.namespaceName(account, namespace)), view, now);
+  void learnNamespace(inPlace(place, names.namespaceName(account, namespace)), view, now);
 
 // Revocation record. none: unreadable and no copy under an hour old, so the caller answers 503.
 // A full record (1,000 revoked ids) is about 100 KB: 16 MB holds 160 of those, or tens of thousands of empty ones.
-const revocations = memo<Revocations>({ budget_bytes: 16 * 1024 * 1024, weigh: (r) => 200 + 100 * r.revoked.length });
-const revocationRecord: Decoder<Revocations> = object({ revoked_before: int, revoked: array(str) });
+// `version`: how many times the account's record was written (do/account-config.ts). Of two copies, the one
+// with the greater version is the newer; two of the same version differ only by entries that have expired.
+export type RevocationRecord = Revocations & Readonly<{ version: number }>;
+const revocations = memo<RevocationRecord>({ budget_bytes: 16 * 1024 * 1024, weigh: (r) => 200 + 100 * r.revoked.length });
+const revocationRecord: Decoder<RevocationRecord> = (u) => map(object({ version: maybe(int), revoked_before: int, revoked: array(str) })(u), (r) => ({ ...r, version: getOr(r.version, 0) }));
+const learnRevocations = (key: string, record: RevocationRecord, now: number): RevocationRecord => learn({ held: revocations, key, offered: record, versionOf: (r) => r.version, now });
 export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ ctx: Ctx; place: Place; account: names.Account; now: number }>): Promise<Option<Read<Revocations>>> => {
   const held = revocations.get(inPlace(place, account), now);
   const recent = fresh(held, trustMs());
   const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "revocations", account }, decoder: revocationRecord });
-  const value = andThen(fetched, (f) => f.value);
-  map(value, (r) => revocations.set(inPlace(place, account), r, now));
+  const value = map(andThen(fetched, (f) => f.value), (r) => learnRevocations(inPlace(place, account), r, now));
   behind({
     ctx,
     record: `revocations:${inPlace(place, account)}`,
@@ -358,7 +374,7 @@ export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ c
     now,
     refresh: async () => {
       const again = await readAt({ ctx, place, asked: { read: "revocations", account }, decoder: revocationRecord, site: "config", bound_ms: P.LIMITS.rpc_flags_fill_ms });
-      return map(andThen(again, (f) => f.value), (r) => revocations.set(inPlace(place, account), r, now));
+      return map(andThen(again, (f) => f.value), (r) => learnRevocations(inPlace(place, account), r, now));
     },
   });
   const checked = map(recent.t === "some" ? recent : value.t === "some" ? value : fresh(held, 3_600_000), (r): Read<Revocations> => ({
@@ -373,8 +389,8 @@ export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ c
   }));
   return checked;
 };
-export const noteRevocations = ({ place, account, record, now }: Readonly<{ place: Place; account: names.Account; record: Revocations; now: number }>): void =>
-  revocations.set(inPlace(place, account), record, now);
+export const noteRevocations = ({ place, account, record, now }: Readonly<{ place: Place; account: names.Account; record: RevocationRecord; now: number }>): void =>
+  void learnRevocations(inPlace(place, account), record, now);
 
 // ---- feature-flag records (core/flags.ts, docs/flags.md) ---------------------------------------------------
 // Read on every authenticated request, so they never fail one and never hold one up for long:
