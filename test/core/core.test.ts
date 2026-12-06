@@ -178,3 +178,12 @@ test("tokens: a place is set by an operator, inherited by every minted token, an
   expect(map(T.decodeClaims({ token_id: "t", ancestors: [], account: "acme", scope: "*", actions: ["read"], issued_at: 1, root_issued_at: 1, expires_at: 2 }), (c) => [c.jurisdiction, c.location_hint])).toEqual(some(["", ""]));
   expect(T.decodeClaims({ token_id: "t", ancestors: [], account: "acme", jurisdiction: "mars", scope: "*", actions: ["read"], issued_at: 1, root_issued_at: 1, expires_at: 2 })).toEqual(none);
 });
+
+test("the isolate memo holds a byte budget: oldest entries go first, and a value over the budget is not kept", async () => {
+  const { memo } = await import("../../src/cache.ts");
+  const held = memo<string>({ budget_bytes: 100, weigh: (value) => value.length });
+  ["a", "b", "c"].forEach((key) => held.set(key, "x".repeat(40), 0));
+  expect(["a", "b", "c"].map((key) => held.get(key, 0).t)).toEqual(["none", "some", "some"]);
+  held.set("d", "x".repeat(500), 0);
+  expect(["b", "c", "d"].map((key) => held.get(key, 0).t)).toEqual(["some", "some", "none"]);
+});

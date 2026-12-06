@@ -193,7 +193,7 @@ export type Read<T> = Readonly<{ value: T; touched: Touched; source: Source; age
 
 // Pool record: memory, then the cached entrypoint, then stale memory, then the built-in default.
 // A stale record is always safe for writers, and the version echo makes it safe for listers.
-const pools = memo<P.PoolRecord>(2_000);
+const pools = memo<P.PoolRecord>({ budget_bytes: 4 * 1024 * 1024, weigh: (p) => 200 + 100 * (p.listable.length + p.writable.length) });
 const newest = (a: Option<P.PoolRecord>, b: Option<P.PoolRecord>): Option<P.PoolRecord> =>
   a.t === "some" && b.t === "some" ? some(a.value.version >= b.value.version ? a.value : b.value) : a.t === "some" ? a : b;
 
@@ -237,7 +237,7 @@ const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>):
   source: recent ? "memory" : read_now ? "config" : held.t === "some" ? "stale" : "default",
   age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
 });
-const namespaces = memo<NamespaceView>(10_000);
+const namespaces = memo<NamespaceView>({ budget_bytes: 4 * 1024 * 1024, weigh: () => 200 });
 const namespaceRecord = object({ exists: bool, archived: bool, jurisdiction: jurisdictionOf, location_hint: locationOf });
 type Sought = Readonly<{ ctx: Ctx; place: Place; account: names.Account; namespace: names.Namespace; now: number }>;
 export const readNamespace = async ({ ctx, place, account, namespace, now }: Sought): Promise<Read<NamespaceView>> => {
@@ -267,7 +267,8 @@ export const noteNamespace = ({ place, account, namespace, view, now }: Readonly
   namespaces.set(inPlace(place, names.namespaceName(account, namespace)), view, now);
 
 // Revocation record. none: unreadable and no copy under an hour old, so the caller answers 503.
-const revocations = memo<Revocations>(10_000);
+// A full record (1,000 revoked ids) is about 100 KB: 16 MB holds 160 of those, or tens of thousands of empty ones.
+const revocations = memo<Revocations>({ budget_bytes: 16 * 1024 * 1024, weigh: (r) => 200 + 100 * r.revoked.length });
 const revocationRecord: Decoder<Revocations> = object({ revoked_before: int, revoked: array(str) });
 export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ ctx: Ctx; place: Place; account: names.Account; now: number }>): Promise<Option<Read<Revocations>>> => {
   const held = revocations.get(inPlace(place, account), now);

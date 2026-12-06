@@ -52,7 +52,8 @@ export type Authn =
 
 // Verified claims, keyed by the token's hash, for at most 5 minutes. Expiry and revocation are still
 // checked on every request.
-const verified = memo<T.Claims>(10_000);
+// Weights are estimates of the bytes a value holds in memory, rounded up.
+const verified = memo<T.Claims>({ budget_bytes: 8 * 1024 * 1024, weigh: (c) => 600 + 100 * c.ancestors.length + 2 * c.scope.length });
 
 const claimsOf = async ({ env, token, hash, now }: Readonly<{ env: Cloudflare.Env; token: string; hash: string; now: number }>): Promise<Option<T.Claims>> => {
   const held = fresh(verified.get(hash, now), 5 * 60_000);
