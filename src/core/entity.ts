@@ -216,7 +216,8 @@ const driveLive = ({ state: s, live: l, effects, env }: Readonly<{ state: State;
             none: (): Out => ({ state: s, effects }),
             some: (shard) => {
               const homed: Live = { ...l, sync: { ...l.sync, home: some(shard) } };
-              return putTo({ state: s, live: homed, shard, effects: [...effects, store(homed)], env });
+              // One store per step: this one holds everything an earlier store of this step held, and the home.
+              return putTo({ state: s, live: homed, shard, effects: [...effects.filter((e) => e.t !== "store"), store(homed)], env });
             },
           }),
       });
