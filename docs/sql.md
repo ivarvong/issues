@@ -126,7 +126,7 @@ An issue or namespace object creates its one table in the transaction that creat
 | Cold start | `SELECT * FROM meta` | one row |
 | Put: what is held for this entity? | `SELECT * FROM row WHERE id = ?` | unique index seek |
 | Put | `INSERT INTO row (...) VALUES (...) ON CONFLICT (id) DO UPDATE SET ...` | 1 row and its 3 index entries |
-| Put: labels | `INSERT OR REPLACE INTO label ...`, `DELETE FROM label WHERE label = ? AND created_at = ? AND id = ?` | 1 row per label added or removed |
+| Put: labels | `INSERT OR REPLACE INTO label ...`, `DELETE FROM label WHERE label = ? AND created_at = ? AND id = ?` | 1 row per label the row gained or lost; a label it keeps is not touched |
 | Put | `INSERT OR REPLACE INTO meta ...` | 1 row |
 | Estimated rows | `SELECT max(seq) AS n FROM row` | rowid seek |
 | List | `SELECT row.* FROM row [WHERE ...] ORDER BY <created_at or updated_at> <dir>, row.id ASC LIMIT ?` | walks `by_created` or `by_updated` in order and stops at the limit; the cursor is an index range bound |

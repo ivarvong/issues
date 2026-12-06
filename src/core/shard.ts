@@ -77,6 +77,16 @@ const unindex = (r: Row): readonly ShardEffect[] =>
   r.labels.map((label): ShardEffect => ({ t: "label_del", label, created_at: r.created_at, id: r.id }));
 const index = (r: Row): readonly ShardEffect[] =>
   r.labels.map((label): ShardEffect => ({ t: "label_add", label, created_at: r.created_at, id: r.id }));
+const lacking = (r: Row, other: Row): Row => ({ ...r, labels: r.labels.filter((label) => !other.labels.includes(label)) });
+// The label rows that have to change for `row` to replace `old`: the labels it lost leave and the labels it
+// gained arrive. A label it keeps is the same label row (label, created_at, id) and is not touched: most puts
+// (a title, a comment, a state) change no label at all.
+type Relabel = Readonly<{ leave: readonly ShardEffect[]; arrive: readonly ShardEffect[] }>;
+const relabel = (existing: Option<Row>, row: Row): Relabel =>
+  match(existing, {
+    none: (): Relabel => ({ leave: [], arrive: index(row) }),
+    some: (old): Relabel => (old.created_at === row.created_at ? { leave: unindex(lacking(old, row)), arrive: index(lacking(row, old)) } : { leave: unindex(old), arrive: index(row) }),
+  });
 
 export const put = ({ shard: s, existing, row, env, limits }: Readonly<{ shard: Shard; existing: Option<Row>; row: Row; env: Env; limits: Limits }>): ShardStep<PutReply> => {
   const stale = match(existing, { some: (old) => old.revision >= row.revision, none: () => false });
@@ -87,14 +97,15 @@ export const put = ({ shard: s, existing, row, env, limits }: Readonly<{ shard: 
   const asking = !sealing && pressed && s.asked_growth_at < s.meta.pool_version;
   const meta: Meta = { ...s.meta, version: s.meta.version + 1, writable: s.meta.writable && !sealing };
   const shard: Shard = { ...s, meta, rate, asked_growth_at: asking ? s.meta.pool_version : s.asked_growth_at };
+  const labels = relabel(existing, row);
   return stale
     ? { shard: s, effects: [], reply: { outcome: "stale_revision", pool_version: s.meta.pool_version, load: loadOf(s, env.now, limits) } }
     : {
         shard,
         effects: [
-          ...match(existing, { some: unindex, none: () => [] }),
+          ...labels.leave,
           { t: "row_put", row },
-          ...index(row),
+          ...labels.arrive,
           { t: "meta", meta },
           ...(sealing ? [{ t: "ask_seal" } as const] : []),
           ...(asking ? [{ t: "ask_grow", seen_version: s.meta.pool_version } as const] : []),

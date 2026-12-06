@@ -359,6 +359,11 @@ test("a label filter pages in both directions and returns exactly the labelled i
   expect([...(await walk(`${w.namespace}/issues?labels=bug&per_page=2`, []))].toSorted()).toEqual(["a", "c", "e"]);
   expect([...(await walk(`${w.namespace}/issues?labels=bug&per_page=1&sort=updated`, []))].toSorted()).toEqual(["a", "c", "e"]);
   expect(await walk(`${w.namespace}/issues?labels=none-such`, [])).toEqual([]);
+  // An issue that keeps one label, loses one and gains one is listed under exactly the labels it has now.
+  await send(w.token, "PATCH", `${w.namespace}/issues/a`, { labels: ["bug", "old"] }, idem("p1"));
+  await send(w.token, "PATCH", `${w.namespace}/issues/a`, { labels: ["new", "bug"] }, idem("p2"));
+  const under = (label: string): Promise<readonly string[]> => walk(`${w.namespace}/issues?labels=${label}`, []).then((keys) => keys.toSorted());
+  expect([await under("bug"), await under("old"), await under("new")]).toEqual([["a", "c", "e"], [], ["a"]]);
 });
 
 test("single-token revocations are bounded: past the bound a revocation is refused, never dropped", async () => {

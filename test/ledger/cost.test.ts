@@ -84,7 +84,7 @@ const PINNED: Pinned = {
   patch: [5, 6, 5, 1, 1],
   patch_again: [4, 4, 3, 1, 1],
   // The put of a row the shard holds: a patch's, and a comment's.
-  patch_put: [6, 5, 6, 0, 0],
+  patch_put: [4, 4, 4, 0, 0],
   comment: [7, 12, 7, 1, 1],
   comment_again: [4, 3, 4, 1, 1],
   comments_page: [2, 10, 0, 0, 0],
