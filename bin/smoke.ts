@@ -77,7 +77,7 @@ await call({ token, method: "GET", path: "/v1/namespaces", body: none, headers: 
 await call({ token, method: "PATCH", path: namespace, body: some({ list_max_age_seconds: 30 }), headers: {}, want: 400 });
 await call({ token, method: "PATCH", path: namespace, body: some({ archived: true }), headers: {}, want: 200 });
 // Not asserted here: a create right after the archive. Each gateway isolate remembers a namespace's status for
-// up to 10 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.
+// up to 30 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.
 await call({ token: "garbage", method: "GET", path: `${namespace}/issues/fix-login`, body: none, headers: {}, want: 401 });
 const narrow = await call({ token, method: "POST", path: "/v1/tokens", body: some({ scope: `${run}/fix-login`, actions: ["read"], ttl_seconds: 60 }), headers: {}, want: 201 });
 const narrowToken = getOr(map(andThen(narrow.body, object({ token: str })), (b) => b.token), "");

@@ -238,11 +238,11 @@ const read = <T>(reading: Omit<Reading<T>, "site" | "bound_ms">): Promise<Option
 // What this isolate remembers is remembered per jurisdiction: the same name elsewhere is another thing.
 const inPlace = (place: Place, key: string): string => `${place.jurisdiction}|${key}`;
 // Refresh behind the answer. A request is answered from this isolate's copy for as long as that copy is within
-// MEMO_MS, and waits on the cache only when the isolate holds nothing that recent (it is new, or was idle).
+// `trust_ms`, and waits on the cache only when the isolate holds nothing that recent (it is new, or was idle).
 // Once the copy is LIMITS.refresh_after_ms old, the request that notices reads the record again after
 // answering (waitUntil, LIMITS.rpc_flags_fill_ms at most), one read at a time per record. The staleness
-// promise holds: no copy older than `trust_ms` is trusted (LIMITS.trust_ms; for the namespace record MEMO_MS).
-// MEMO_MS=0 (the measuring setting) still asks the cache every time.
+// promise holds: no copy older than `trust_ms` is trusted (LIMITS.trust_ms; for a namespace remembered as
+// missing MEMO_MS, see `namespaceTrustMs`). MEMO_MS=0 (the measuring setting) still asks the cache every time.
 const trustMs = (): number => (memoMs() === 0 ? 0 : P.LIMITS.trust_ms);
 const refreshes = memo<true>({ budget_bytes: 256 * 1024, weigh: () => 64 });
 type Behind = Readonly<{ ctx: Ctx; record: string; age_ms: number; trust_ms: number; now: number; refresh: () => Promise<unknown> }>;
@@ -309,7 +309,7 @@ export type NamespaceView = Readonly<{ status: NamespaceStatus; place: Place; re
 // (see entry/gateway.ts `list`).
 const UNKNOWN: NamespaceView = { status: "unknown", place: ANYWHERE, revision: 0 };
 // How stale a namespace record or a revocation list may be: an archive or a revocation is in force
-// everywhere within this memo's lifetime plus the edge cache's behind it (see settings.ts).
+// everywhere within LIMITS.trust_ms plus the edge cache's lifetime behind it (see settings.ts): 30 s.
 const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>): Readonly<{ source: Source; age_ms: number }> => ({
   source: recent ? "memory" : read_now ? "config" : held.t === "some" ? "stale" : "default",
   age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
@@ -329,13 +329,18 @@ const readNamespaceBehind = async ({ ctx, place, account, namespace, now }: Soug
   const fetched = await readAt({ ctx, place, asked: { read: "namespace", account, namespace }, decoder: namespaceRecord, site: "config", bound_ms: P.LIMITS.rpc_flags_fill_ms });
   return void map(andThen(fetched, (f) => f.value), (r) => learnNamespace(inPlace(place, names.namespaceName(account, namespace)), viewOf(r), now));
 };
+// How old a copy of a namespace record this isolate still decides by. One that exists (active or archived):
+// LIMITS.trust_ms, like a revocation record, so an archive is in force everywhere within 30 s. One remembered
+// as missing: MEMO_MS (5 s) only, so a namespace that was just created is usable everywhere within 10 s.
+const namespaceTrustMs = (view: NamespaceView): number => (view.status === "missing" ? Math.min(memoMs(), trustMs()) : trustMs());
 export const readNamespace = async ({ ctx, place, account, namespace, now }: Sought): Promise<Read<NamespaceView>> => {
   const key = inPlace(place, names.namespaceName(account, namespace));
   const held = namespaces.get(key, now);
-  const recent = held.t === "some" && held.value.age_ms <= memoMs() ? some(held.value.value) : none;
+  const trust_ms = getOr(map(held, (h) => namespaceTrustMs(h.value)), 0);
+  const recent = fresh(held, trust_ms);
   const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "namespace", account, namespace }, decoder: namespaceRecord });
   const view = andThen(fetched, (f) => map(f.value, (r) => learnNamespace(key, viewOf(r), now)));
-  behind({ ctx, record: `namespace:${key}`, age_ms: ageOf(held), trust_ms: memoMs(), now, refresh: () => readNamespaceBehind({ ctx, place, account, namespace, now }) });
+  behind({ ctx, record: `namespace:${key}`, age_ms: ageOf(held), trust_ms, now, refresh: () => readNamespaceBehind({ ctx, place, account, namespace, now }) });
   return {
     value: getOr(recent.t === "some" ? recent : view.t === "some" ? view : fresh(held, 3_600_000), UNKNOWN),
     touched: getOr(map(fetched, (f) => f.touched), []),

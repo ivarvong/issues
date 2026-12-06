@@ -82,7 +82,7 @@ Each record is resolved in this order, and the result is a value, never an error
 3. **`stale`**: this isolate's copy, however old.
 4. **`defaults`**: nothing. Every flag is decided without this record. The reason is recorded: `timeout`, `error`, `undecodable`, or `never_written` (the ordinary state before the first write).
 
-**Refresh behind the answer.** Once the isolate's copy is 1 s old (`LIMITS.refresh_after_ms`), the request that notices reads the record again after it has answered, one read at a time per record. A busy isolate therefore never waits on the cache; only a new isolate, or one idle for more than 25 s, does. The revocation record is trusted for the same 25 s. The namespace record is refreshed the same way but trusted for `MEMO_MS` (5 s) only, so archiving keeps its 10-second promise.
+**Refresh behind the answer.** Once the isolate's copy is 1 s old (`LIMITS.refresh_after_ms`), the request that notices reads the record again after it has answered, one read at a time per record. A busy isolate therefore never waits on the cache; only a new isolate, or one idle for more than 25 s, does. The revocation record and the namespace record are trusted for the same 25 s, so a revocation or an archive is in force everywhere within 30 s. A namespace remembered as missing is trusted for `MEMO_MS` (5 s) only, so a new namespace is still usable everywhere within 10 s.
 
 A read the request stopped waiting for is not abandoned: it carries on behind the answer (`waitUntil`, at most `LIMITS.rpc_flags_fill_ms`, 1 s) and fills the isolate's copy for the next request. An isolate never replaces the ruleset or the overrides it holds with an older version.
 

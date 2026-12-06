@@ -7,7 +7,7 @@ import { exports } from "cloudflare:workers";
 import { afterEach, expect, test, vi } from "vitest";
 import { json, object, str } from "../../src/core/decode.ts";
 import * as names from "../../src/core/names.ts";
-import { andThen, getOr, map, none, option } from "../../src/core/option.ts";
+import { andThen, getOr, map, none, option, some } from "../../src/core/option.ts";
 import { door } from "../../src/rpc.ts";
 import { errorCode, get, mint, read, send } from "../support/client.ts";
 
@@ -70,4 +70,34 @@ test("refresh behind the answer: a copy past the refresh age and inside the trus
   await settle(450);
   // the clock has not moved: the copy is newer because it was read again, not because it ran out
   expect([errorCode(await get(child.token, NAMESPACES)), sourced(lines())]).toEqual(["token_revoked", "memory"]);
+});
+
+// The `source` on the last line of one kind ("gate": a write's view of its namespace; "locate": where a request found it).
+const sourceOn = (span: "gate" | "locate", lines: readonly string[]): string =>
+  getOr(map(andThen(andThen(option(lines.findLast((l) => l.includes(`"span":"${span}"`))), json), object({ [`${span}.source`]: str })), (line) => String(line[`${span}.source`])), "no such line");
+
+test("an isolate decides by its copy of a namespace record for LIMITS.trust_ms, as for a revocation record, and by a namespace remembered as missing for MEMO_MS only", async () => {
+  const root = await mint("config-faults-namespace");
+  expect((await send(root, "PUT", "/v1/namespaces/held", {}, { "idempotency-key": "held" })).status).toBe(201); // the isolate now holds the record
+  // Archived at the namespace's object itself, as by another isolate: this one is not told.
+  const held = exports.NamespaceDO.getByName(getOr(andThen(names.account("config-faults-namespace"), (a) => map(names.namespace("held"), (n) => names.namespaceName(a, n))), ""));
+  expect((await held.patch({ op: "archive", hash: "archive", if_revision: none, archived: some(true), shards: [] })).outcome).toBe("ok");
+  const spy = vi.spyOn(console, "log").mockImplementation(() => none);
+  const lines = (): readonly string[] => spy.mock.calls.map((c) => String(c[0]));
+  const create = (key: string) => send(root, "PUT", `/v1/namespaces/held/issues/${key}`, { title: key }, { "idempotency-key": key });
+  // 6 s on: past the old 5 s and inside the 25. Decided by the copy held, and read again behind the answer.
+  clock.ahead_ms += 6_000;
+  late(300);
+  expect([(await create("a")).status, sourceOn("gate", lines())]).toEqual([201, "memory"]);
+  await settle(450);
+  expect([errorCode(await create("b")), sourceOn("gate", lines())]).toEqual(["archived", "memory"]);
+  vi.restoreAllMocks();
+  const again = vi.spyOn(console, "log").mockImplementation(() => none);
+  const located = async (): Promise<readonly [number, string]> => [(await get(root, "/v1/namespaces/never/issues/a")).status, sourceOn("locate", again.mock.calls.map((c) => String(c[0])))];
+  // A namespace that does not exist: remembered for 5 s, so that one just created elsewhere is not refused for 25.
+  expect(await located()).toEqual([404, "config"]);
+  age();
+  expect(await located()).toEqual([404, "memory"]);
+  clock.ahead_ms += 6_000;
+  expect(await located()).toEqual([404, "config"]);
 });

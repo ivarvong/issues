@@ -71,9 +71,10 @@ export const LIMITS = {
   // A config record this old in an isolate is read again behind the answer (entry/config.ts `behind`), so a
   // busy isolate holds a copy about this old and its requests do not wait on the cache.
   refresh_after_ms: 1_000,
-  // How old a copy of a flag record or a revocation record an isolate still decides by without waiting (it is
-  // refreshed behind the answer meanwhile). With the cache's 5 s behind it, a flag change or a revocation is
-  // in force everywhere within 30 s.
+  // How old a copy of a flag record, a revocation record or a namespace record an isolate still decides by
+  // without waiting (it is refreshed behind the answer meanwhile). With the cache's 5 s behind it, a flag
+  // change, a revocation or an archive is in force everywhere within 30 s. (A namespace remembered as missing
+  // is trusted for MEMO_MS only: entry/config.ts `namespaceTrustMs`.)
   trust_ms: 25_000,
   // One flag replica's read or store. Three are asked at once, so this is also how long the ruleset's
   // entrypoint can take behind the cache.

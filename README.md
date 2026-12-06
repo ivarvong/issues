@@ -308,8 +308,8 @@ X-Indexed: true
 | `archived` | `true` or `false` | Archived: issue creates, patches and all comment writes answer `409 archived`. Reads and lists keep working |
 
 - **List freshness is the service's business, not a setting.** A write that answered `X-Indexed: true` is in every list sent 10 seconds or more after it (20 seconds once the index has more than 8 shards), and nearly always in the next one. See [Seeing your own write](#seeing-your-own-write-x-indexed).
-- An archive or un-archive applies everywhere within about 10 seconds. Until then a write may be refused on one request and accepted on the next. A new namespace is usable everywhere within about 10 seconds: until then a request may answer `404` "no such namespace" (a namespace that was just asked for and did not exist is remembered as missing for up to 5 seconds in the cache and 5 more in each server's memory).
-- The 10 seconds hold while the service is healthy. If the record cannot be read at all (an outage of the object that holds it), the service keeps working from the last copy it read instead of refusing every request, for up to 2 hours: 1 hour in the cache, then 1 hour in each server's memory. A change that had not yet spread when the outage began is not in force until the outage ends or that time runs out. With no copy left, requests are refused with `503`.
+- An archive or un-archive applies everywhere within about 30 seconds. Until then a write may be refused on one request and accepted on the next. A new namespace is usable everywhere within about 10 seconds: until then a request may answer `404` "no such namespace" (a namespace that was just asked for and did not exist is remembered as missing for up to 5 seconds in the cache and 5 more in each server's memory).
+- Both bounds hold while the service is healthy. If the record cannot be read at all (an outage of the object that holds it), the service keeps working from the last copy it read instead of refusing every request, for up to 2 hours: 1 hour in the cache, then 1 hour in each server's memory. A change that had not yet spread when the outage began is not in force until the outage ends or that time runs out. With no copy left, requests are refused with `503`.
 - If the service cannot read a namespace's state, it reuses that namespace's lists for up to 60 seconds (up to 120 while a fresh one is computed) until it can.
 
 `GET /v1/namespaces` lists them:
@@ -506,7 +506,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 
 Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
 
-- **Revocation and archiving are not instant:** up to about 30 seconds for a revocation and 10 for archiving, and up to 2 hours if the record that holds them cannot be read during that time (see [Tokens](#tokens) and [Namespaces](#namespaces)).
+- **Revocation and archiving are not instant:** up to about 30 seconds for each, and up to 2 hours if the record that holds them cannot be read during that time (see [Tokens](#tokens) and [Namespaces](#namespaces)).
 - **A patch retried more than 24 hours later** is applied as a new change.
 - **`counts.total` is an estimate** and ignores filters.
 - **`labels` filters on one label.** There is no filter for unassigned issues and no text search.

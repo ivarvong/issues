@@ -4,9 +4,11 @@
 //   max-age=N[, stale-while-revalidate=N][, stale-if-error=N]
 // stale-while-revalidate: past max-age the cache still answers at once and refreshes behind the answer, so
 // no reader waits for the object. stale-if-error: when the object cannot be read, the last answer stands.
-// MEMO_MS: how long an isolate trusts its own copy before it asks the cache again. 0 asks every time.
+// MEMO_MS: how long an isolate trusts its own "no such namespace" before it asks the cache again (5 s). 0 is
+// the measuring setting: every config record is asked of the cache every time (entry/config.ts `trustMs`).
 // The staleness a customer is promised (README) for a namespace's state and for revocations is
-// MEMO_MS + max-age + stale-while-revalidate: the defaults keep it at 10 seconds. For a list it is
+// LIMITS.trust_ms + max-age + stale-while-revalidate: the defaults keep it at 30 seconds. For a namespace that
+// did not exist it is MEMO_MS + the not-found answer's max-age (10 seconds). For a list it is
 // LIMITS.rpc_list_run_ms + max-age + stale-while-revalidate of CACHE_LIST (see `cacheControl` in entry/list.ts):
 // 3 seconds with the default, inside the 10 the README promises (LIMITS.list_ms). Change a default and check
 // the README's figure still holds.

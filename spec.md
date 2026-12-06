@@ -212,8 +212,8 @@ Checks to add to the phases:
 
 - A namespace is created explicitly and must exist before issues can be created in it.
 - The gateway learns that a namespace exists, and whether it is archived, from a cached read of its record. It never calls `NamespaceDO` on an issue request.
-- The cached namespace record uses `max-age=2, stale-while-revalidate=3, stale-if-error=3600` (`CACHE_NAMESPACE` in `src/settings.ts`), and each isolate keeps what it read for 5 seconds (`MEMO_MS`). A not-found answer is cached for 5 seconds (`max-age=5`) and kept by an isolate for 5 more.
-- **Stated bound:** archiving a namespace stops issue writes within about 10 seconds (5 + 2 + 3), and a new namespace is usable everywhere within about 10 seconds (5 + 5).
+- The cached namespace record uses `max-age=2, stale-while-revalidate=3, stale-if-error=3600` (`CACHE_NAMESPACE` in `src/settings.ts`), and each isolate decides by its own copy for up to 25 seconds (`LIMITS.trust_ms`, as for the revocation record), reading it again behind the answer once it is 1 second old. A not-found answer is cached for 5 seconds (`max-age=5`) and kept by an isolate for 5 more (`MEMO_MS`), not 25: a namespace that was just created must not be refused for 30 seconds by the isolates that saw it missing.
+- **Stated bound:** archiving a namespace stops issue writes within about 30 seconds (25 + 2 + 3; about 6 on a busy isolate), and so does un-archiving let them in again. A new namespace is usable everywhere within about 10 seconds (5 + 5).
 - **When the record cannot be read:** `stale-if-error=3600` serves the last copy for an hour, and an isolate uses its own last copy for up to an hour after that. An archive that had not spread when the outage began is not in force for up to 2 hours.
 - `NamespaceDO` and the account's namespace pool follow the same entity-first, index-second pattern as issues.
 
@@ -961,7 +961,7 @@ These check platform behavior the design assumes. Report the results. Do not cha
 - [ ] **Revocation failure policy:** serve on a cached record up to 1 hour old, then `503`. With nothing cached, `503`.
 - [ ] **Token lifetime:** 90 days at most.
 - [ ] **Tokens are not recorded.** They cannot be listed, only revoked by `token_id` or by issue time.
-- [ ] **Namespace archive lag:** issue writes may be accepted for about 10 seconds after archiving.
+- [ ] **Namespace archive lag:** issue writes may be accepted for about 30 seconds after archiving.
 - [ ] **Comments are nested** under their issue in the URL, which differs from GitHub's flat comment path.
 - [ ] **The five limits** in the Control plane section are placeholders until the shard write budget is measured.
 

@@ -376,7 +376,7 @@ const derivedUuid = async (seed: string): Promise<string> => {
 const generatedKey = (account: Account, namespace: Namespace, idempotency_key: string): Promise<string> => derivedUuid(`${account}/${namespace}/${idempotency_key}`);
 
 // Issue writes need the namespace to exist and not be archived, as far as the cached record knows
-// (stated bound: archiving stops issue writes within about 10 seconds).
+// (stated bound: archiving stops issue writes within about 30 seconds).
 // Open: the write goes to the issue, which is told whether the namespace is archived. The issue refuses a
 // new write there, and still answers the replay of one that already happened.
 type Gate = Readonly<{ t: "open"; archived: boolean; touched: Touched }> | Readonly<{ t: "shut"; answer: Answer }>;
