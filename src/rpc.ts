@@ -14,7 +14,8 @@ import { env as bindings, waitUntil } from "cloudflare:workers";
 import { memoMs } from "./settings.ts";
 import type { Address, Namespace, Sending, Sent } from "./rpc/client.ts";
 import { send as sendWith } from "./rpc/client.ts";
-import type { Sink, Tagged } from "./rpc/protocol.ts";
+import type { Faults, Sink, Tagged } from "./rpc/protocol.ts";
+import { noFaults } from "./rpc/protocol.ts";
 import { line, mark, scoped, tally } from "./telemetry.ts";
 
 // none: the call failed or outlived its bound. Either way the outcome is unknown.
@@ -175,6 +176,10 @@ export const sinkServed: Sink = ({ line: name, fields }) => {
   line(name, fields);
   mark(Object.fromEntries(Object.entries(fields).map(([key, value]) => [`rpc.${key}`, value] as const)));
 };
+// The faults injected into library calls, on both sides: none. `faults.decide` is the one place a control
+// plane (or a test) puts a decision function; nothing in production sets it yet (docs/rpc.md "Fault injection").
+export const faults: { decide: Faults } = { decide: noFaults };
+export const injecting: Faults = (attempt) => faults.decide(attempt);
 // An object's address from a place, as every other stub here is addressed.
 export const addressOf = ({ namespace, place, name }: Readonly<{ namespace: Namespace; place: Place; name: string }>): Address => ({
   namespace,
@@ -184,7 +189,7 @@ export const addressOf = ({ namespace, place, name }: Readonly<{ namespace: Name
 });
 // `send`, through this service's door and into its telemetry.
 export const send = <M extends Tagged, R>(sending: Omit<Sending<M, R>, "client" | "site"> & Readonly<{ site: Site }>): Promise<Sent<R>> =>
-  sendWith({ ...sending, client: { build: buildId, sink: sinkCall, pass: (work) => door.pass(sending.site, work), now: Date.now, random: Math.random, id: () => crypto.randomUUID() } });
+  sendWith({ ...sending, client: { build: buildId, sink: sinkCall, pass: (work) => door.pass(sending.site, work), faults: injecting, now: Date.now, random: Math.random, id: () => crypto.randomUUID() } });
 
 // ---- addressing --------------------------------------------------------------------------------------
 // The one way to reach an object. An account's objects all live in its jurisdiction, so the jurisdiction is

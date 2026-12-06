@@ -4,7 +4,7 @@
 import type { Decoder, Variants } from "../core/decode.ts";
 import { anything, bool, int, num, object, oneOf, str, variant } from "../core/decode.ts";
 import type { Option } from "../core/option.ts";
-import { lookup, none } from "../core/option.ts";
+import { getOr, lookup, none, some } from "../core/option.ts";
 
 export type Tagged = Readonly<{ t: string }>;
 // natural: running the message twice leaves the same state and gives an equivalent reply.
@@ -39,8 +39,11 @@ export type Unsupported = (typeof UNSUPPORTED)[number];
 //   sql_statements  statements run for this call, where the store counts them
 //   replayed        the reply came from the reply memory: the step did not run again
 //   rerun           this same attempt of this operation was seen before: a retry made by the runtime
-export type Facts = Readonly<{ server_build: string; ran_ms: number; woke: boolean; sql_statements: number; replayed: boolean; rerun: boolean }>;
-export const factsOf: Decoder<Facts> = object({ server_build: str, ran_ms: num, woke: bool, sql_statements: int, replayed: bool, rerun: bool });
+//   fault           the kind of fault injected at the object for this call ("": none)
+export type Facts = Readonly<{ server_build: string; ran_ms: number; woke: boolean; sql_statements: number; replayed: boolean; rerun: boolean; fault: string }>;
+// An object from before the fault hook says nothing of faults: that is none, not an undecodable reply.
+const tolerant: Decoder<string> = (u) => some(getOr(str(u), ""));
+export const factsOf: Decoder<Facts> = object({ server_build: str, ran_ms: num, woke: bool, sql_statements: int, replayed: bool, rerun: bool, fault: tolerant });
 export type Wire = Readonly<{ t: "answered"; reply: unknown; facts: Facts }> | Readonly<{ t: "unsupported"; reason: Unsupported; facts: Facts }>;
 export const wireOf: Decoder<Wire> = variant<Wire>({ answered: { reply: anything, facts: factsOf }, unsupported: { reason: oneOf(UNSUPPORTED), facts: factsOf } });
 
@@ -61,6 +64,35 @@ export const receive = <M extends Tagged, R>({ protocol, call: raw }: Readonly<{
         ? { t: "unsupported", reason: "undecodable_message", call, kind: kind.value.t }
         : { t: "message", call: call.value, message: message.value, idempotency: idempotency.value };
 };
+
+// ---- fault injection ---------------------------------------------------------------------------------------
+// A fault to inject into one attempt, decided by a function the library is given (`faults`), on either side.
+// From the injection point on, an injected fault is a real one: it throws, stalls or answers exactly as the
+// real thing would, and the code after it cannot tell. It is marked in telemetry (`fault.injected`).
+//   delay        wait `ms`, then go on                                       both sides
+//   stall        the attempt never answers (exercises attempt_ms)            caller's side only
+//   transient    throws an error marked `.retryable`                         both sides
+//   overloaded   throws an error marked `.overloaded` (never tried again)    both sides
+//   fatal        throws an unmarked error                                    both sides
+//   unsupported  version skew: the caller's side fails as a missing wire method does (`no_method`), the
+//                object's side answers `unknown_kind` without running the step
+//   reply_lost   the message is run and committed, then the reply is dropped and a transient error thrown
+//                (exercises idempotency: the next attempt runs the message again, or replays its reply)
+// A fault a side does not take (a stall at the object) is ignored there.
+export type Fault =
+  | Readonly<{ t: "delay"; ms: number }>
+  | Readonly<{ t: "stall" }>
+  | Readonly<{ t: "transient" }>
+  | Readonly<{ t: "overloaded" }>
+  | Readonly<{ t: "fatal" }>
+  | Readonly<{ t: "unsupported" }>
+  | Readonly<{ t: "reply_lost" }>;
+export type Faults = (attempt: Readonly<{ side: "client" | "server"; object: string; message_kind: string; attempt: number; operation_id: string }>) => Option<Fault>;
+export const noFaults: Faults = () => none;
+// The error an injected fault throws: marked as the platform marks its own, and named so that it can be told.
+export const INJECTED = "InjectedFault";
+export const injectedError = (marks: Readonly<{ retryable: boolean; overloaded: boolean }>): Error => Object.assign(new Error("injected fault"), { name: INJECTED, ...marks });
+export const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 // One line of telemetry, as the library hands it to whoever wired it up. Never a message, a reply or free text.
 export type Fields = Readonly<Record<string, string | number | boolean>>;

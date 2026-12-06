@@ -11,7 +11,7 @@ import * as F from "../core/flags.ts";
 import type { Option } from "../core/option.ts";
 import { getOr, head, map, none, option } from "../core/option.ts";
 import type { Outcome, Touch, Touched } from "../core/types.ts";
-import { buildId, sinkServed } from "../rpc.ts";
+import { buildId, injecting, sinkServed } from "../rpc.ts";
 import type { Wire } from "../rpc/protocol.ts";
 import type { Stepped as RpcStepped } from "../rpc/server.ts";
 import { serverOf } from "../rpc/server.ts";
@@ -60,13 +60,15 @@ export class FlagReplicaDO extends DurableObject {
       statements: this.database.statements,
     },
     replies: none, // every message is naturally idempotent
+    observe: (stepped) => this.noted(stepped),
+    faults: injecting,
     build: buildId,
     sink: sinkServed,
     now: Date.now,
   });
 
   // What the application says about a step, beside the library's own `rpc.served` line. A read is not a transition.
-  private noted(stepped: Stepped): Stepped {
+  private noted(stepped: Stepped): void {
     const { message, reply } = stepped;
     (message.t === "read" ? [] : [message]).forEach((changing) =>
       annotate("flags.transition", {
@@ -77,14 +79,11 @@ export class FlagReplicaDO extends DurableObject {
         "flags.round": reply.promised.round,
       }),
     );
-    return stepped;
   }
 
   // The wire method: every message this object takes arrives here (src/rpc, docs/rpc.md).
-  rpc(call: unknown): Wire {
-    const served = this.server.handle(call);
-    map(served.stepped, (stepped) => this.noted(stepped));
-    return served.wire;
+  rpc(call: unknown): Promise<Wire> {
+    return this.server.handle(call);
   }
 
   // ---- the four methods from before `rpc`: the same step, for callers that still run the code before it ----
@@ -92,7 +91,7 @@ export class FlagReplicaDO extends DurableObject {
     return { cls: "config", name: getOr(option(this.ctx.id.name), replica), via: "direct" };
   }
   private old(replica: string, message: F.ReplicaMessage): AgreementReply {
-    const { reply } = this.noted(this.server.apply(message));
+    const { reply } = this.server.apply(message);
     return { outcome: "ok", ruleset: reply.ruleset, promised: reply.promised, granted: reply.granted, accepted: reply.accepted, touched: [this.self(replica)] };
   }
 
