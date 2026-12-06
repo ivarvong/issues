@@ -34,7 +34,7 @@ export const key = (raw: string): Option<Key> => andThen(when(addressable(raw), 
 // Durable Object names: pure functions of the token's account and the URL's names.
 // EPOCH is part of every name. Pre-release, a change to stored shapes bumps it and starts an empty world
 // instead of migrating; the old objects stay where they were, unreachable.
-const EPOCH = "8";
+const EPOCH = "9";
 export const issueName = (a: Account, n: Namespace, k: Key): string => `issue:${EPOCH}/${a}/${n}/${k}`;
 export const namespaceName = (a: Account, n: Namespace): string => `namespace:${EPOCH}/${a}/${n}`;
 export const accountName = (a: Account): string => `account:${EPOCH}/${a}`;

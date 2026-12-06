@@ -359,6 +359,11 @@ test("a label filter pages in both directions and returns exactly the labelled i
   expect([...(await walk(`${w.namespace}/issues?labels=bug&per_page=2`, []))].toSorted()).toEqual(["a", "c", "e"]);
   expect([...(await walk(`${w.namespace}/issues?labels=bug&per_page=1&sort=updated`, []))].toSorted()).toEqual(["a", "c", "e"]);
   expect(await walk(`${w.namespace}/issues?labels=none-such`, [])).toEqual([]);
+  // An issue that keeps one label, loses one and gains one is listed under exactly the labels it has now.
+  await send(w.token, "PATCH", `${w.namespace}/issues/a`, { labels: ["bug", "old"] }, idem("p1"));
+  await send(w.token, "PATCH", `${w.namespace}/issues/a`, { labels: ["new", "bug"] }, idem("p2"));
+  const under = (label: string): Promise<readonly string[]> => walk(`${w.namespace}/issues?labels=${label}`, []).then((keys) => keys.toSorted());
+  expect([await under("bug"), await under("old"), await under("new")]).toEqual([["a", "c", "e"], [], ["a"]]);
 });
 
 test("single-token revocations are bounded: past the bound a revocation is refused, never dropped", async () => {
@@ -384,6 +389,15 @@ test("the body survives writes that do not touch it, and an eviction", async () 
   await send(w.token, "PATCH", at, { body: "second" }, idem("p2"));
   await evictAllDurableObjects();
   expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: "second", revision: 4 });
+  // A long body is stored apart from the issue's row: it survives the same things, and the way back to a short one.
+  const long = "long ".repeat(2_000);
+  await send(w.token, "PATCH", at, { body: long }, idem("p3"));
+  await send(w.token, "PATCH", at, { labels: [] }, idem("p4"));
+  await evictAllDurableObjects();
+  expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: long, revision: 6 });
+  await send(w.token, "PATCH", at, { body: "third" }, idem("p5"));
+  await evictAllDurableObjects();
+  expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: "third", revision: 7 });
 });
 
 // ---- jurisdiction and location hint ----
@@ -462,6 +476,10 @@ test("an Idempotency-Key identifies the request by meaning: re-serialized JSON r
   const reused = await send(w.token, "PATCH", at, { title: "Changed" }, idem("p"));
   const after = await get(w.token, at);
   expect([same.status, reused.status, errorCode(reused), getOr(map(read(after, issue), (i) => i.title), "")]).toEqual([200, 422, "key_reused", "One"]);
+  // Past the patch that tidies the log (every eighth), a key from before it is still remembered.
+  const later = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map((n) => send(w.token, "PATCH", at, { title: `Title ${n}` }, idem(`q${n}`))));
+  const replayed = await send(w.token, "PATCH", at, { title: "Changed" }, idem("p"));
+  expect([later.map((answer) => answer.status), replayed.status, errorCode(replayed)]).toEqual([[200, 200, 200, 200, 200, 200, 200, 200], 422, "key_reused"]);
 });
 
 test("text must be text: invalid UTF-8, NUL and unpaired surrogates are refused, not rewritten", async () => {

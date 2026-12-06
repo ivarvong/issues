@@ -1,7 +1,7 @@
 // Cost telemetry (docs/internals.md "Cost"): what the counted SQL port reports against what Cloudflare says it
 // bills, and what each main operation costs as its wide events say it. The numbers here are the numbers in
 // docs/internals.md: a change to the write path that changes what an operation costs fails this file, on purpose.
-import { runInDurableObject } from "cloudflare:test";
+import { evictAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { expect, test, vi } from "vitest";
 import { anything, int, json, object, record, str } from "../../src/core/decode.ts";
@@ -73,6 +73,33 @@ const eventually = async <T>({ find, tries }: Readonly<{ find: () => readonly T[
 const classCost = (line: Line, cls: string): readonly number[] => [numberAt(line, `cost.${cls}.requests`), numberAt(line, `cost.${cls}.rows_read`), numberAt(line, `cost.${cls}.rows_written`)];
 const ownCost = (line: Line): readonly number[] => ["cost.statements", "cost.rows_read", "cost.rows_written", "cost.alarms_set", "cost.alarms_deleted"].map((key) => numberAt(line, key));
 
+// What each operation costs, pinned: an object's own event as [statements, rows read, rows written, alarms set,
+// alarms deleted]. These are the numbers of docs/internals.md "What the main operations cost".
+type Pin = readonly [number, number, number, number, number];
+type Pinned = Readonly<Record<"create" | "patch" | "patch_again" | "patch_put" | "woken_put" | "comment" | "comment_again" | "comments_page" | "namespace_create" | "revoke_first" | "revoke", Pin>> & Readonly<{ first_put: readonly Pin[]; list_miss_statements: readonly number[]; flags_put_first: readonly number[]; flags_put: readonly number[] }>;
+const PINNED: Pinned = {
+  create: [4, 4, 4, 1, 1],
+  // The put of a new row: into a shard that holds rows already, or into one that makes its tables now.
+  first_put: [[2, 0, 4, 0, 0], [8, 9, 14, 0, 0]],
+  patch: [5, 6, 5, 1, 1],
+  patch_again: [4, 4, 3, 1, 1],
+  // The put of a row the shard holds: a patch's, and a comment's.
+  patch_put: [2, 2, 2, 0, 0],
+  // The put of a new row into a shard that has just woken.
+  woken_put: [6, 9, 5, 0, 0],
+  comment: [7, 12, 7, 1, 1],
+  comment_again: [4, 3, 4, 1, 1],
+  comments_page: [1, 2, 0, 0, 0],
+  namespace_create: [4, 4, 4, 1, 1],
+  revoke_first: [12, 12, 12, 0, 0],
+  revoke: [7, 7, 2, 0, 0],
+  // Every statement a list's two shard reads run: two, or three when one shard has no tables yet (it is asked for its schema twice).
+  list_miss_statements: [2, 3],
+  // A replace of the flags, on the gateway's event: [statements, rows read, rows written] of its twelve calls.
+  flags_put_first: [15, 15, 21],
+  flags_put: [9, 9, 9],
+};
+
 test("each operation's cost is on the gateway's wide event by class, and on each object's own wide event in full", async () => {
   const w = await world("cost-ops");
   const lines = logged();
@@ -84,52 +111,82 @@ test("each operation's cost is on the gateway's wide event by class, and on each
     const events = await Promise.all(objects.map((named) => eventually({ find: () => fresh("object").filter((line) => `${textAt(line, "object")}.${textAt(line, "method")}` === named), tries: 200 })));
     return { gateway: getOr(option(fresh("gateway").at(-1)), {}), objects: events.map((found) => getOr(option(found[0]), {})) };
   };
+  // A namespace of its own: one call to its object, which sends its row to a shard of the account's namespace index.
+  const spaced = await measure({ work: () => send(w.token, "PUT", "/v1/namespaces/cost-ops-second", {}, idem("cost-ops-second")), objects: ["NamespaceDO.create", "IndexShard.put"] });
+  expect([numberAt(spaced.gateway, "cost.do_requests"), classCost(spaced.gateway, "namespace"), getOr(option(spaced.objects.map(ownCost)[0]), [])]).toEqual([2, [1, PINNED.namespace_create[1], PINNED.namespace_create[2]], PINNED.namespace_create]);
+  expect(PINNED.first_put).toContainEqual(getOr(option(spaced.objects.map(ownCost)[1]), []));
+
   const issue = `${w.namespace}/issues/one`;
   await measure({ work: () => send(w.token, "PUT", issue, { title: "One", labels: ["bug"] }, idem("a")), objects: ["IssueDO.create", "IndexShard.put"] });
 
-  // Create: [requests, rows read, rows written] by class at the gateway. 15 of the issue's 21 rows written are
-  // its schema. Its row goes to one of the pool's two shards, picked at random: one that already has its tables
-  // (5 rows written), or one that makes them now (14: 9 for the schema, then the same 5).
+  // Create: its row goes to one of the pool's two shards, picked at random: the one that took the first issue,
+  // or one that makes its tables now.
   const created = await measure({ work: () => send(w.token, "PUT", `${w.namespace}/issues/two`, { title: "Two" }, idem("b")), objects: ["IssueDO.create", "IndexShard.put"] });
-  expect([numberAt(created.gateway, "cost.do_requests"), classCost(created.gateway, "issue")]).toEqual([2, [1, 15, 21]]);
-  expect([[1, 2, 5], [1, 18, 14]]).toContainEqual(classCost(created.gateway, "shard"));
-  // The objects' own events: [statements, rows read, rows written, alarms set, alarms deleted]. The issue's is
-  // what it told the gateway (the put was waited for), and the shard's is what it told the issue.
   const [issued, put] = created.objects.map(ownCost);
-  expect([issued, getOr(option(put), []).slice(1, 3)]).toEqual([[14, 15, 21, 1, 1], classCost(created.gateway, "shard").slice(1)]);
+  expect([numberAt(created.gateway, "cost.do_requests"), classCost(created.gateway, "issue"), issued]).toEqual([2, [1, PINNED.create[1], PINNED.create[2]], PINNED.create]);
+  expect(PINNED.first_put).toContainEqual(put);
+  // The gateway's event has what the shard told the issue, which is the shard's own event: the put was waited for.
+  expect(classCost(created.gateway, "shard").slice(1)).toEqual(getOr(option(put), []).slice(1, 3));
   const [event] = created.objects;
   expect([textAt(created.gateway, "build") !== "", numberAt(created.gateway, "answer_ms") >= numberAt(created.gateway, "entity_ms"), numberAt(created.gateway, "authentication_ms") >= 0]).toEqual([true, true, true]);
   expect(map(option(event), (o) => [textAt(o, "account"), textAt(o, "namespace"), textAt(o, "outcome"), numberAt(o, "cost.active_ms") >= numberAt(o, "ran_ms"), numberAt(o, "downstream.count") >= 1])).toEqual({ t: "some", value: ["acme", "cost-ops", "ok", true, true] });
+
+  // The write's event row rode the reply: the issue's object called its shard and nothing else (it does not wait
+  // on the event stream), and the gateway sent the row behind its answer.
+  const own = getOr(option(event), {});
+  const streamed = await eventually({ find: () => lines().filter((line) => textAt(line, "span") === "stream.send" && textAt(line, "sender") === "gateway"), tries: 200 });
+  expect([numberAt(own, "downstream.count"), numberAt(own, "rpc.stream.send.count"), streamed.length >= 3, streamed.map((line) => numberAt(line, "rows")).every((rows) => rows === 1)]).toEqual([1, 0, true, true]);
 
   // A read of an object that holds its state in memory runs no statement at all.
   const got = await measure({ work: () => get(w.token, issue), objects: ["IssueDO.get"] });
   expect([classCost(got.gateway, "issue"), classCost(got.gateway, "shard"), got.objects.map(ownCost)]).toEqual([[1, 0, 0], [0, 0, 0], [[0, 0, 0, 0, 0]]]);
 
+  // A patch of the title of an issue with one label, and its put to the shard that already holds the row.
   const patched = await measure({ work: () => send(w.token, "PATCH", issue, { title: "One, renamed" }), objects: ["IssueDO.patch", "IndexShard.put"] });
-  expect([classCost(patched.gateway, "issue"), classCost(patched.gateway, "shard"), patched.objects.map(ownCost)]).toEqual([[1, 7, 4], [1, 5, 6], [[6, 7, 4, 1, 1], [6, 5, 6, 0, 0]]]);
+  expect([classCost(patched.gateway, "issue"), classCost(patched.gateway, "shard"), patched.objects.map(ownCost)]).toEqual([[1, PINNED.patch[1], PINNED.patch[2]], [1, PINNED.patch_put[1], PINNED.patch_put[2]], [PINNED.patch, PINNED.patch_put]]);
+  // The second patch of the same issue.
+  const again = await measure({ work: () => send(w.token, "PATCH", issue, { title: "One, renamed twice" }), objects: ["IssueDO.patch", "IndexShard.put"] });
+  expect(again.objects.map(ownCost)).toEqual([PINNED.patch_again, PINNED.patch_put]);
 
   // A comment's put is not in `touched` (the ledger's contract): the shard's cost is on the shard's own event only.
   const commented = await measure({ work: () => send(w.token, "POST", `${issue}/comments`, { body: "A comment." }, idem("c")), objects: ["IssueDO.addComment", "IndexShard.put"] });
-  expect([classCost(commented.gateway, "issue"), classCost(commented.gateway, "shard"), commented.objects.map(ownCost)]).toEqual([[1, 3, 4], [0, 0, 0], [[5, 3, 4, 1, 1], [6, 5, 6, 0, 0]]]);
+  expect([classCost(commented.gateway, "issue"), classCost(commented.gateway, "shard"), commented.objects.map(ownCost)]).toEqual([[1, PINNED.comment[1], PINNED.comment[2]], [0, 0, 0], [PINNED.comment, PINNED.patch_put]]);
+  const recommented = await measure({ work: () => send(w.token, "POST", `${issue}/comments`, { body: "Another." }, idem("d")), objects: ["IssueDO.addComment", "IndexShard.put"] });
+  expect(recommented.objects.map(ownCost)).toEqual([PINNED.comment_again, PINNED.patch_put]);
+  const paged = await measure({ work: () => get(w.token, `${issue}/comments`), objects: ["IssueDO.listComments"] });
+  expect(paged.objects.map(ownCost)).toEqual([PINNED.comments_page]);
 
   // A list that misses the cache: one read of each of the pool's two shards, reported back through ListEntry.
+  // The rows read are the two rows listed, and a probe of the schema by a shard that has no tables yet.
   const from = lines().length;
   const listed = await measure({ work: () => get(w.token, `${w.namespace}/issues?state=all`), objects: [] });
   const entry = getOr(option(lines().slice(from).find((line) => textAt(line, "span") === "entry" && textAt(line, "entrypoint") === "ListEntry")), {});
-  // The rows read are the two rows listed, and a probe of the schema by a shard that has no tables yet.
   const [requests, rows_read, rows_written] = classCost(listed.gateway, "shard");
-  expect([requests, rows_written, getOr(option(rows_read), 0) >= 2, classCost(entry, "shard"), numberAt(entry, "shards.read"), textAt(entry, "outcome")]).toEqual([2, 0, true, classCost(listed.gateway, "shard"), 2, "ok"]);
+  expect([requests, rows_written, getOr(option(rows_read), 0) >= 2, PINNED.list_miss_statements.includes(numberAt(listed.gateway, "cost.statements")), classCost(entry, "shard"), numberAt(entry, "shards.read"), textAt(entry, "outcome")]).toEqual([2, 0, true, true, classCost(listed.gateway, "shard"), 2, "ok"]);
 
-  // A revoke is one call to the account's config object: the first one makes its five tables (10 of the 12 rows).
+  // A revoke is one call to the account's config object: the first one makes its five tables (10 of its rows written).
   const account = await mint("cost-revoke");
   const revoked = await measure({ work: () => send(account, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:00.000Z" }), objects: ["AccountConfigDO.revoke"] });
+  expect(revoked.objects.map(ownCost)).toEqual([PINNED.revoke_first]);
+  const revokedAgain = await measure({ work: () => send(account, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:01.000Z" }), objects: ["AccountConfigDO.revoke"] });
   // (The gateway's `cost.config.*` also counts the config reads that missed the cache, which in vitest is all of them.)
-  expect([numberAt(revoked.gateway, "cost.config.rows_written"), revoked.objects.map(ownCost)]).toEqual([12, [[14, 22, 12, 0, 0]]]);
+  expect([numberAt(revokedAgain.gateway, "cost.config.rows_written") >= PINNED.revoke[2], revokedAgain.objects.map(ownCost)]).toEqual([true, [PINNED.revoke]]);
+
+  // Every object out of memory: the next put finds its shard asleep. A shard that wakes reads its meta row and
+  // its row estimate, and its first put stores a new version lease (one row more than a put to a shard awake).
+  await evictAllDurableObjects();
+  const woken = await measure({ work: () => send(w.token, "PUT", `${w.namespace}/issues/three`, { title: "Three" }, idem("e")), objects: ["IssueDO.create", "IndexShard.put"] });
+  expect(getOr(option(woken.objects.map(ownCost)[0]), [])).toEqual(PINNED.create);
+  expect([PINNED.woken_put, ...PINNED.first_put.slice(1)]).toContainEqual(getOr(option(woken.objects.map(ownCost)[1]), []));
 
   // The flags: a read is one call to each of three replicas; a write is twelve (three reads, then prepare,
   // accept and store at each). The replicas' cost comes back in the RPC library's facts.
   const flags = await measure({ work: () => get(TEST_MAGIC_TOKEN, "/v1/flags"), objects: [] });
   const version = getOr(map(read(await get(TEST_MAGIC_TOKEN, "/v1/flags"), object({ version: int })), (body) => body.version), -1);
   const written = await measure({ work: () => send(TEST_MAGIC_TOKEN, "PUT", "/v1/flags", { flags: { index_await_put: { percentage: 100 } } }, { "if-match": `"${version}"` }), objects: [] });
-  expect([numberAt(flags.gateway, "cost.do_requests"), numberAt(written.gateway, "cost.do_requests"), numberAt(written.gateway, "cost.config.rows_written") >= 9]).toEqual([3, 12, true]);
+  expect([numberAt(flags.gateway, "cost.do_requests"), numberAt(written.gateway, "cost.do_requests")]).toEqual([3, 12]);
+  // The replicas' first write (each makes its two tables: 12 of the rows written), then one more.
+  const gatewayCost = (line: Line): readonly number[] => ["cost.statements", "cost.rows_read", "cost.rows_written"].map((key) => numberAt(line, key));
+  const rewritten = await measure({ work: () => send(TEST_MAGIC_TOKEN, "PUT", "/v1/flags", { flags: { index_await_put: { percentage: 50 } } }, { "if-match": `"${version + 1}"` }), objects: [] });
+  expect([gatewayCost(written.gateway), gatewayCost(rewritten.gateway)]).toEqual([PINNED.flags_put_first, PINNED.flags_put]);
 });

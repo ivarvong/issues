@@ -3,49 +3,45 @@
 import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
 import { array, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts";
-import type * as E from "../core/entity.ts";
+import * as E from "../core/entity.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, last, map, match, none, nullable } from "../core/option.ts";
+import { andThen, getOr, is, map, match, none, nullable, orElse, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { CommentReply, CommentsReply, EntityReply, Kind } from "./entity.ts";
 import { EntityDO, awaitIndexOf } from "./entity.ts";
 import { placeOf, spaceOf } from "../rpc.ts";
 import { one } from "./sql.ts";
 
-const DDL = [
-  `CREATE TABLE IF NOT EXISTS issue (
+// The whole issue in one row: its identity (the first line of columns: written at create, never changed) and
+// its state. `body` is the body itself while it is short, and NULL once it has moved to the `body` table.
+const DDL = `CREATE TABLE IF NOT EXISTS issue (
     one INTEGER PRIMARY KEY CHECK (one = 1),
-    updated_at INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
+    account TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
+    create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT, state TEXT NOT NULL,
     labels TEXT NOT NULL, assignee TEXT,
-    comment_count INTEGER NOT NULL DEFAULT 0, next_comment_seq INTEGER NOT NULL DEFAULT 1,
-    revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
-    last_op TEXT NOT NULL)`,
-  // The body is up to 1 MiB and changes rarely; the issue row is rewritten on every write and again when the
-  // index confirms. Kept apart, a comment or a label change does not rewrite the body.
-  "CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 1), body TEXT NOT NULL)",
-  `CREATE TABLE IF NOT EXISTS comment (
-    seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
-    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-  "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)",
-];
-
-const identityRow: Decoder<E.Identity> = (u) =>
-  map(object({ account: str, namespace: str, key: str, display_key: str, create_token: str, create_hash: str, creator: str, created_at: int })(u), (r) => ({
-    account: r.account,
-    namespace: r.namespace,
-    id: r.key,
-    display: r.display_key,
-    create_token: r.create_token,
-    create_hash: r.create_hash,
-    creator: r.creator,
-    created_at: r.created_at,
-  }));
+    comment_count INTEGER NOT NULL, next_comment_seq INTEGER NOT NULL,
+    revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL,
+    last_op TEXT NOT NULL)`;
+// The issue row is rewritten on every write and again when the index confirms, so a long body does not live in
+// it: past LIMITS.inline_body_characters it has a table of its own, made by the first write that needs it, and
+// a comment or a label change does not rewrite it. A short body costs no table.
+const BODY_DDL = "CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 1), body TEXT NOT NULL)";
+const apart = (body: string): boolean => body.length > LIMITS.inline_body_characters;
 
 const issueRow = object({
+  account: str,
+  namespace: str,
+  key: str,
+  display_key: str,
+  create_token: str,
+  create_hash: str,
+  creator: str,
+  created_at: int,
   updated_at: int,
   title: str,
-  body: str,
+  body: maybe(str),
   state: oneOf(["open", "closed"]),
   labels: jsonOf(array(str)),
   assignee: maybe(str),
@@ -58,21 +54,24 @@ const issueRow = object({
 });
 
 const commentRow: Decoder<E.Comment> = object({ seq: int, op: str, hash: str, author: str, body: str, created_at: int, updated_at: int });
+const sizedRow: Decoder<E.SizedComment> = (u) => andThen(commentRow(u), (comment) => map(object({ bytes: int })(u), (sized) => ({ comment, bytes: sized.bytes })));
 
 const kind: Kind = {
   cls: "issue",
   object: "IssueDO",
+  table: "issue",
   ddl: DDL,
   selfName: (i) =>
     andThen(names.account(i.account), (a) => andThen(names.namespace(i.namespace), (n) => map(names.key(i.id), (k) => names.issueName(a, n, k)))),
-  load: (sql, identity) =>
-    map(one({ sql, decoder: issueRow, query: "SELECT issue.*, body.body FROM issue JOIN body ON body.one = issue.one", bindings: [] }), (r) => ({
+  load: (sql) =>
+    map(one({ sql, decoder: issueRow, query: "SELECT * FROM issue", bindings: [] }), (r) => ({
       t: "live",
-      identity,
+      identity: { account: r.account, namespace: r.namespace, id: r.key, display: r.display_key, create_token: r.create_token, create_hash: r.create_hash, creator: r.creator, created_at: r.created_at },
       data: {
         t: "issue",
         title: r.title,
-        body: r.body,
+        // No body in the row: it is in its own table.
+        body: getOr(orElse(r.body, () => map(one({ sql, decoder: object({ body: str }), query: "SELECT body FROM body", bindings: [] }), (held) => held.body)), ""),
         state: r.state,
         labels: r.labels,
         assignee: r.assignee,
@@ -87,13 +86,22 @@ const kind: Kind = {
     switch (l.data.t) {
       case "issue": {
         const body = l.data.body;
-        const same = was.t === "live" && was.data.t === "issue" && was.data.body === body;
-        (same ? [] : [body]).forEach((b) => sql.exec("INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)", b));
+        const before = was.t === "live" && was.data.t === "issue" ? some(was.data.body) : none;
+        const wasApart = getOr(map(before, apart), false);
+        // A long body that changed is written to its own table (made now, unless the body before was there too);
+        // a body that became short again leaves it.
+        (apart(body) && !is(before, body) ? [body] : []).forEach((long) => {
+          (wasApart ? [] : [BODY_DDL]).forEach((ddl) => sql.exec(ddl));
+          sql.exec("INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)", long);
+        });
+        (wasApart && !apart(body) ? ["DELETE FROM body"] : []).forEach((statement) => sql.exec(statement));
+        const i = l.identity;
         sql.exec(
-          `INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, assignee, comment_count,
-             next_comment_seq, revision, shard, indexed_revision, last_op)
-           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ...[l.updated_at, l.data.title, l.data.state, JSON.stringify(l.data.labels)],
+          `INSERT OR REPLACE INTO issue (one, account, namespace, key, display_key, create_token, create_hash, creator, created_at,
+             updated_at, title, body, state, labels, assignee, comment_count, next_comment_seq, revision, shard, indexed_revision, last_op)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ...[i.account, i.namespace, i.id, i.display, i.create_token, i.create_hash, i.creator, i.created_at],
+          ...[l.updated_at, l.data.title, nullable(apart(body) ? none : some(body)), l.data.state, JSON.stringify(l.data.labels)],
           ...[nullable(l.data.assignee), l.data.comment_count, l.data.next_comment_seq, l.sync.revision],
           ...[nullable(l.sync.home), l.sync.indexed_revision, l.last_op],
         );
@@ -127,15 +135,12 @@ export class IssueDO extends EntityDO {
   protected kind(): Kind {
     return kind;
   }
-  protected identityOf(): Decoder<E.Identity> {
-    return identityRow;
-  }
   protected isSelf(name: string): boolean {
     return this.ctx.id.equals(spaceOf(this.ctx.exports.IssueDO, placeOf(this.ctx.id)).idFromName(name));
   }
 
   private comment(seq: number): Option<E.Comment> {
-    return this.exists() ? one({ sql: this.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE seq = ?", bindings: [seq] }) : none;
+    return this.tables.has("comment") ? one({ sql: this.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE seq = ?", bindings: [seq] }) : none;
   }
 
   create(i: CreateIssue): Promise<EntityReply> {
@@ -175,7 +180,7 @@ export class IssueDO extends EntityDO {
     return this.served({
       method: "addComment",
       work: () => {
-        const replay = this.exists() ? one({ sql: this.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE op = ?", bindings: [i.op] }) : none;
+        const replay = this.tables.has("comment") ? one({ sql: this.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE op = ?", bindings: [i.op] }) : none;
         return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, { archived: i.archived, await_index: awaitIndexOf(i) });
       },
     });
@@ -190,29 +195,16 @@ export class IssueDO extends EntityDO {
   }
 
   // One page: at most `limit` comments and at most LIMITS.comment_page_bytes of body text, and never fewer
-  // than one comment when one follows `after`. The inner LIMIT bounds what is read; the running sum of body
-  // bytes then cuts the page (the first row's sum is its own length, so it always passes).
+  // than one comment when one follows `after`. One statement reads at most one comment more than the page
+  // can hold, each with the size of its body; core/entity.ts `commentPage` cuts the page and says whether more
+  // follow. (Until 2026-12-06 a windowed query cut the page and a second statement asked whether more follow:
+  // 6 rows read in 2 statements for a page of one comment.)
   listComments(i: Readonly<{ after: number; limit: number }>): Promise<CommentsReply> {
     return this.served({ method: "listComments", work: () => this.commentsListed(i) });
   }
   private commentsListed(i: Readonly<{ after: number; limit: number }>): CommentsReply {
-    const comments = this.comments(
-      commentRow,
-      `SELECT seq, op, hash, author, body, created_at, updated_at FROM (
-         SELECT *, length(CAST(body AS BLOB)) AS bytes, sum(length(CAST(body AS BLOB))) OVER (ORDER BY seq) AS bytes_through
-         FROM (SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT ?)
-       ) WHERE bytes_through <= ? OR bytes_through = bytes ORDER BY seq`,
-      i.after,
-      i.limit,
-      LIMITS.comment_page_bytes,
-    );
-    const through = getOr(map(last(comments), (c) => c.seq), i.after);
-    return {
-      outcome: this.exists() ? "ok" : "not_found",
-      comments,
-      more: this.comments(commentRow, "SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT 1", through).length > 0,
-      touched: [this.self()],
-    };
+    const fetched = this.comments(sizedRow, "SELECT *, length(CAST(body AS BLOB)) AS bytes FROM comment WHERE seq > ? ORDER BY seq LIMIT ?", i.after, i.limit + 1);
+    return { outcome: this.exists() ? "ok" : "not_found", ...E.commentPage({ fetched, limit: i.limit, max_bytes: LIMITS.comment_page_bytes }), touched: [this.self()] };
   }
 
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.

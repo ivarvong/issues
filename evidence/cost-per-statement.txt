@@ -1,28 +1,17 @@
 Rows read (r) and written (w) by each SQL statement of each main operation, in order, across every object the
-operation reached. Local runtime (vitest, workerd), 2026-12-06, from the counted port (src/rpc/sqlite.ts) with a
-temporary line per statement (not in the code); the operations named below, run in this order in one
-namespace (the first create also makes the shard's tables; "issue.create (second...)" went to the same shard).
-Statements are cut at 70 characters. docs/internals.md "Cost" cites this file.
-
+operation reached. Local runtime (vitest, workerd), 2026-12-06, after the cost cuts of that day (epoch 9), from
+the counted port (src/rpc/sqlite.ts) with a temporary line per statement (not in the code); the operations
+named below, run in this order in one namespace (the first create also makes the shard's tables; "issue.create
+(second...)" went to the same shard; the first patch makes the issue's `op` table and the first comment its
+`comment` table). Statements are cut at 70 characters. docs/internals.md "Cost" cites this file. The counts
+before the cuts are in this file's history (git log -p).
 
 issue.create
   r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=2 CREATE TABLE IF NOT EXISTS identity ( one INTEGER PRIMARY KEY CHECK (o
-  r=1 w=2 CREATE TABLE IF NOT EXISTS issue ( one INTEGER PRIMARY KEY CHECK (one 
-  r=1 w=2 CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 
-  r=1 w=2 CREATE TABLE IF NOT EXISTS comment ( seq INTEGER PRIMARY KEY, op TEXT 
-  r=2 w=1 CREATE INDEX IF NOT EXISTS comment_op ON comment (op)
-  r=1 w=3 CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NUL
-  r=1 w=3 CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY)
-  r=1 w=1 INSERT INTO identity (one, account, namespace, key, display_key, creat
-  r=1 w=1 INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
-  r=1 w=1 INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
+  r=1 w=2 CREATE TABLE IF NOT EXISTS issue ( one INTEGER PRIMARY KEY CHECK (one
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
   r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=3 CREATE TABLE IF NOT EXISTS row ( seq INTEGER PRIMARY KEY, id TEXT NOT 
+  r=1 w=3 CREATE TABLE IF NOT EXISTS row ( seq INTEGER PRIMARY KEY, id TEXT NOT
   r=2 w=1 CREATE INDEX IF NOT EXISTS by_created ON row (created_at DESC, id)
   r=2 w=1 CREATE INDEX IF NOT EXISTS by_updated ON row (updated_at DESC, id)
   r=1 w=2 CREATE TABLE IF NOT EXISTS label ( label TEXT NOT NULL, created_at INT
@@ -30,87 +19,61 @@ issue.create
   r=0 w=4 INSERT INTO row (id, display_id, revision, created_at, updated_at, sta
   r=0 w=1 INSERT OR REPLACE INTO label (label, created_at, id) VALUES (?, ?, ?)
   r=1 w=1 INSERT OR REPLACE INTO meta (one, version, pool_version, writable) VAL
-  r=6 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=0 SELECT max(seq) AS n FROM row
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
 
 issue.create (second in the namespace)
   r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=2 CREATE TABLE IF NOT EXISTS identity ( one INTEGER PRIMARY KEY CHECK (o
-  r=1 w=2 CREATE TABLE IF NOT EXISTS issue ( one INTEGER PRIMARY KEY CHECK (one 
-  r=1 w=2 CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 
-  r=1 w=2 CREATE TABLE IF NOT EXISTS comment ( seq INTEGER PRIMARY KEY, op TEXT 
-  r=2 w=1 CREATE INDEX IF NOT EXISTS comment_op ON comment (op)
-  r=1 w=3 CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NUL
-  r=1 w=3 CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY)
-  r=1 w=1 INSERT INTO identity (one, account, namespace, key, display_key, creat
-  r=1 w=1 INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
-  r=1 w=1 INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
-  r=0 w=0 SELECT * FROM row WHERE id = ?
+  r=1 w=2 CREATE TABLE IF NOT EXISTS issue ( one INTEGER PRIMARY KEY CHECK (one
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
+  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
+  r=1 w=3 CREATE TABLE IF NOT EXISTS row ( seq INTEGER PRIMARY KEY, id TEXT NOT
+  r=2 w=1 CREATE INDEX IF NOT EXISTS by_created ON row (created_at DESC, id)
+  r=2 w=1 CREATE INDEX IF NOT EXISTS by_updated ON row (updated_at DESC, id)
+  r=1 w=2 CREATE TABLE IF NOT EXISTS label ( label TEXT NOT NULL, created_at INT
+  r=1 w=2 CREATE TABLE IF NOT EXISTS meta ( one INTEGER PRIMARY KEY CHECK (one =
   r=0 w=4 INSERT INTO row (id, display_id, revision, created_at, updated_at, sta
   r=1 w=1 INSERT OR REPLACE INTO meta (one, version, pool_version, writable) VAL
-  r=1 w=0 SELECT max(seq) AS n FROM row
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
 
 issue.get
 
 issue.patch (title)
-  r=0 w=0 SELECT hash FROM op WHERE key = ? AND at >= ?
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
-  r=0 w=2 INSERT OR REPLACE INTO op (key, hash, at) VALUES (?, ?, ?)
-  r=2 w=0 DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?
-  r=3 w=0 DELETE FROM op WHERE rowid IN (SELECT rowid FROM op ORDER BY rowid LIM
+  r=2 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
+  r=1 w=2 CREATE TABLE IF NOT EXISTS op (seq INTEGER PRIMARY KEY, key TEXT NOT N
+  r=1 w=1 INSERT INTO op (key, hash, at) VALUES (?, ?, ?) RETURNING seq
   r=1 w=0 SELECT * FROM row WHERE id = ?
-  r=1 w=1 DELETE FROM label WHERE label = ? AND created_at = ? AND id = ?
-  r=1 w=3 INSERT INTO row (id, display_id, revision, created_at, updated_at, sta
-  r=0 w=1 INSERT OR REPLACE INTO label (label, created_at, id) VALUES (?, ?, ?)
-  r=1 w=1 INSERT OR REPLACE INTO meta (one, version, pool_version, writable) VAL
-  r=1 w=0 SELECT max(seq) AS n FROM row
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
+  r=1 w=2 INSERT INTO row (id, display_id, revision, created_at, updated_at, sta
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
 
 issue.patch (body only)
-  r=0 w=0 SELECT hash FROM op WHERE key = ? AND at >= ?
-  r=1 w=1 INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
-  r=0 w=2 INSERT OR REPLACE INTO op (key, hash, at) VALUES (?, ?, ?)
-  r=2 w=0 DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?
-  r=6 w=0 DELETE FROM op WHERE rowid IN (SELECT rowid FROM op ORDER BY rowid LIM
-  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
+  r=1 w=0 SELECT hash FROM op WHERE key = ? AND at >= ?
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
+  r=1 w=1 INSERT INTO op (key, hash, at) VALUES (?, ?, ?) RETURNING seq
   r=1 w=0 SELECT * FROM row WHERE id = ?
-  r=1 w=1 DELETE FROM label WHERE label = ? AND created_at = ? AND id = ?
-  r=1 w=3 INSERT INTO row (id, display_id, revision, created_at, updated_at, sta
-  r=0 w=1 INSERT OR REPLACE INTO label (label, created_at, id) VALUES (?, ?, ?)
-  r=1 w=1 INSERT OR REPLACE INTO meta (one, version, pool_version, writable) VAL
-  r=1 w=0 SELECT max(seq) AS n FROM row
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
+  r=1 w=2 INSERT INTO row (id, display_id, revision, created_at, updated_at, sta
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
 
 comment.add
-  r=0 w=0 SELECT * FROM comment WHERE op = ?
-  r=0 w=0 SELECT 1 FROM gone WHERE op = ?
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
+  r=3 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
+  r=3 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
+  r=1 w=2 CREATE TABLE IF NOT EXISTS comment ( seq INTEGER PRIMARY KEY, op TEXT
+  r=2 w=1 CREATE INDEX IF NOT EXISTS comment_op ON comment (op)
   r=1 w=2 INSERT OR REPLACE INTO comment (seq, op, hash, author, body, created_a
   r=1 w=0 SELECT * FROM row WHERE id = ?
-  r=1 w=1 DELETE FROM label WHERE label = ? AND created_at = ? AND id = ?
-  r=1 w=3 INSERT INTO row (id, display_id, revision, created_at, updated_at, sta
-  r=0 w=1 INSERT OR REPLACE INTO label (label, created_at, id) VALUES (?, ?, ?)
-  r=1 w=1 INSERT OR REPLACE INTO meta (one, version, pool_version, writable) VAL
-  r=1 w=0 SELECT max(seq) AS n FROM row
-  r=1 w=1 INSERT OR REPLACE INTO issue (one, updated_at, title, state, labels, a
+  r=1 w=2 INSERT INTO row (id, display_id, revision, created_at, updated_at, sta
+  r=1 w=1 INSERT OR REPLACE INTO issue (one, account, namespace, key, display_ke
 
 comment.list
-  r=5 w=0 SELECT seq, op, hash, author, body, created_at, updated_at FROM ( SELE
-  r=1 w=0 SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT 1
+  r=1 w=0 SELECT *, length(CAST(body AS BLOB)) AS bytes FROM comment WHERE seq >
 
 issue.list
-  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=2 w=0 SELECT row.* FROM row ORDER BY row.created_at DESC, row.id ASC LIMIT ?
+  r=1 w=0 SELECT row.* FROM row ORDER BY row.created_at DESC, row.id ASC LIMIT ?
+  r=1 w=0 SELECT row.* FROM row ORDER BY row.created_at DESC, row.id ASC LIMIT ?
 
 token.revoke
+  r=1 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
   r=1 w=2 CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NO
   r=1 w=2 CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires
   r=1 w=2 CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (
@@ -120,15 +83,15 @@ token.revoke
   r=1 w=1 INSERT INTO revocation_version (one, version) VALUES (1, 1) ON CONFLIC
   r=1 w=0 SELECT count(*) AS n FROM revoked WHERE token_id != ?
   r=1 w=1 INSERT INTO revocation (one, revoked_before) VALUES (1, ?) ON CONFLICT
-  r=5 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=5 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
   r=1 w=0 SELECT version FROM revocation_version
   r=1 w=0 SELECT revoked_before FROM revocation
   r=1 w=0 SELECT token_id FROM revoked WHERE expires_at > ?
-  r=5 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=1 w=0 SELECT version, flags FROM flag_overrides
-  r=5 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
-  r=5 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
+
+token.revoke (again)
+  r=1 w=0 DELETE FROM revoked WHERE expires_at <= ?
+  r=1 w=1 INSERT INTO revocation_version (one, version) VALUES (1, 1) ON CONFLIC
+  r=1 w=0 SELECT count(*) AS n FROM revoked WHERE token_id != ?
+  r=1 w=1 INSERT INTO revocation (one, revoked_before) VALUES (1, ?) ON CONFLICT
   r=1 w=0 SELECT version FROM revocation_version
   r=1 w=0 SELECT revoked_before FROM revocation
   r=1 w=0 SELECT token_id FROM revoked WHERE expires_at > ?
@@ -145,37 +108,28 @@ flags.put
   r=1 w=2 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one
   r=1 w=2 CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (on
   r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
-  r=0 w=0 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one
-  r=0 w=0 CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (on
   r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
-  r=0 w=0 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one
-  r=0 w=0 CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (on
   r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
-  r=0 w=0 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one
-  r=0 w=0 CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (on
   r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
-  r=0 w=0 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one
-  r=0 w=0 CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (on
   r=1 w=1 INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES
-  r=0 w=0 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one
-  r=0 w=0 CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (on
   r=1 w=1 INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES
-  r=0 w=0 CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one
-  r=0 w=0 CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (on
+  r=1 w=1 INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES
+
+flags.put (again)
+  r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
+  r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
+  r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
+  r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
+  r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
+  r=1 w=1 INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VAL
+  r=1 w=1 INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES
+  r=1 w=1 INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES
   r=1 w=1 INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES
 
 overrides.get
-  r=5 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
   r=1 w=0 SELECT version, flags FROM flag_overrides
 
 overrides.put
-  r=5 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
   r=1 w=0 SELECT version, flags FROM flag_overrides
-  r=0 w=0 CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NO
-  r=0 w=0 CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires
-  r=0 w=0 CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (
-  r=0 w=0 CREATE TABLE IF NOT EXISTS revocation_version (one INTEGER PRIMARY KEY
-  r=0 w=0 CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHE
   r=1 w=1 INSERT OR REPLACE INTO flag_overrides (one, version, flags) VALUES (1,
-  r=5 w=0 SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?
   r=1 w=0 SELECT version, flags FROM flag_overrides

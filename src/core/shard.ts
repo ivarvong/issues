@@ -7,6 +7,14 @@
 //
 //   put      stored revision >= incoming      -> stale_revision (nothing changes)
 //            otherwise                        -> ok: row, labels and version move together
+//
+// The version (a list's ETag is made of every shard's) rises by one with every put that changed a row, and it
+// is NOT stored on every put. What is stored is a lease: a number the version has not reached yet. A put
+// stores a new lease only when the version reaches the one held (the first put after a wake, then every
+// VERSION_LEASE puts); a shard that wakes takes the stored lease as its version. So a version is never given
+// twice for two different contents, and it never goes down: within a wake it counts up, and a wake starts
+// above everything the wake before could have given. It jumps by up to VERSION_LEASE across a wake, which
+// costs one list its 304.
 //   after a write:
 //            database >= byte_cap             -> the shard marks itself closed and asks to be sealed
 //            database >= growth_fraction of the cap, or write rate over budget
@@ -26,8 +34,12 @@ export type Meta = Readonly<{ version: number; pool_version: number; writable: b
 // Write rate over two tumbling windows: the previous one fades out as the current one fills.
 export type Rate = Readonly<{ window: number; current: number; previous: number }>;
 
+// How far ahead of the version the stored lease is set. One row written per this many puts, in place of one per put.
+export const VERSION_LEASE = 1_024;
+
 export type Shard = Readonly<{
-  meta: Meta;
+  meta: Meta; // `version`: the current one, as every reply gives it
+  lease: number; // the version as stored: above every version given so far, unless nothing was put since the wake
   bytes: number; // the size of the shard's database, read by the shell before each call. The only measure of fullness.
   rate: Rate; // volatile
   asked_growth_at: number; // volatile: the pool version growth was last requested at
@@ -36,16 +48,22 @@ export type Shard = Readonly<{
 // Shards 0 and 1 start writable. All others start closed until the pool opens them.
 export const initial = (n: number): Shard => ({
   meta: { version: 0, pool_version: 0, writable: n < 2 },
+  lease: 0,
   bytes: 0,
   rate: { window: 0, current: 0, previous: 0 },
   asked_growth_at: -1,
 });
 
+// A shard as it wakes with a stored meta row: the stored version is the lease, and where its version starts.
+export const woken = (n: number, stored: Meta): Shard => ({ ...initial(n), meta: stored, lease: stored.version });
+// The meta row as it is stored: the lease in place of the version.
+const stored = (s: Shard): Meta => ({ ...s.meta, version: s.lease });
+
 export type ShardEffect =
   | Readonly<{ t: "row_put"; row: Row }>
   | Readonly<{ t: "label_add"; label: string; created_at: number; id: string }>
   | Readonly<{ t: "label_del"; label: string; created_at: number; id: string }>
-  | Readonly<{ t: "meta"; meta: Meta }>
+  | Readonly<{ t: "meta"; meta: Meta }> // the meta row to store: its `version` is the lease
   | Readonly<{ t: "ask_grow"; seen_version: number }>
   | Readonly<{ t: "ask_seal" }>;
 
@@ -77,6 +95,17 @@ const unindex = (r: Row): readonly ShardEffect[] =>
   r.labels.map((label): ShardEffect => ({ t: "label_del", label, created_at: r.created_at, id: r.id }));
 const index = (r: Row): readonly ShardEffect[] =>
   r.labels.map((label): ShardEffect => ({ t: "label_add", label, created_at: r.created_at, id: r.id }));
+const lacking = (r: Row, other: Row): Row => ({ ...r, labels: r.labels.filter((label) => !other.labels.includes(label)) });
+// The label rows that have to change for `row` to replace `old`: the labels it lost leave and the labels it
+// gained arrive. A label it keeps is the same label row (label, created_at, id) and is not touched: most puts
+// (a title, a comment, a state) change no label at all. A row keeps the created_at it was first put with (an
+// entity's never changes, and the shell's upsert does not rewrite it), so that is the one its label rows carry.
+type Relabel = Readonly<{ leave: readonly ShardEffect[]; arrive: readonly ShardEffect[] }>;
+const relabel = (existing: Option<Row>, row: Row): Relabel =>
+  match(existing, {
+    none: (): Relabel => ({ leave: [], arrive: index(row) }),
+    some: (old): Relabel => ({ leave: unindex(lacking(old, row)), arrive: index({ ...lacking(row, old), created_at: old.created_at }) }),
+  });
 
 export const put = ({ shard: s, existing, row, env, limits }: Readonly<{ shard: Shard; existing: Option<Row>; row: Row; env: Env; limits: Limits }>): ShardStep<PutReply> => {
   const stale = match(existing, { some: (old) => old.revision >= row.revision, none: () => false });
@@ -86,16 +115,19 @@ export const put = ({ shard: s, existing, row, env, limits }: Readonly<{ shard: 
   const pressed = s.bytes >= limits.growth_fraction * limits.byte_cap || writesPerSecond(rate, env.now, limits) > limits.write_budget_per_s;
   const asking = !sealing && pressed && s.asked_growth_at < s.meta.pool_version;
   const meta: Meta = { ...s.meta, version: s.meta.version + 1, writable: s.meta.writable && !sealing };
-  const shard: Shard = { ...s, meta, rate, asked_growth_at: asking ? s.meta.pool_version : s.asked_growth_at };
+  // The lease is renewed when the version reaches it. The meta row is written then, and when this put seals.
+  const renewing = meta.version >= s.lease;
+  const shard: Shard = { ...s, meta, lease: renewing ? meta.version + VERSION_LEASE : s.lease, rate, asked_growth_at: asking ? s.meta.pool_version : s.asked_growth_at };
+  const labels = relabel(existing, row);
   return stale
     ? { shard: s, effects: [], reply: { outcome: "stale_revision", pool_version: s.meta.pool_version, load: loadOf(s, env.now, limits) } }
     : {
         shard,
         effects: [
-          ...match(existing, { some: unindex, none: () => [] }),
+          ...labels.leave,
           { t: "row_put", row },
-          ...index(row),
-          { t: "meta", meta },
+          ...labels.arrive,
+          ...(renewing || sealing ? [{ t: "meta", meta: stored(shard) } as const] : []),
           ...(sealing ? [{ t: "ask_seal" } as const] : []),
           ...(asking ? [{ t: "ask_grow", seen_version: s.meta.pool_version } as const] : []),
         ],
@@ -114,5 +146,6 @@ export const setPool = (
   const meta: Meta = news
     ? { ...s.meta, pool_version: i.pool_version, writable: i.writable && !isFull(s.bytes, limits) }
     : s.meta;
-  return { shard: { ...s, meta }, effects: news ? [{ t: "meta", meta }] : [], reply: { outcome: "ok" } };
+  const shard: Shard = { ...s, meta };
+  return { shard, effects: news ? [{ t: "meta", meta: stored(shard) }] : [], reply: { outcome: "ok" } };
 };

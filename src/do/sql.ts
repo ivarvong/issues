@@ -29,3 +29,24 @@ export const one = <T>(asked: Asked<T>): Option<T> => head(all(asked));
 // Asking whether a table exists writes nothing: a probe of a missing name leaves storage empty.
 export const hasTable = (sql: Sql, name: string): boolean =>
   all({ sql, decoder: object({ name: str }), query: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", bindings: [name] }).length > 0;
+
+// Which of its tables an object has. A table is made by the first write that needs it, so an object that never
+// took a comment has no comment table, and a statement on a table that may not be there asks first.
+//   has      asks SQLite once for each table, and remembers the answer for as long as the object is in memory:
+//            only the object itself makes its tables, and it says so (`made`)
+//   unknown  not known to be there, without asking: the writer then runs its CREATE ... IF NOT EXISTS
+//   made     told once the transaction that made them has committed (a rolled back CREATE is not remembered)
+export type Tables = Readonly<{ has: (name: string) => boolean; unknown: (name: string) => boolean; made: (names: readonly string[]) => void }>;
+export const tablesOf = (sql: Sql): Tables => {
+  const known = new Map<string, boolean>();
+  const held = (name: string): boolean => known.get(name) === true;
+  return {
+    has: (name) => {
+      const found = known.has(name) ? held(name) : hasTable(sql, name);
+      known.set(name, found);
+      return found;
+    },
+    unknown: (name) => !held(name),
+    made: (names) => names.forEach((name) => void known.set(name, true)),
+  };
+};

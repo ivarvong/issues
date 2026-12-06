@@ -15,13 +15,16 @@ import type { Stepped as RpcStepped } from "../rpc/server.ts";
 import { serverOf } from "../rpc/server.ts";
 import { annotate } from "../telemetry.ts";
 import { invoked, uncarried } from "./invocation.ts";
-import { hasTable, metered, one } from "./sql.ts";
+import type { Tables } from "./sql.ts";
+import { metered, one, tablesOf } from "./sql.ts";
 
-const DDL = [
-  "CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, change_id TEXT NOT NULL, flags TEXT NOT NULL)",
+// A replica's name carries no epoch, so a replica can hold one table and not the other: each is asked for by
+// name, once per wake (sql.ts `Tables`), and made by the first change that finds it missing.
+const TABLES = [
+  { name: "ruleset", ddl: "CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, change_id TEXT NOT NULL, flags TEXT NOT NULL)" },
   // The replica's part in the agreement on one version: the ballot it promised, and what it accepted (a JSON
-  // list of none or one). Added inside epoch 8, like flag_overrides: a replica written before it has promised nothing.
-  "CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, promised TEXT NOT NULL, accepted TEXT NOT NULL)",
+  // list of none or one). Added on 2026-12-06: a replica written before it has promised nothing.
+  { name: "proposal", ddl: "CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, promised TEXT NOT NULL, accepted TEXT NOT NULL)" },
 ];
 const rowOf: Decoder<F.Ruleset> = object({ version: int, change_id: str, flags: jsonOf(F.rulesOf) });
 const proposalOf: Decoder<F.Proposal> = (u) => map(object({ version: int, promised: jsonOf(F.ballotOf), accepted: jsonOf(array(F.acceptedOf)) })(u), (row) => ({ ...row, accepted: head(row.accepted) }));
@@ -31,22 +34,34 @@ type Stepped = RpcStepped<F.ReplicaMessage, F.ReplicaReply, F.Replica>;
 export class FlagReplicaDO extends DurableObject {
   // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
   private readonly database = metered(this.ctx.storage.sql);
+  private readonly tables: Tables = tablesOf(this.database.sql);
+  // The tables the transaction now running has made: remembered as made once it has committed.
+  private making: readonly string[] = [];
   // The object as a server: one pure step (core/flags.ts `replicaStep`) between a load and a save, in one
   // transaction. Reading a replica that was never written writes nothing; the tables are made by its first change.
   private readonly server = serverOf<F.ReplicaMessage, F.ReplicaReply, F.Replica>({
     protocol: F.REPLICA_PROTOCOL,
     step: F.replicaStep,
     store: {
-      transaction: (work) => this.ctx.storage.transactionSync(work),
+      transaction: (work) => {
+        this.making = [];
+        const done = this.ctx.storage.transactionSync(work);
+        this.tables.made(this.making);
+        return done;
+      },
       load: () => {
         const sql = this.database.sql;
-        const held = getOr(hasTable(sql, "ruleset") ? one({ sql, decoder: rowOf, query: "SELECT version, change_id, flags FROM ruleset", bindings: [] }) : none, F.EMPTY_RULESET);
-        const proposal = getOr(hasTable(sql, "proposal") ? one({ sql, decoder: proposalOf, query: "SELECT version, promised, accepted FROM proposal", bindings: [] }) : none, F.NEW_REPLICA.proposal);
+        const held = getOr(this.tables.has("ruleset") ? one({ sql, decoder: rowOf, query: "SELECT version, change_id, flags FROM ruleset", bindings: [] }) : none, F.EMPTY_RULESET);
+        const proposal = getOr(this.tables.has("proposal") ? one({ sql, decoder: proposalOf, query: "SELECT version, promised, accepted FROM proposal", bindings: [] }) : none, F.NEW_REPLICA.proposal);
         return { held, proposal: F.openProposal({ held, proposal }) };
       },
       save: ({ before, after }) => {
         const sql = this.database.sql;
-        (after === before ? [] : DDL).forEach((ddl) => sql.exec(ddl));
+        // Only a change makes a table, and only a table this replica does not know it has (until 2026-12-06
+        // both CREATE ... IF NOT EXISTS ran on every change: 2 of its 3 statements).
+        const missing = after === before ? [] : TABLES.filter((table) => this.tables.unknown(table.name));
+        missing.forEach((table) => sql.exec(table.ddl));
+        this.making = missing.map((table) => table.name);
         (after.held === before.held ? [] : [after.held]).forEach((held) => sql.exec("INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES (1, ?, ?, ?)", held.version, held.change_id, JSON.stringify(held.flags)));
         (after.proposal === before.proposal ? [] : [after.proposal]).forEach((proposal) =>
           sql.exec("INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VALUES (1, ?, ?, ?)", proposal.version, JSON.stringify(proposal.promised), JSON.stringify(proposal.accepted.t === "some" ? [proposal.accepted.value] : [])),

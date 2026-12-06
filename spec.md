@@ -191,7 +191,7 @@ There are three levels, and every object's name is a pure function of the accoun
 
 Each entity stores who it is in a row that is written once and never changed. The address says which object this is. The identity row is the object's own record of that, and the two must always agree.
 
-- **Separate table.** Identity lives in its own `identity` table, apart from mutable state. No code path contains an `UPDATE` or `DELETE` against it.
+- **Written once.** Identity is the identity columns of the entity's one row (until epoch 9 a table of its own, which cost every create two more rows written; [`docs/sql.md`](docs/sql.md) has the schema as it is, and the blocks below are the original sketch). The row is replaced whole by every write, with the identity it was loaded with: no transition after create changes the identity it is given.
 - **Existence is the identity row.** An entity exists if and only if that row is present. "Is this name taken" is answered by nothing else.
 - **Atomic claim.** Create checks for the row and inserts it in one synchronous transaction, with no `await` between the check and the insert.
 - **Address check.** Create receives `account`, `namespace` and `key`. Before writing, the object recomputes its own name from them and confirms that `idFromName` of that name equals its own ID. On a mismatch it returns `conflict` and writes nothing. This stops a caller bug from storing one identity at another address.
@@ -862,7 +862,7 @@ wrangler.jsonc
 - **TypeScript, strict mode.** No classes in `core`. Use plain data and functions.
 - **Transitions:** `step(state, message, env) -> { state, effects, reply }`, where `env` supplies `now` and random values. Core code never calls `Date.now()` or `Math.random()`.
 - **Effects are data:** `call_shard`, `store`, `reply`, `log`. Shells execute them. The checker interprets them.
-- **Storage:** SQLite through `ctx.storage.sql`, with schemas created on the first successful create, never in the constructor and never on a read. Use `new_sqlite_classes` migrations.
+- **Storage:** SQLite through `ctx.storage.sql`. An entity's table is created by its first successful create and every other table by the first write that needs it (making a table is billed as rows written), never in the constructor and never on a read. Use `new_sqlite_classes` migrations.
 - **RPC only** between Workers and Durable Objects. No `fetch` to a Durable Object.
 - **Every method returns `outcome` and `touched`.** No free-text errors across a boundary.
 - No alarm other than the entity's index retry (rule 11), no `setTimeout` used for correctness.

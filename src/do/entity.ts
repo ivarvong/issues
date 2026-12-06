@@ -7,18 +7,21 @@ import { DurableObject } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
 import * as E from "../core/entity.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, map, match, none, option, some } from "../core/option.ts";
+import { andThen, find, getOr, is, map, match, none, option, orElse, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import { ONE_CALL, costIn } from "../core/cost.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
-import { bool, maybe, object, str } from "../core/decode.ts";
+import { array, bool, int, maybe, num, object, record, str } from "../core/decode.ts";
 import { ask, bounded, call, placeOf, stubOf } from "../rpc.ts";
 import type { Sql } from "../rpc/sqlite.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, line, mark, transition } from "../telemetry.ts";
 import { alarmAt, alarmOff, background, carried, invoked, uncarried } from "./invocation.ts";
-import { all, hasTable, metered, one } from "./sql.ts";
+import type { Tables } from "./sql.ts";
+import { all, metered, one, tablesOf } from "./sql.ts";
 
+// `events`: the event rows this request's write produced while the request was still here to carry them (see
+// "the event" below). The gateway sends them to the stream; the object does not.
 export type EntityReply = Readonly<{
   outcome: Outcome;
   entity: Option<E.Live>;
@@ -27,42 +30,51 @@ export type EntityReply = Readonly<{
   index_lag_ms: Option<number>;
   pool_version: number; // the newest pool version a shard echoed during this request (0: none heard)
   touched: Touched;
+  events: readonly EventRow[];
 }>;
-export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; replayed: boolean; indexed: boolean; touched: Touched }>;
+export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; replayed: boolean; indexed: boolean; touched: Touched; events: readonly EventRow[] }>;
 // `more`: comments follow the last one given. A page can end early (LIMITS.comment_page_bytes), so its length does not say.
 export type CommentsReply = Readonly<{ outcome: Outcome; comments: readonly E.Comment[]; more: boolean; touched: Touched }>;
 
 // What differs between an issue and a namespace: its table, its own name, and how its row is stored.
+// The entity is ONE row of ONE table (`table`, made by `ddl` in the transaction that creates the entity):
+// what never changes (its identity) and what does, together. Every table costs rows to make, and every
+// entity is its own object, so an entity that is only ever created pays for one table and no more.
 export type Kind = Readonly<{
   cls: "issue" | "namespace";
   object: "IssueDO" | "NamespaceDO"; // the class, as its wide event names it
-  ddl: readonly string[];
+  table: string;
+  ddl: string;
   selfName: (i: Omit<E.Identity, "created_at">) => Option<string>;
-  load: (sql: Sql, identity: E.Identity) => Option<E.Live>;
+  load: (sql: Sql) => Option<E.Live>;
   // `was`: the entity before this write, so a store can skip what did not change.
   save: (sql: Sql, live: E.Live, was: E.Entity) => void;
 }>;
 
-const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
-  one INTEGER PRIMARY KEY CHECK (one = 1),
-  account TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
-  create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
-
 export type AuditVerdict = "ok" | "absent" | "orphan" | "behind" | "ahead";
 export type AuditReply = Readonly<{ verdict: AuditVerdict; revision: number; indexed_revision: number }>;
 
-// `since`: the number of shard calls sent before this request began. A request owns only the calls sent
-// after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
 // ---- the event ---------------------------------------------------------------------------------------
-// One wide row per write goes to the Pipelines stream (then Basin table issues.events). It is sent by the entity
+// One wide row per write goes to the Pipelines stream (then Basin table issues.events). It is made by the entity
 // when its shard answers, so it carries both sides of the write: the entity's revision and whether the index
 // took it, and what the shard said about itself in the same reply (database size, estimated rows, write rate).
 // Nothing else reports shard size or load: it rides here.
 //
-// A commit that sends no row to a shard (a body-only edit) sends the event at commit, without the shard columns.
+// A commit that sends no row to a shard (it is already sending one) makes the event at commit, without the
+// shard columns.
+//
+// WHO SENDS IT. The stream takes 0.5 to 1.7 s to take a row, and an object is billed for every millisecond it
+// is kept active, which a Worker is not. So the row is handed to the request that is waiting for this write
+// (`Watch.events`), rides its reply, and the GATEWAY sends it behind its own answer (rpc.ts `sendEvents`). The
+// object sends a row itself only when no request is left to carry it: the write stopped waiting for its index
+// or never waited, or the put was sent by the retry timer or by a read.
 // Best effort, bounded, never awaited by the request, and not tracked: rows are idempotent by (key, revision),
 // the entity is the record, and a lost event loses a data point, not data. No title, no body.
-type EventRow = Readonly<Record<string, string | number | boolean>>;
+export type EventRow = Readonly<Record<string, string | number | boolean>>;
+const scalar: Decoder<string | number | boolean> = (u) => orElse<string | number | boolean>(str(u), () => orElse<number | boolean>(num(u), () => bool(u)));
+// The rows on a reply, as the gateway reads them. Version skew: an object running the code from before this
+// puts no such field on its reply (it sent the row itself), and that reads as no rows.
+export const eventsOf = (reply: unknown): readonly EventRow[] => getOr(andThen(object({ events: maybe(array(record(scalar))) })(reply), (given) => given.events), []);
 export type ShardSaid = Readonly<{ shard: string; outcome: string; bytes: number; rows: number; writes_per_s: number }>;
 const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
   const r = E.toRow(l);
@@ -89,14 +101,48 @@ const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
   };
 };
 
-// `since`: the number of shard calls sent before this request began. A request owns only the calls sent
-// after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
 // The bounded log of applied patches: key, request hash and time. Kept for LIMITS.op_memory_ms, at most LIMITS.op_log rows.
 export type Seen = "new" | "same" | "different";
-const OP_DDL = "CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL)";
-const GONE_DDL = "CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY)";
+// The tables an entity may never need, each made by the first write that needs it (sql.ts `Tables`): the patch
+// log by the first patch, the comments by the first comment, the removed comments' ops by the first removal.
+// `op` has no index on its key. A row written is 1,000 times the price of a row read, and an index entry is a
+// row written on every patch; the log is small (it holds the patches of the last LIMITS.op_memory_ms, at most
+// LIMITS.op_log of them), so the one lookup a patch makes reads it through instead. `seq` is the rowid, given
+// in time order, so the old end is found without a sort.
+const OP_DDL = ["CREATE TABLE IF NOT EXISTS op (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL)"];
+// The log is tidied on every OP_TIDY_EVERY-th patch, up to twice that many rows from its old end: so it never
+// holds more than LIMITS.op_log + OP_TIDY_EVERY rows, and a patch runs no statement that deletes nothing.
+const OP_TIDY_EVERY = 8;
+const COMMENT_DDL = [
+  `CREATE TABLE IF NOT EXISTS comment (
+    seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)",
+];
+// Its key is all it holds: with no rowid the table is its own index (2 rows to make and 1 per op, not 3 and 2).
+const GONE_DDL = ["CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY) WITHOUT ROWID"];
 
-type Watch = { since: number; touched: Touch[]; pool_version: number };
+// A request in progress. `since`: the number of shard calls sent before this request began. A request owns
+// only the calls sent after it began; the reply to an earlier request's call, landing while this one waits, is
+// not its touch. `op`: the operation id of a write (none: a read, which carries no event). Two sends of one
+// request (the gateway's hedge) have the same op, and only one of their replies is used: an event is handed to
+// both, so whichever answers first carries it, and it is sent once.
+type Watch = { readonly since: number; readonly op: Option<string>; readonly touched: Touch[]; pool_version: number; readonly events: EventRow[] };
+const opOf = (m: E.Msg): Option<string> => {
+  switch (m.t) {
+    case "create":
+      return some(m.identity.create_token);
+    case "patch":
+    case "comment_add":
+    case "comment_remove":
+    case "comment_edit":
+      return some(m.op);
+    case "get":
+    case "alarm":
+    case "shard_reply":
+      return none;
+  }
+};
 
 // `await_index` on an issue write: whether the write waits for its row to be acknowledged before it answers.
 // The gateway decides (the index_await_put flag, core/flags.ts) and passes it down; nothing is decided here.
@@ -105,7 +151,6 @@ export const awaitIndexOf = (i: unknown): boolean => getOr(andThen(object({ awai
 
 export abstract class EntityDO extends DurableObject {
   protected abstract kind(): Kind;
-  protected abstract identityOf(): Decoder<E.Identity>;
   protected abstract isSelf(name: string): boolean;
 
   private state: Option<E.State> = none;
@@ -114,6 +159,7 @@ export abstract class EntityDO extends DurableObject {
   private sent = 0;
   // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
   protected readonly sql: Sql = metered(this.ctx.storage.sql).sql;
+  protected readonly tables: Tables = tablesOf(this.sql);
 
   // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).
   protected served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R | Promise<R> }>): Promise<R> {
@@ -131,8 +177,7 @@ export abstract class EntityDO extends DurableObject {
       some: (s) => s,
       none: () => {
         // A read of a missing name writes nothing: no table is created until a create succeeds.
-        const identity = hasTable(sql, "identity") ? one({ sql, decoder: this.identityOf(), query: "SELECT * FROM identity", bindings: [] }) : none;
-        const live = match(identity, { some: (i) => this.kind().load(sql, i), none: () => none });
+        const live = this.tables.has(this.kind().table) ? this.kind().load(sql) : none;
         const s = E.recover(getOr<E.Entity>(live, E.absent));
         // A wake: this call found the object without its state in memory and read it from SQL. On the span
         // (`entity.woke`) and as a line, so a slow call can be told from a call that had to wake its object.
@@ -144,49 +189,57 @@ export abstract class EntityDO extends DurableObject {
     });
   }
 
-  private persist(e: E.Effect): void {
+  // A table this effect needs and this object does not know it has: made here, inside the effect's transaction.
+  // The names it returns are remembered once that transaction has committed.
+  private make({ name, ddl }: Readonly<{ name: string; ddl: readonly string[] }>): readonly string[] {
+    const missing = this.tables.unknown(name);
+    (missing ? ddl : []).forEach((statement) => this.sql.exec(statement));
+    return missing ? [name] : [];
+  }
+
+  // Apply one effect. What it returns: the tables it made.
+  private persist(e: E.Effect): readonly string[] {
     const sql = this.sql;
     switch (e.t) {
-      case "store_identity": {
-        // The whole schema, once, in the transaction that creates the entity. No other statement creates a table.
-        [IDENTITY_DDL, ...this.kind().ddl, OP_DDL, GONE_DDL].forEach((ddl) => sql.exec(ddl));
-        const i = e.identity;
-        sql.exec(
-          "INSERT INTO identity (one, account, namespace, key, display_key, create_token, create_hash, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
-          ...[i.account, i.namespace, i.id, i.display, i.create_token, i.create_hash, i.creator, i.created_at],
-        );
-        break;
-      }
+      case "store_identity":
+        // The entity's one table, in the transaction that creates the entity. Its row, identity included, is
+        // the `store` that follows in the same step.
+        return this.make({ name: this.kind().table, ddl: [this.kind().ddl] });
       case "store":
         this.kind().save(sql, e.live, this.current().entity);
-        break;
+        return [];
       case "store_comment": {
+        const made = this.make({ name: "comment", ddl: COMMENT_DDL });
         const c = e.comment;
         sql.exec(
           "INSERT OR REPLACE INTO comment (seq, op, hash, author, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
           ...[c.seq, c.op, c.hash, c.author, c.body, c.created_at, c.updated_at],
         );
-        break;
+        return made;
       }
-      case "delete_comment":
+      case "delete_comment": {
+        const made = this.make({ name: "gone", ddl: GONE_DDL });
         // Remember the op, so a retry of the add that made this comment does not add it again.
         sql.exec("INSERT OR IGNORE INTO gone (op) SELECT op FROM comment WHERE seq = ?", e.seq);
         sql.exec("DELETE FROM comment WHERE seq = ?", e.seq);
-        break;
-      case "store_op":
-        // REPLACE, not IGNORE: a key whose earlier row has expired but is not yet pruned must be recorded
-        // again, or a retry of this write would be applied twice. A replaced row gets a new rowid, so
-        // rowid order is time order, and both bounds are index seeks with no scan and no sort.
-        sql.exec("INSERT OR REPLACE INTO op (key, hash, at) VALUES (?, ?, ?)", e.op, e.hash, Date.now());
-        // By count: nothing older than the newest op_log rowids.
-        sql.exec("DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?", LIMITS.op_log);
-        // By age: collect up to four expired rows from the old end. `seen` ignores expired rows either way.
-        sql.exec("DELETE FROM op WHERE rowid IN (SELECT rowid FROM op ORDER BY rowid LIMIT 4) AND at < ?", Date.now() - LIMITS.op_memory_ms);
-        break;
+        return made;
+      }
+      case "store_op": {
+        const made = this.make({ name: "op", ddl: OP_DDL });
+        // Always a new row, with the next seq: a key whose earlier row has expired but is not yet tidied away
+        // is recorded again (or a retry of this write would be applied twice), and `seen` ignores the old row.
+        const now = Date.now();
+        const logged = one({ sql, decoder: object({ seq: int }), query: "INSERT INTO op (key, hash, at) VALUES (?, ?, ?) RETURNING seq", bindings: [e.op, e.hash, now] });
+        // From the old end: rows that have expired, and rows older than the newest op_log.
+        (logged.t === "some" && logged.value.seq % OP_TIDY_EVERY === 0 ? [logged.value.seq] : []).forEach((seq) =>
+          sql.exec("DELETE FROM op WHERE seq IN (SELECT seq FROM op ORDER BY seq LIMIT ?) AND (at < ? OR seq <= ?)", 2 * OP_TIDY_EVERY, now - LIMITS.op_memory_ms, seq - LIMITS.op_log),
+        );
+        return made;
+      }
       case "call_shard":
       case "retry_at":
       case "retry_cancel":
-        break;
+        return [];
     }
   }
 
@@ -194,7 +247,7 @@ export abstract class EntityDO extends DurableObject {
   // runtime retried, which is worth seeing.
   protected seen(op: string, hash: string): Seen {
     const sql = this.sql;
-    const held = this.exists() ? one({ sql, decoder: object({ hash: str }), query: "SELECT hash FROM op WHERE key = ? AND at >= ?", bindings: [op, Date.now() - LIMITS.op_memory_ms] }) : none;
+    const held = this.tables.has("op") ? one({ sql, decoder: object({ hash: str }), query: "SELECT hash FROM op WHERE key = ? AND at >= ?", bindings: [op, Date.now() - LIMITS.op_memory_ms] }) : none;
     // The key this entity was created with names that create. A patch carrying it is a different request.
     const entity = this.current().entity;
     const creates = entity.t === "live" && entity.identity.create_token === op;
@@ -228,7 +281,7 @@ export abstract class EntityDO extends DurableObject {
     const was = this.current();
     const before = was.entity;
     const step = E.step(was, m, { now: Date.now() });
-    this.ctx.storage.transactionSync(() => step.effects.forEach((e) => this.persist(e)));
+    this.tables.made(this.ctx.storage.transactionSync(() => step.effects.flatMap((e) => this.persist(e))));
     this.state = some(step.state);
     step.effects.forEach((e) => {
       switch (e.t) {
@@ -249,14 +302,22 @@ export abstract class EntityDO extends DurableObject {
     const after = step.state.entity;
     const committed = after.t === "live" && after.sync.revision > (before.t === "live" ? before.sync.revision : 0);
     const calling = step.effects.some((e) => e.t === "call_shard");
-    (after.t === "live" && committed && !calling ? [after] : []).forEach((live) => this.emit(live, none));
+    (after.t === "live" && committed && !calling ? [after] : []).forEach((live) => this.emit({ live, said: none, owns: (watch) => watch.op.t === "some" && is(opOf(m), watch.op.value) }));
     transition({ cls: this.kind().cls, message: m.t, outcome: step.reply.t === "fail" ? step.reply.outcome : "ok", effects: step.effects.map((e) => e.t), entity: step.state.entity, jurisdiction: placeOf(this.ctx.id).jurisdiction });
     return step.reply;
   }
 
-  private emit(live: E.Live, said: Option<ShardSaid>): void {
+  // `owns`: the requests this event belongs to. It is handed to the first of them that is a write, and to every
+  // request with the same operation id (the same request, sent twice). With none left, the object sends it.
+  private emit({ live, said, owns }: Readonly<{ live: E.Live; said: Option<ShardSaid>; owns: (watch: Watch) => boolean }>): void {
     const row = eventOf(this.kind().cls, live, said);
-    background({ ctx: this.ctx, work: ask("stream.send", () => this.env.EVENTS.send([row]), LIMITS.rpc_stream_ms).then((sent) => annotate("stream.send", { method: "send", outcome: sent.t === "answered" ? "ok" : sent.t, revision: live.sync.revision })) });
+    const waiting = [...this.watches];
+    const op = andThen(find(waiting, (watch) => watch.op.t === "some" && owns(watch)), (watch) => watch.op);
+    const carriers = match(op, { some: (id) => waiting.filter((watch) => is(watch.op, id)), none: () => [] });
+    carriers.forEach((watch) => void watch.events.push(row));
+    (carriers.length === 0 ? [row] : []).forEach((unsent) =>
+      background({ ctx: this.ctx, work: ask("stream.send", () => this.env.EVENTS.send([unsent]), LIMITS.rpc_stream_ms).then((sent) => annotate("stream.send", { method: "send", outcome: sent.t === "answered" ? "ok" : sent.t, revision: live.sync.revision })) }),
+    );
   }
 
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
@@ -282,7 +343,7 @@ export abstract class EntityDO extends DurableObject {
       some: (a) => ({ shard: e.shard, outcome: a.outcome, bytes: a.load.bytes, rows: a.rows, writes_per_s: a.load.writes_per_s }),
       none: () => ({ shard: e.shard, outcome: "error", bytes: 0, rows: 0, writes_per_s: 0 }),
     });
-    (entity.t === "live" ? [entity] : []).forEach((live) => this.emit(live, some(said)));
+    (entity.t === "live" ? [entity] : []).forEach((live) => this.emit({ live, said: some(said), owns: (watch) => seq > watch.since }));
     const waiting = this.changed;
     this.changed = Promise.withResolvers<boolean>();
     waiting.resolve(true);
@@ -335,7 +396,7 @@ export abstract class EntityDO extends DurableObject {
   // `await_index` false: the write answers at once, as if the awaited put had not answered in time. The put
   // has still left, and is confirmed or retried exactly as when it is waited for.
   protected async request(m: E.Msg, await_index: boolean): Promise<EntityReply> {
-    const watch: Watch = { since: this.sent, touched: [this.self()], pool_version: 0 };
+    const watch: Watch = { since: this.sent, op: opOf(m), touched: [this.self()], pool_version: 0, events: [] };
     this.watches.add(watch);
     const started = Date.now();
     const reply = this.dispatch(m);
@@ -346,7 +407,7 @@ export abstract class EntityDO extends DurableObject {
     });
     this.watches.delete(watch);
     const fresh = this.current().entity;
-    const base = { pool_version: watch.pool_version, touched: watch.touched };
+    const base = { pool_version: watch.pool_version, touched: watch.touched, events: watch.events };
     const failed = (outcome: Fail): EntityReply => ({ ...base, outcome, entity: none, created: false, indexed: false, index_lag_ms: none });
     switch (reply.t) {
       case "entity":
@@ -370,7 +431,7 @@ export abstract class EntityDO extends DurableObject {
 
   // A write refused before it reaches the machine (an archived namespace).
   protected refused(outcome: Fail): EntityReply {
-    return { outcome, entity: none, created: false, indexed: false, index_lag_ms: none, pool_version: 0, touched: [this.self()] };
+    return { outcome, entity: none, created: false, indexed: false, index_lag_ms: none, pool_version: 0, touched: [this.self()], events: [] };
   }
 
   // What stops a write before it reaches the machine. A key seen with another request is refused; a new
@@ -387,7 +448,7 @@ export abstract class EntityDO extends DurableObject {
 
   // The op of a comment that was added and later removed. A retry of that add must not add it again.
   protected removedOp(op: string): boolean {
-    return this.sql.exec("SELECT 1 FROM gone WHERE op = ?", op).toArray().length > 0;
+    return this.tables.has("gone") && this.sql.exec("SELECT 1 FROM gone WHERE op = ?", op).toArray().length > 0;
   }
 
   // `archived`: the namespace takes no new writes. A replay is still answered: it changes nothing.
@@ -397,9 +458,12 @@ export abstract class EntityDO extends DurableObject {
     // A remove of a comment that was already removed is a replay too: answered as removed, nothing changes.
     const replayed = (m.t === "comment_add" && m.replay.t === "some") || (m.t === "comment_remove" && E.removedBefore(this.current(), m));
     const reused = m.t === "comment_add" && m.replay.t === "some" && m.replay.value.hash !== m.hash;
-    const gone = m.t === "comment_add" && !replayed && this.exists() && this.removedOp(m.op);
+    const gone = m.t === "comment_add" && !replayed && this.removedOp(m.op);
     (replayed || gone ? [m.t] : []).forEach((method) => annotate("idempotency.replay", { method, outcome: gone ? "removed" : reused ? "key_reused" : "replayed" }));
-    const base = { replayed, touched: [this.self()] };
+    // The comment's put is not in the reply's `touched` (the ledger's contract); the watch is here to carry its event.
+    const watch: Watch = { since: this.sent, op: opOf(m), touched: [], pool_version: 0, events: [] };
+    this.watches.add(watch);
+    const base = { replayed, touched: [this.self()], events: watch.events };
     const refusal: Option<Fail> = reused ? some("key_reused") : gone ? some("conflict") : archived && !replayed ? some("archived") : none;
     const reply: E.Reply = refusal.t === "some" ? { t: "fail", outcome: refusal.value } : this.dispatch(m);
     // Adding or removing a comment changes the issue's row: wait for the index like any listed write.
@@ -407,6 +471,7 @@ export abstract class EntityDO extends DurableObject {
     const revision = entity.t === "live" ? entity.sync.revision : 0;
     const listed = (reply.t === "comment" && m.t === "comment_add" && !replayed) || reply.t === "removed";
     const indexed = listed ? await this.indexedWithin(revision, started + (await_index ? LIMITS.awaited_put_ms : 0)) : this.indexedNow(revision);
+    this.watches.delete(watch);
     switch (reply.t) {
       case "comment":
         return { ...base, indexed, outcome: "ok", comment: some(reply.comment) };
@@ -424,7 +489,7 @@ export abstract class EntityDO extends DurableObject {
     return this.current().entity.t === "live";
   }
 
-  protected comments(d: Decoder<E.Comment>, query: string, ...bindings: readonly SqlStorageValue[]): readonly E.Comment[] {
-    return this.exists() ? all({ sql: this.sql, decoder: d, query, bindings }) : [];
+  protected comments<T>(d: Decoder<T>, query: string, ...bindings: readonly SqlStorageValue[]): readonly T[] {
+    return this.tables.has("comment") ? all({ sql: this.sql, decoder: d, query, bindings }) : [];
   }
 }

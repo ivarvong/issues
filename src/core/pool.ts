@@ -79,6 +79,9 @@ export const LIMITS = {
   // One flag replica's read or store. Three are asked at once, so this is also how long the ruleset's
   // entrypoint can take behind the cache.
   rpc_flag_replica_ms: 300,
+  // An issue body longer than this many characters is stored apart from the issue's row, which is rewritten on
+  // every write (do/issue.ts). At or under it the body rides in the row and costs no table and no row of its own.
+  inline_body_characters: 4_096,
   // Patch replay memory: a patch's key is remembered for this long, and at most this many keys per entity.
   op_memory_ms: 86_400_000,
   op_log: 1024,
