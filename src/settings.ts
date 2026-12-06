@@ -1,5 +1,5 @@
 // Cache settings an operator can change without touching code, so a lifetime can be swept and measured:
-//   CACHE_NAMESPACE=… CACHE_REVOCATIONS=… CACHE_LIST=… MEMO_MS=… npx cf deploy      (see bin/sweep.sh)
+//   CACHE_NAMESPACE=… CACHE_REVOCATIONS=… CACHE_LIST=… CACHE_FLAGS=… CACHE_OVERRIDES=… MEMO_MS=… npx cf deploy      (see bin/sweep.sh)
 // Each is a Cache-Control value of exactly this shape; anything else, or nothing, is the default below.
 //   max-age=N[, stale-while-revalidate=N][, stale-if-error=N]
 // stale-while-revalidate: past max-age the cache still answers at once and refreshes behind the answer, so
@@ -19,9 +19,12 @@ const DEFAULTS = {
   CACHE_REVOCATIONS: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
   // A list of a narrow pool: always revalidated, and everyone asking at that moment shares the one fan-out.
   CACHE_LIST: "max-age=0, stale-if-error=60",
+  // The two flag records (docs/flags.md): a change shows within MEMO_MS + max-age + stale-while-revalidate.
+  CACHE_FLAGS: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
+  CACHE_OVERRIDES: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
 } as const;
 type Name = keyof typeof DEFAULTS;
-const given = (name: Name | "MEMO_MS" | "CACHE_FORGET"): Option<string> => option(bindings[name]);
+const given = (name: Name | "MEMO_MS" | "CACHE_FORGET" | "FLAGS_STALL"): Option<string> => option(bindings[name]);
 const sound = (name: Name): Option<string> => {
   const value = getOr(given(name), "");
   return SHAPE.test(value) ? some(value) : none;
@@ -35,4 +38,12 @@ export const forgetMode = (): Forget => (getOr(given("CACHE_FORGET"), "") === "i
 export const memoMs = (): number => {
   const value = getOr(given("MEMO_MS"), "");
   return /^\d{1,6}$/.test(value) ? Number(value) : 5_000;
+};
+// A measurement setting, for runs with the flag replicas degraded: FLAGS_STALL=0,2 makes the READS of replicas
+// 0 and 2 by the ruleset's entrypoint (entry/config.ts) never answer, so each runs into its bound. Nothing
+// else changes: stores, the operator API and the replicas themselves are untouched. Replica indices 0 to 2,
+// comma-separated; anything else, or nothing, stalls none.
+export const flagsStall = (): readonly number[] => {
+  const value = getOr(given("FLAGS_STALL"), "");
+  return /^[0-2](,[0-2]){0,2}$/.test(value) ? value.split(",").map(Number) : [];
 };

@@ -5,12 +5,15 @@
 //   GET  /config?read=pool&pool=…&version=…            that version or newer  max-age=31536000, immutable
 //   GET  /config?read=namespace&account=…&namespace=…  namespace record       settings.ts CACHE_NAMESPACE; not found: max-age=5
 //   GET  /config?read=revocations&account=…            revocation record      settings.ts CACHE_REVOCATIONS
+//   GET  /config?read=flags                            global flag ruleset    settings.ts CACHE_FLAGS
+//   GET  /config?read=overrides&account=…              account flag overrides settings.ts CACHE_OVERRIDES
 // Each ends with &jurisdiction=…&location_hint=…: the place is part of the cache key.
 import { WorkerEntrypoint } from "cloudflare:workers";
-import type { Aged } from "../cache.ts";
+import type { Aged, Memo } from "../cache.ts";
 import { memo, fresh } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
 import { array, bool, int, intOf, json, object, oneOf, str } from "../core/decode.ts";
+import * as F from "../core/flags.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, lookup, map, match, none, option, some } from "../core/option.ts";
@@ -20,9 +23,11 @@ import type { Touched } from "../core/types.ts";
 import { poolRecordOf } from "../do/account-config.ts";
 import type { Place } from "../core/token.ts";
 import { ANYWHERE, jurisdictionOf, locationOf } from "../core/token.ts";
+import type { Site } from "../rpc.ts";
 import { bounded, cachedFetch, call, named, origin, placeFrom, stubOf } from "../rpc.ts";
-import { cachePolicy, forgetMode, memoMs } from "../settings.ts";
+import { cachePolicy, flagsStall, forgetMode, memoMs } from "../settings.ts";
 import { annotate } from "../telemetry.ts";
+import { askReplicas, chosenOf, repair, replicaAttrs } from "./flags.ts";
 
 const POOL_VERSION = "max-age=31536000, immutable";
 const NAMESPACE_MISSING = "max-age=5";
@@ -76,9 +81,33 @@ const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Ac
   });
 };
 
+// The global flag ruleset: all three replicas are asked at once, each within its bound, and the greatest
+// (version, change_id) among those that answered is the answer. One answer is enough. None: 503, so the
+// cache keeps serving what it has (stale-if-error). A replica that answered with less is sent the greater
+// one behind the answer. Every such read says how each replica did: one `flags.replicas` line.
+const serveFlags = async (ctx: Ctx): Promise<Response> => {
+  const answers = await askReplicas(ctx, flagsStall());
+  const chosen = chosenOf(answers);
+  annotate("flags.replicas", replicaAttrs(answers, chosen));
+  map(chosen, (ruleset) => repair(ctx, answers, ruleset));
+  return match(chosen, {
+    none: unavailable,
+    some: (ruleset) => reply({ status: 200, body: ruleset, cache: cachePolicy("CACHE_FLAGS"), tag: FLAGS_TAG, touched: answers.flatMap((a) => a.touched) }),
+  });
+};
+
+// One account's flag overrides, from its config object, like its revocations.
+const serveOverrides = async (ctx: Ctx, place: Place, account: Option<names.Account>): Promise<Response> => {
+  const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getFlagOverrides(), P.LIMITS.rpc_config_ms) : none;
+  return match(answer, {
+    none: unavailable,
+    some: (a) => reply({ status: 200, body: F.overridesJson(a.overrides), cache: cachePolicy("CACHE_OVERRIDES"), tag: overridesTag(getOr<string>(account, "")), touched: a.touched }),
+  });
+};
+
 // What each read takes, besides `read` itself and the place. Strict, like the list URL: every read has one
 // spelling, so a name this code does not know, a missing one or a repeated one is a path it cannot read.
-const TAKES: Readonly<Record<string, readonly string[]>> = { pool: ["pool", "version"], namespace: ["account", "namespace"], revocations: ["account"] };
+const TAKES: Readonly<Record<string, readonly string[]>> = { pool: ["pool", "version"], namespace: ["account", "namespace"], revocations: ["account"], flags: [], overrides: ["account"] };
 
 // ---- purge on write -------------------------------------------------------------------------------------
 // A cached record is purged by its tag when its object changes, so how long it may be cached is not how long
@@ -93,6 +122,8 @@ const TAKES: Readonly<Record<string, readonly string[]>> = { pool: ["pool", "ver
 const tagOf = (name: string): string => `namespace:${name}`;
 export const namespaceTag = (account: names.Account, namespace: names.Namespace): string => tagOf(names.namespaceName(account, namespace));
 export const revocationsTag = (account: string): string => `revocations:${account}`;
+export const FLAGS_TAG = "flags";
+export const overridesTag = (account: string): string => `overrides:${account}`;
 export const forget = async (ctx: Ctx, tag: string): Promise<void> => {
   const started = Date.now();
   const purged = await call("config.purge", () => ctx.exports.ConfigEntry.forget({ tags: [tag] }), P.LIMITS.rpc_config_ms);
@@ -133,6 +164,10 @@ export class ConfigEntry extends WorkerEntrypoint {
         return origin({ read: "namespace", place, work: () => serveNamespace({ ctx: this.ctx, place, account: names.account(at("account")), namespace: names.namespace(at("namespace")) }) });
       case "GET revocations":
         return origin({ read: "revocations", place, work: () => serveRevocations(this.ctx, place, names.account(at("account"))) });
+      case "GET flags":
+        return origin({ read: "flags", place, work: () => serveFlags(this.ctx) });
+      case "GET overrides":
+        return origin({ read: "overrides", place, work: () => serveOverrides(this.ctx, place, names.account(at("account"))) });
       default: {
         annotate("config.bad_path", { outcome: "bad_path", names: given.join(",") });
         return new Response("{}", { status: 404, headers: { "cache-control": "no-store" } });
@@ -155,7 +190,9 @@ const CACHED = ["HIT", "STALE", "UPDATING"];
 type Asked =
   | Readonly<{ read: "pool"; pool: string; version: number }>
   | Readonly<{ read: "namespace"; account: names.Account; namespace: names.Namespace }>
-  | Readonly<{ read: "revocations"; account: names.Account }>;
+  | Readonly<{ read: "revocations"; account: names.Account }>
+  | Readonly<{ read: "flags" }>
+  | Readonly<{ read: "overrides"; account: names.Account }>;
 type Pairs = readonly (readonly [string, Option<string>])[];
 const own = (asked: Asked): Pairs => {
   switch (asked.read) {
@@ -164,15 +201,21 @@ const own = (asked: Asked): Pairs => {
     case "namespace":
       return [["account", some(asked.account)], ["namespace", some(asked.namespace)]];
     case "revocations":
+    case "overrides":
       return [["account", some(asked.account)]];
+    case "flags":
+      return [];
   }
 };
 const urlOf = (asked: Asked, place: Place): string =>
   `https://config.internal/config?${named([["read", some(asked.read)], ...own(asked), ["jurisdiction", some(place.jurisdiction)], ["location_hint", some(place.location_hint)]])}`;
 
-const read = async <T>({ ctx, place, asked, decoder }: Readonly<{ ctx: Ctx; place: Place; asked: Asked; decoder: Decoder<T> }>): Promise<Option<Fetched<T>>> => {
-  const res = await cachedFetch({ site: "config", read: asked.read, place, work: () => ctx.exports.ConfigEntry.fetch(new Request(urlOf(asked, place))), bound_ms: P.LIMITS.rpc_config_ms });
-  const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.rpc_config_ms) : none;
+// `site` and `bound_ms`: which call this is at the door and in telemetry, and its bound. The flag records
+// have their own (they are read on every request, and a request does not wait long for them).
+type Reading<T> = Readonly<{ ctx: Ctx; place: Place; asked: Asked; decoder: Decoder<T>; site: Site; bound_ms: number }>;
+const readAt = async <T>({ ctx, place, asked, decoder, site, bound_ms }: Reading<T>): Promise<Option<Fetched<T>>> => {
+  const res = await cachedFetch({ site, read: asked.read, place, work: () => ctx.exports.ConfigEntry.fetch(new Request(urlOf(asked, place))), bound_ms });
+  const text = res.t === "some" ? await bounded(res.value.text(), bound_ms) : none;
   return res.t === "some" && text.t === "some" && res.value.status !== 503
     ? some({
         status: res.value.status,
@@ -183,6 +226,7 @@ const read = async <T>({ ctx, place, asked, decoder }: Readonly<{ ctx: Ctx; plac
       })
     : none;
 };
+const read = <T>(reading: Omit<Reading<T>, "site" | "bound_ms">): Promise<Option<Fetched<T>>> => readAt({ ...reading, site: "config", bound_ms: P.LIMITS.rpc_config_ms });
 
 // What this isolate remembers is remembered per jurisdiction: the same name elsewhere is another thing.
 const inPlace = (place: Place, key: string): string => `${place.jurisdiction}|${key}`;
@@ -290,3 +334,88 @@ export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ c
 };
 export const noteRevocations = ({ place, account, record, now }: Readonly<{ place: Place; account: names.Account; record: Revocations; now: number }>): void =>
   revocations.set(inPlace(place, account), record, now);
+
+// ---- feature-flag records (core/flags.ts, docs/flags.md) ---------------------------------------------------
+// Read on every authenticated request, so they never fail one and never hold one up for long:
+//   this isolate's copy, when it is at most MEMO_MS old                      "fresh"
+//   else the cached entrypoint, waited for LIMITS.rpc_flags_ms at most      "cache"
+//   else this isolate's copy, however old                                    "stale"
+//   else nothing: the caller decides every flag without the record          a reason
+// A read the request stopped waiting for carries on behind the answer (waitUntil, LIMITS.rpc_flags_fill_ms
+// at most) and fills this isolate's copy for the next request. An isolate never replaces what it holds with
+// an older version: the cache may briefly answer with less than an isolate has already seen.
+type Missed = "timeout" | "error" | "undecodable";
+type Held<T> = Readonly<{ t: "held"; value: T; source: "fresh" | "cache" | "stale"; touched: Touched }> | Readonly<{ t: "missed"; reason: Missed; touched: Touched }>;
+const misses = memo<Missed>({ budget_bytes: 256 * 1024, weigh: () => 64 });
+type Loading<T> = Readonly<{ ctx: Ctx; place: Place; asked: Asked; decoder: Decoder<T>; site: Site; held: Memo<T>; key: string; newest: (held: T, read: T) => T; now: number }>;
+const load = async <T>({ ctx, place, asked, decoder, site, held: memory, key, newest: keep, now }: Loading<T>): Promise<Held<T>> => {
+  const held = memory.get(key, now);
+  const recent = fresh(held, memoMs());
+  const reading = async (): Promise<Held<T>> => {
+    // Filled inside the read itself, so a read nobody waits for any longer still leaves its answer behind.
+    const filling = readAt({ ctx, place, asked, decoder, site, bound_ms: P.LIMITS.rpc_flags_fill_ms }).then((fetched) => {
+      const kept = map(andThen(fetched, (f) => f.value), (value) => getOr(map(memory.get(key, now), (h) => keep(h.value, value)), value));
+      map(kept, (value) => memory.set(key, value, now));
+      return { fetched, kept };
+    });
+    const waited = await bounded(filling, P.LIMITS.rpc_flags_ms);
+    (waited.t === "none" ? [filling] : []).forEach((pending) => ctx.waitUntil(pending));
+    const touched = getOr(andThen(waited, (w) => map(w.fetched, (f) => f.touched)), []);
+    const read_now = andThen(waited, (w) => w.kept);
+    const reason: Missed = waited.t === "none" ? "timeout" : waited.value.fetched.t === "none" ? "error" : "undecodable";
+    return read_now.t === "some" ? { t: "held", value: read_now.value, source: "cache", touched } : held.t === "some" ? { t: "held", value: held.value.value, source: "stale", touched } : { t: "missed", reason, touched };
+  };
+  // A read that just went unanswered is not waited for again by every request behind it: for as long as the
+  // read behind the answer may still be running, requests go straight to the old copy or to no record.
+  const missed = fresh(misses.get(key, now), P.LIMITS.rpc_flags_fill_ms);
+  const waiting = async (): Promise<Held<T>> => {
+    const outcome = await reading();
+    (outcome.t === "held" && outcome.source === "cache" ? [] : [outcome]).forEach(() => misses.set(key, outcome.t === "missed" ? outcome.reason : "timeout", now));
+    return outcome;
+  };
+  const unwaited = (reason: Missed): Held<T> => (held.t === "some" ? { t: "held", value: held.value.value, source: "stale", touched: [] } : { t: "missed", reason, touched: [] });
+  return recent.t === "some" ? { t: "held", value: recent.value, source: "fresh", touched: [] } : missed.t === "some" ? unwaited(missed.value) : waiting();
+};
+
+const encodedBytes = (u: unknown): number => 200 + 2 * JSON.stringify(u).length;
+// One entry: the global ruleset, at most 256 KiB encoded.
+const rulesets = memo<F.Ruleset>({ budget_bytes: 1024 * 1024, weigh: encodedBytes });
+const RULESET_KEY = "flags";
+// `ruleset`: a ruleset some operator wrote. `defaults`: there is none to apply, and `reason` says why:
+// never_written is the ordinary state before the first write, the other three are trouble.
+export type Loaded =
+  | Readonly<{ t: "ruleset"; version: number; source: "fresh" | "cache" | "stale" }>
+  | Readonly<{ t: "defaults"; reason: Missed | "never_written" }>;
+export type LoadedRuleset = Readonly<{ loaded: Loaded; ruleset: Option<F.Ruleset>; touched: Touched }>;
+export const loadRuleset = async (ctx: Ctx, now: number): Promise<LoadedRuleset> => {
+  const got = await load({ ctx, place: ANYWHERE, asked: { read: "flags" }, decoder: F.rulesetOf, site: "flags", held: rulesets, key: RULESET_KEY, newest: F.storeStep, now });
+  switch (got.t) {
+    case "held":
+      return got.value.version > 0
+        ? { loaded: { t: "ruleset", version: got.value.version, source: got.source }, ruleset: some(got.value), touched: got.touched }
+        : { loaded: { t: "defaults", reason: "never_written" }, ruleset: none, touched: got.touched };
+    case "missed":
+      return { loaded: { t: "defaults", reason: got.reason }, ruleset: none, touched: got.touched };
+  }
+};
+// The isolate that wrote a ruleset holds it at once.
+export const noteRuleset = (ruleset: F.Ruleset, now: number): void => rulesets.set(RULESET_KEY, getOr(map(rulesets.get(RULESET_KEY, now), (h) => F.storeStep(h.value, ruleset)), ruleset), now);
+
+// A full record is 16 KiB encoded: 4 MiB holds about 120 of those, or thousands of empty ones.
+const overrides = memo<F.Overrides>({ budget_bytes: 4 * 1024 * 1024, weigh: (o) => encodedBytes(F.overridesJson(o)) });
+const newerOverrides = (held: F.Overrides, read_now: F.Overrides): F.Overrides => (read_now.version >= held.version ? read_now : held);
+export type LoadedOverrides = Readonly<{ t: "overrides"; version: number; source: "fresh" | "cache" | "stale" }> | Readonly<{ t: "defaults"; reason: Missed | "never_written" }>;
+export type LoadedAccount = Readonly<{ loaded: LoadedOverrides; overrides: Option<F.Overrides>; touched: Touched }>;
+export const loadOverrides = async ({ ctx, place, account, now }: Readonly<{ ctx: Ctx; place: Place; account: names.Account; now: number }>): Promise<LoadedAccount> => {
+  const got = await load({ ctx, place, asked: { read: "overrides", account }, decoder: F.overridesOf, site: "overrides", held: overrides, key: inPlace(place, account), newest: newerOverrides, now });
+  switch (got.t) {
+    case "held":
+      return got.value.version > 0
+        ? { loaded: { t: "overrides", version: got.value.version, source: got.source }, overrides: some(got.value), touched: got.touched }
+        : { loaded: { t: "defaults", reason: "never_written" }, overrides: none, touched: got.touched };
+    case "missed":
+      return { loaded: { t: "defaults", reason: got.reason }, overrides: none, touched: got.touched };
+  }
+};
+export const noteOverrides = ({ place, account, record, now }: Readonly<{ place: Place; account: names.Account; record: F.Overrides; now: number }>): void =>
+  overrides.set(inPlace(place, account), getOr(map(overrides.get(inPlace(place, account), now), (h) => newerOverrides(h.value, record)), record), now);

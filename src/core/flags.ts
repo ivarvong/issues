@@ -1,0 +1,261 @@
+// Feature flags for this service: the registry, the two stored records, how a flag is decided, how a
+// replica takes a store, and what an operator may write. Pure: no I/O, no clock, no randomness.
+//
+// Code is the source of truth for which flags exist (REGISTRY). Two records say how they are set:
+//   the global ruleset     one for the whole service: a percentage and a salt per flag
+//   an account's overrides one per account: exact names switched on or off
+// Most specific wins: this issue, then this namespace, then this account, then the percentage, then the
+// registry's default. A record that is missing only removes its steps. `decide` is total: it always
+// answers a boolean and never throws.
+import type { Decoder } from "./decode.ts";
+import { anything, bool, int, maybe, num, object, record, slotAt, str } from "./decode.ts";
+import * as names from "./names.ts";
+import type { Option } from "./option.ts";
+import { andThen, getOr, head, lookup, map, none, some, somes } from "./option.ts";
+import type { Result } from "./types.ts";
+import { err, ok } from "./types.ts";
+
+// ---- the registry ------------------------------------------------------------------------------------
+
+// What a percentage rolls out over: whole accounts, namespaces, or single issues.
+export type Unit = "account" | "namespace" | "issue";
+type Entry = Readonly<{ unit: Unit; default: boolean }>;
+export const REGISTRY = {
+  // false: the gateway's read of an issue object is sent once, not hedged.
+  hedge_entity_reads: { unit: "account", default: true },
+  // false: an issue write does not wait for its index put to be acknowledged before it answers.
+  index_await_put: { unit: "issue", default: true },
+} as const satisfies Readonly<Record<string, Entry>>;
+export type FlagName = keyof typeof REGISTRY;
+export const FLAG_NAMES: readonly FlagName[] = ["hedge_entity_reads", "index_await_put"];
+export const flagName = (raw: string): Option<FlagName> => head(FLAG_NAMES.filter((name) => name === raw));
+// The registry as an operator sees it.
+export const registryJson = (): readonly Readonly<{ name: FlagName; unit: Unit; default: boolean }>[] => FLAG_NAMES.map((name) => ({ name, unit: REGISTRY[name].unit, default: REGISTRY[name].default }));
+
+export const FLAG_LIMITS = {
+  ruleset_bytes: 256 * 1024, // the global ruleset, encoded
+  overrides_bytes: 16 * 1024, // one account's overrides, encoded
+  override_issues: 100, // issue entries per flag in one account's overrides
+  salt: 64, // characters
+} as const;
+
+// ---- the records -------------------------------------------------------------------------------------
+
+// `percentage`: 0 to 100 with at most two decimals. `salt`: changing it draws a different set of units.
+export type Rule = Readonly<{ percentage: number; salt: string }>;
+// Keyed by flag name. A name the registry does not hold is carried and never looked up (see `decide`).
+export type Ruleset = Readonly<{ version: number; change_id: string; flags: Readonly<Record<string, Rule>> }>;
+// What a replica that was never written holds: every flag at its default.
+export const EMPTY_RULESET: Ruleset = { version: 0, change_id: "", flags: {} };
+
+// `namespaces`: by namespace name. `issues`: by "namespace/key". Exact names only, no patterns.
+export type Override = Readonly<{ account: Option<boolean>; namespaces: Readonly<Record<string, boolean>>; issues: Readonly<Record<string, boolean>> }>;
+export type Overrides = Readonly<{ version: number; flags: Readonly<Record<string, Override>> }>;
+export const NO_OVERRIDES: Overrides = { version: 0, flags: {} };
+
+// As stored and as sent. Deliberately loose about flag names: a record written by newer code, holding a
+// flag this code does not know, still decodes, and the unknown name is simply never asked for.
+const ruleOf: Decoder<Rule> = object({ percentage: num, salt: str });
+export const rulesOf: Decoder<Readonly<Record<string, Rule>>> = record(ruleOf);
+export const rulesetOf: Decoder<Ruleset> = object({ version: int, change_id: str, flags: rulesOf });
+const overrideOf: Decoder<Override> = object({ account: maybe(bool), namespaces: record(bool), issues: record(bool) });
+export const overrideFlagsOf: Decoder<Readonly<Record<string, Override>>> = record(overrideOf);
+export const overridesOf: Decoder<Overrides> = object({ version: int, flags: overrideFlagsOf });
+
+// The JSON form: an account-wide setting that is not given is left out.
+const overrideJson = (o: Override): unknown => ({ ...(o.account.t === "some" ? { account: o.account.value } : {}), namespaces: o.namespaces, issues: o.issues });
+export const overrideFlagsJson = (flags: Readonly<Record<string, Override>>): Readonly<Record<string, unknown>> => Object.fromEntries(Object.entries(flags).map(([name, o]) => [name, overrideJson(o)] as const));
+export const overridesJson = (o: Overrides): unknown => ({ version: o.version, flags: overrideFlagsJson(o.flags) });
+
+// Only what the registry holds: what an operator is shown, and so what a whole-document replace keeps.
+const knownOnly = <V>(flags: Readonly<Record<string, V>>): Readonly<Record<string, V>> => Object.fromEntries(FLAG_NAMES.flatMap((name) => somes([map(lookup(flags, name), (v) => [name, v] as const)])));
+export const knownRules = knownOnly<Rule>;
+export const knownOverrides = knownOnly<Override>;
+
+// ---- evaluation --------------------------------------------------------------------------------------
+
+// FNV-1a, 32 bits, over the text's code units. Every input here is ASCII by construction (flag names, salts
+// and folded account, namespace and key names), so a code unit is a byte.
+const FNV_OFFSET = 0x811c9dc5;
+const FNV_PRIME = 0x01000193;
+export const fnv1a32 = (text: string): number => Array.from(text, (c) => c.charCodeAt(0)).reduce((hash, code) => Math.imul(hash ^ code, FNV_PRIME) >>> 0, FNV_OFFSET);
+
+// What a request is about. `issue_key` is only ever present together with `namespace`.
+export type Context = Readonly<{ account: string; namespace: Option<string>; issue_key: Option<string> }>;
+
+const issueOf = (c: Context): Option<string> => andThen(c.namespace, (namespace) => map(c.issue_key, (key) => `${namespace}/${key}`));
+// The value a percentage is drawn over, for a flag's unit. none: the request is not about one.
+const unitValue = (unit: Unit, c: Context): Option<string> => {
+  switch (unit) {
+    case "account":
+      return some(c.account);
+    case "namespace":
+      return map(c.namespace, (namespace) => `${c.account}/${namespace}`);
+    case "issue":
+      return map(issueOf(c), (issue) => `${c.account}/${issue}`);
+  }
+};
+// Hundredths of a percent, 0 to 10,000. A stored value outside the range is clamped, never an error.
+const threshold = (percentage: number): number => Math.min(10_000, Math.max(0, Math.round(percentage * 100)));
+// A unit is in when its bucket is under the threshold. The bucket does not depend on the percentage, so
+// raising a percentage only ever adds units.
+export const inRollout = ({ flag, rule, unit_value }: Readonly<{ flag: string; rule: Rule; unit_value: string }>): boolean => fnv1a32(`${flag}:${rule.salt}:${unit_value}`) % 10_000 < threshold(rule.percentage);
+
+export type Asked = Readonly<{ flag: FlagName; ruleset: Option<Ruleset>; overrides: Option<Overrides>; context: Context }>;
+export const decide = ({ flag, ruleset, overrides, context }: Asked): boolean => {
+  const override = andThen(overrides, (o) => lookup(o.flags, flag));
+  const steps: readonly Option<boolean>[] = [
+    andThen(override, (o) => andThen(issueOf(context), (issue) => lookup(o.issues, issue))),
+    andThen(override, (o) => andThen(context.namespace, (namespace) => lookup(o.namespaces, namespace))),
+    andThen(override, (o) => o.account),
+    andThen(andThen(ruleset, (r) => lookup(r.flags, flag)), (rule) => map(unitValue(REGISTRY[flag].unit, context), (unit_value) => inRollout({ flag, rule, unit_value }))),
+  ];
+  return getOr(head(somes(steps)), REGISTRY[flag].default);
+};
+
+// Every flag, decided once for one request: plain data, passed down.
+export type Decisions = Readonly<Record<FlagName, boolean>>;
+export const decideAll = (asked: Omit<Asked, "flag">): Decisions => ({
+  hedge_entity_reads: decide({ ...asked, flag: "hedge_entity_reads" }),
+  index_await_put: decide({ ...asked, flag: "index_await_put" }),
+});
+export const DEFAULT_DECISIONS: Decisions = { hedge_entity_reads: REGISTRY.hedge_entity_reads.default, index_await_put: REGISTRY.index_await_put.default };
+
+// ---- the replica's store rule ------------------------------------------------------------------------
+
+// (version, change_id), compared in that order. Two writers that both make version n+1 are told apart by
+// their change ids, and every replica settles on the same one.
+export const newer = (a: Ruleset, b: Ruleset): boolean => a.version > b.version || (a.version === b.version && a.change_id > b.change_id);
+// A replica keeps the greater of what it holds and what it is offered. Idempotent, commutative and
+// associative: stores may be lost, repeated or arrive in any order, and replicas that have seen the same
+// offers hold the same ruleset.
+export const storeStep = (held: Ruleset, offered: Ruleset): Ruleset => (newer(offered, held) ? offered : held);
+export const newest = (rulesets: readonly Ruleset[]): Option<Ruleset> => rulesets.reduce<Option<Ruleset>>((best, r) => some(best.t === "some" ? storeStep(best.value, r) : r), none);
+
+// ---- what an operator may write ----------------------------------------------------------------------
+
+// `reason`: fixed text for telemetry. `message`: for the operator; may quote a name they sent, made safe.
+export type Invalid = Readonly<{ reason: string; message: string }>;
+const quoted = (name: string): string => name.replaceAll(/[^A-Za-z0-9_./-]/g, "?").slice(0, 200);
+const refused = (reason: string, message: string): Result<never, Invalid> => err({ reason, message });
+
+type Entries<V> = readonly (readonly [string, V])[];
+const entriesOf = (u: unknown): Option<Entries<unknown>> => map(record(anything)(u), (r) => Object.entries(r));
+// The first refusal, or every value.
+const collect = <V>(results: readonly Result<readonly [string, V], Invalid>[]): Result<Readonly<Record<string, V>>, Invalid> => {
+  const failed = head(results.flatMap((r) => (r.t === "err" ? [r] : [])));
+  return failed.t === "some" ? failed.value : ok(Object.fromEntries(results.flatMap((r) => (r.t === "ok" ? [r.value] : []))));
+};
+const unknownField = (fields: Entries<unknown>, known: readonly string[]): Option<string> => head(fields.map(([k]) => k).filter((k) => !known.includes(k)));
+const strict = (fields: Entries<unknown>, known: readonly string[], where: string): Result<Readonly<Record<string, unknown>>, Invalid> =>
+  getOr<Result<Readonly<Record<string, unknown>>, Invalid>>(
+    map(unknownField(fields, known), (unknown) => refused("unknown field", `unknown field \`${quoted(unknown)}\` in ${where}. Known fields: ${known.join(", ")}`)),
+    ok(Object.fromEntries(fields)),
+  );
+const registered = (name: string): Result<FlagName, Invalid> =>
+  getOr(map(flagName(name), (flag): Result<FlagName, Invalid> => ok(flag)), refused("unknown flag", `unknown flag \`${quoted(name)}\`. Known flags: ${FLAG_NAMES.join(", ")}`));
+
+// A declared field: missing, or present and of the right type. none: present and wrong (null included).
+const field = <T>(given: Readonly<Record<string, unknown>>, key: string, d: Decoder<T>): Option<Option<T>> => {
+  const held = slotAt(given, key);
+  return held.t === "missing" ? some(none) : held.t === "value" ? map(d(held.value), some) : none;
+};
+// The fields of one flag's entry, strictly: an object, with known fields only.
+type Fields = Result<Readonly<Record<string, unknown>>, Invalid>;
+const fieldsOf = ({ name, u, known, shape }: Readonly<{ name: string; u: unknown; known: readonly string[]; shape: string }>): Fields =>
+  getOr(
+    map(entriesOf(u), (entries) => strict(entries, known, `flag \`${quoted(name)}\``)),
+    refused("flag is not an object", `flag \`${quoted(name)}\` must be an object: ${shape}`),
+  );
+
+const PERCENTAGE = "must be a number from 0 to 100 with at most two decimals";
+const SALT = `must be a string of at most ${FLAG_LIMITS.salt} characters from A-Z a-z 0-9 . _ -`;
+const percentageOk = (p: number): boolean => p >= 0 && p <= 100 && Math.abs(p * 100 - Math.round(p * 100)) < 1e-6;
+const saltOk = (s: string): boolean => s.length <= FLAG_LIMITS.salt && /^[A-Za-z0-9._-]*$/.test(s);
+const ruleFrom = (name: string, u: unknown): Result<Rule, Invalid> => {
+  const fields = fieldsOf({ name, u, known: ["percentage", "salt"], shape: '{ "percentage": 0 to 100, "salt": optional }' });
+  const given = fields.t === "ok" ? fields.value : {};
+  const percentage = andThen(field(given, "percentage", num), (p) => p);
+  const salt = map(field(given, "salt", str), (s) => getOr(s, ""));
+  return fields.t === "err"
+    ? fields
+    : percentage.t === "none" || !percentageOk(percentage.value)
+      ? refused("percentage out of range", `\`percentage\` of flag \`${quoted(name)}\` ${PERCENTAGE}`)
+      : salt.t === "none" || !saltOk(salt.value)
+        ? refused("salt malformed", `\`salt\` of flag \`${quoted(name)}\` ${SALT}`)
+        : ok({ percentage: percentage.value, salt: salt.value });
+};
+const sized = <V>(flags: Readonly<Record<string, V>>, encode: (flags: Readonly<Record<string, V>>) => unknown, bytes: number): Result<Readonly<Record<string, V>>, Invalid> =>
+  // Every name and salt is ASCII (checked above), so the encoded length in characters is its length in bytes.
+  JSON.stringify(encode(flags)).length <= bytes ? ok(flags) : refused("too large", `the document is at most ${bytes} bytes encoded`);
+
+// Every entry of a `flags` object, each under a registry name. The first refusal, or all of them.
+const flagsFrom = <V>(u: unknown, make: (name: string, value: unknown) => Result<V, Invalid>): Result<Readonly<Record<string, V>>, Invalid> =>
+  getOr(
+    map(entriesOf(u), (entries) =>
+      collect(
+        entries.map(([name, value]): Result<readonly [string, V], Invalid> => {
+          const flag = registered(name);
+          const made = make(name, value);
+          return flag.t === "err" ? flag : made.t === "err" ? made : ok([flag.value, made.value] as const);
+        }),
+      ),
+    ),
+    refused("flags is not an object", "`flags` must be an object keyed by flag name"),
+  );
+
+// The `flags` of a PUT /v1/flags body: registry names only, each { percentage, salt? }.
+export const rulesFrom = (u: unknown): Result<Readonly<Record<string, Rule>>, Invalid> => {
+  const rules = flagsFrom(u, ruleFrom);
+  return rules.t === "err" ? rules : sized(rules.value, (flags) => flags, FLAG_LIMITS.ruleset_bytes);
+};
+
+// A name as it is matched: already folded. A name in another casing would match nothing, so it is refused.
+const exactNamespace = (name: string): boolean => getOr(map(names.namespace(name), (folded) => folded === name), false);
+const exactIssue = (name: string): boolean => {
+  const parts = name.split("/");
+  const [namespace, key] = [parts.slice(0, 1).join(""), parts.slice(1).join("/")];
+  return parts.length === 2 && exactNamespace(namespace) && getOr(map(names.key(key), (folded) => folded === key), false);
+};
+type Switches = Readonly<Record<string, boolean>>;
+const switchesFrom = ({ given, what, good, rule }: Readonly<{ given: Readonly<Record<string, unknown>>; what: string; good: (name: string) => boolean; rule: string }>): Result<Switches, Invalid> => {
+  const decoded = map(field(given, what, record(bool)), (switches) => getOr<Switches>(switches, {}));
+  const bad = andThen(decoded, (d) => head(Object.keys(d).filter((name) => !good(name))));
+  return decoded.t === "none"
+    ? refused(`${what} malformed`, `\`${what}\` must be an object of true or false keyed by ${rule}`)
+    : bad.t === "some"
+      ? refused(`${what} name malformed`, `\`${quoted(bad.value)}\` in \`${what}\` must be ${rule}`)
+      : ok(decoded.value);
+};
+const overrideFrom = (name: string, u: unknown): Result<Override, Invalid> => {
+  const fields = fieldsOf({ name, u, known: ["account", "namespaces", "issues"], shape: '{ "account": optional true or false, "namespaces": {...}, "issues": {...} }' });
+  const given = fields.t === "ok" ? fields.value : {};
+  const account = field(given, "account", bool);
+  const namespaces = switchesFrom({ given, what: "namespaces", good: exactNamespace, rule: "a namespace name in lower case" });
+  const issues = switchesFrom({ given, what: "issues", good: exactIssue, rule: '"{namespace}/{key}" in lower case' });
+  return fields.t === "err"
+    ? fields
+    : account.t === "none"
+      ? refused("account malformed", `\`account\` of flag \`${quoted(name)}\` must be true or false`)
+      : namespaces.t === "err"
+        ? namespaces
+        : issues.t === "err"
+          ? issues
+          : Object.keys(issues.value).length > FLAG_LIMITS.override_issues
+            ? refused("too many issues", `flag \`${quoted(name)}\` names more than ${FLAG_LIMITS.override_issues} issues`)
+            : ok({ account: account.value, namespaces: namespaces.value, issues: issues.value });
+};
+// The `flags` of a PUT /v1/accounts/{account}/flags body.
+export const overridesFrom = (u: unknown): Result<Readonly<Record<string, Override>>, Invalid> => {
+  const made = flagsFrom(u, overrideFrom);
+  return made.t === "err" ? made : sized(made.value, overrideFlagsJson, FLAG_LIMITS.overrides_bytes);
+};
+
+// ---- a conditional whole-document write --------------------------------------------------------------
+
+// What a write carrying `if_version` finds. `replay`: the document it asks for is already the current one,
+// written one version after the one it names: this is a retry of a write that happened, and is answered
+// as that write was.
+export type Precondition = "apply" | "replay" | "stale";
+export const precondition = ({ if_version, held_version, same }: Readonly<{ if_version: number; held_version: number; same: boolean }>): Precondition =>
+  if_version === held_version ? "apply" : if_version === held_version - 1 && same ? "replay" : "stale";

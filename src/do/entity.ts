@@ -7,10 +7,10 @@ import { DurableObject } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
 import * as E from "../core/entity.ts";
 import type { Option } from "../core/option.ts";
-import { getOr, map, match, none, option, some } from "../core/option.ts";
+import { andThen, getOr, map, match, none, option, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
-import { object, str } from "../core/decode.ts";
+import { bool, maybe, object, str } from "../core/decode.ts";
 import { bounded, call, door, placeOf, stubOf } from "../rpc.ts";
 import { annotate, transition } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
@@ -92,6 +92,11 @@ const OP_DDL = "CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT N
 const GONE_DDL = "CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY)";
 
 type Watch = { since: number; touched: Touch[]; pool_version: number };
+
+// `await_index` on an issue write: whether the write waits for its row to be acknowledged before it answers.
+// The gateway decides (the index_await_put flag, core/flags.ts) and passes it down; nothing is decided here.
+// Version skew: a gateway running older code sends no such field, and that means wait, as before.
+export const awaitIndexOf = (i: unknown): boolean => getOr(andThen(object({ await_index: maybe(bool) })(i), (given) => given.await_index), true);
 
 export abstract class EntityDO extends DurableObject {
   protected abstract kind(): Kind;
@@ -298,14 +303,16 @@ export abstract class EntityDO extends DurableObject {
     return { cls: this.kind().cls, name: getOr(option(this.ctx.id.name), ""), via: "direct" };
   }
 
-  protected async request(m: E.Msg): Promise<EntityReply> {
+  // `await_index` false: the write answers at once, as if the awaited put had not answered in time. The put
+  // has still left, and is confirmed or retried exactly as when it is waited for.
+  protected async request(m: E.Msg, await_index: boolean): Promise<EntityReply> {
     const watch: Watch = { since: this.sent, touched: [this.self()], pool_version: 0 };
     this.watches.add(watch);
     const started = Date.now();
     const reply = this.dispatch(m);
     const wait = reply.t === "entity" ? reply.wait : none;
     const indexed = await match(wait, {
-      some: (revision) => this.indexedWithin(revision, started + (m.t === "create" ? LIMITS.awaited_create_ms : LIMITS.awaited_put_ms)),
+      some: (revision) => this.indexedWithin(revision, started + (!await_index ? 0 : m.t === "create" ? LIMITS.awaited_create_ms : LIMITS.awaited_put_ms)),
       none: () => Promise.resolve(reply.t === "entity" && this.indexedNow(reply.live.sync.revision)),
     });
     this.watches.delete(watch);
@@ -355,7 +362,7 @@ export abstract class EntityDO extends DurableObject {
   }
 
   // `archived`: the namespace takes no new writes. A replay is still answered: it changes nothing.
-  protected async commentRequest(m: E.Msg, archived: boolean): Promise<CommentReply> {
+  protected async commentRequest(m: E.Msg, { archived, await_index }: Readonly<{ archived: boolean; await_index: boolean }>): Promise<CommentReply> {
     const started = Date.now();
     // An add whose op already has a comment is a replay: the comment is returned, nothing is added.
     // A remove of a comment that was already removed is a replay too: answered as removed, nothing changes.
@@ -370,7 +377,7 @@ export abstract class EntityDO extends DurableObject {
     const entity = this.current().entity;
     const revision = entity.t === "live" ? entity.sync.revision : 0;
     const listed = (reply.t === "comment" && m.t === "comment_add" && !replayed) || reply.t === "removed";
-    const indexed = listed ? await this.indexedWithin(revision, started + LIMITS.awaited_put_ms) : this.indexedNow(revision);
+    const indexed = listed ? await this.indexedWithin(revision, started + (await_index ? LIMITS.awaited_put_ms : 0)) : this.indexedNow(revision);
     switch (reply.t) {
       case "comment":
         return { ...base, indexed, outcome: "ok", comment: some(reply.comment) };

@@ -5,8 +5,9 @@
 // the one IssueDO by name. Nothing here calls NamespaceDO or AccountConfigDO on an issue path.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, canonical, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
+import { anything, array, bool, canonical, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
+import * as F from "../core/flags.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
 import { cursorOf } from "../core/query.ts";
 import * as names from "../core/names.ts";
@@ -24,10 +25,11 @@ import type { CommentReply, EntityReply } from "../do/entity.ts";
 import { bounded, cachedFetch, call, hedged, named, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, touchCounts } from "../telemetry.ts";
-import type { Authn, Principal } from "./auth.ts";
+import type { Authn, FlagRecords, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
-import { followPool, forget, locateNamespace, namespaceTag, noteNamespace, noteRevocations, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
+import { FLAGS_TAG, followPool, forget, locateNamespace, namespaceTag, noteNamespace, noteOverrides, noteRevocations, noteRuleset, overridesTag, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
+import { readRuleset, writeRuleset } from "./flags.ts";
 import { commentJson, errorJson, iso, issueJson, namespaceJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
@@ -58,7 +60,13 @@ type Call = Readonly<{
   op: string;
   touched: Touched; // what authentication touched
   sent: Sent; // the request's body, read once before the handler runs (see `admitted`)
+  // Every feature flag, decided once for this request (see `flagged`). Always resolves, within
+  // LIMITS.rpc_flags_ms: awaited where a flag is used, so it never holds up a request that uses none.
+  flags: Promise<Flagged>;
 }>;
+// The decisions are plain data and are what is passed down; nothing below the gateway evaluates a flag.
+// `attrs` and `touched`: what the wide event says about them, and what reading the records touched.
+type Flagged = Readonly<{ decisions: F.Decisions; attrs: Attrs; touched: Touched }>;
 
 const LIMIT = { title: 256, body: 65_536, labels: 20, label: 64, person: 128, idempotency_key: 128 } as const;
 const KID = "k1";
@@ -149,6 +157,9 @@ const place = async (c: Call, pool: string): Promise<Placed> => {
 const issueStub = (c: Call, namespace: Namespace, key: Key) =>
   stubOf({ namespace: c.ctx.exports.IssueDO, place: c.where, name: names.issueName(c.account, namespace, key), bound_ms: P.LIMITS.rpc_entity_ms });
 const namespaceStub = (c: Call, namespace: Namespace) => stubOf({ namespace: c.ctx.exports.NamespaceDO, place: c.home, name: names.namespaceName(c.account, namespace), bound_ms: P.LIMITS.rpc_entity_ms });
+
+// A read of an issue object: hedged unless the hedge_entity_reads flag says otherwise for this request.
+const readIssue = <R>(hedge: boolean, work: () => R | Promise<R>): Promise<Option<R>> => (hedge ? hedged("entity", work, P.LIMITS.rpc_entity_ms) : call("entity", work, P.LIMITS.rpc_entity_ms));
 
 type Shown = Readonly<{ noun: Noun; created_status: number; write: "read" | "write"; touched: Touched; attrs: Attrs }>;
 
@@ -350,6 +361,9 @@ const derivedUuid = async (seed: string): Promise<string> => {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 };
 
+// The key of an issue created by POST: a function of the account, the namespace and the Idempotency-Key.
+const generatedKey = (account: Account, namespace: Namespace, idempotency_key: string): Promise<string> => derivedUuid(`${account}/${namespace}/${idempotency_key}`);
+
 // Issue writes need the namespace to exist and not be archived, as far as the cached record knows
 // (stated bound: archiving stops issue writes within about 10 seconds).
 // Open: the write goes to the issue, which is told whether the namespace is archived. The issue refuses a
@@ -380,7 +394,7 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   const idem = input.t === "ok" ? input.value[0][1] : none;
   const body = input.t === "ok" ? some(input.value[1]) : none;
-  const generated = given.t === "none" && idem.t === "some" ? await derivedUuid(`${c.account}/${namespace}/${idem.value}`) : "";
+  const generated = given.t === "none" && idem.t === "some" ? await generatedKey(c.account, namespace, idem.value) : "";
   const target = given.t === "some" ? given : map(names.key(generated), (key) => ({ key, display_key: generated }));
   return gated.t === "shut" || idem.t === "none" || body.t === "none" || target.t === "none"
     ? gated.t === "shut"
@@ -388,6 +402,7 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
       : refuse({ status: 400, code: "invalid_request", message: "invalid create", touched: [] })
     : (async () => {
         const placed = await place(c, names.issuePool(c.account, namespace));
+        const flags = (await c.flags).decisions;
         const answer = await hedged("entity",
           () => issueStub(c, namespace, target.value.key).create({
             account: c.account,
@@ -403,6 +418,7 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
             assignee: body.value.assignee,
             shards: placed.shards,
             archived: gated.archived,
+            await_index: flags.index_await_put,
           }),
           P.LIMITS.rpc_entity_ms,
         );
@@ -438,7 +454,8 @@ const patchIssue = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
         const [body, if_revision] = input.value[1];
         const change: IssueChange = { t: "issue", ...body };
         const placed = await place(c, names.issuePool(c.account, namespace));
-        const answer = await hedged("entity", () => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived }), P.LIMITS.rpc_entity_ms);
+        const flags = (await c.flags).decisions;
+        const answer = await hedged("entity", () => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived, await_index: flags.index_await_put }), P.LIMITS.rpc_entity_ms);
         return showEntity(c, answer, { noun: "issue", created_status: 200, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
 };
@@ -454,8 +471,9 @@ const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
       ? invalid(input.error)
       : (async () => {
         const body = input.value[1];
+        const flags = (await c.flags).decisions;
         const answer = await hedged("entity",
-          () => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived })),
+          () => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived, await_index: flags.index_await_put })),
           P.LIMITS.rpc_entity_ms,
         );
         // A replay returns the comment that already exists: 200, not 201.
@@ -483,9 +501,10 @@ const editComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Ca
 const removeComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Call; namespace: Namespace; key: Key; seq: number }>): Promise<Answer> => {
   const input = both(noQuery(c.url.searchParams), noBody(c.request, c.sent));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
+  const await_index = gated.t === "open" && (await c.flags).decisions.index_await_put;
   return gated.t === "shut"
     ? gated.answer
-    : showComment({ answer: await hedged("entity", () => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived })), P.LIMITS.rpc_entity_ms), status: 204, touched: gated.touched, listed: true });
+    : showComment({ answer: await hedged("entity", () => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived, await_index })), P.LIMITS.rpc_entity_ms), status: 204, touched: gated.touched, listed: true });
 };
 
 // Comments page by sequence number. The issue cuts the page (by count, and by bytes of body text: see
@@ -497,10 +516,8 @@ const listComments = async (c: Call, namespace: Namespace, key: Key): Promise<An
     ? invalid(q.error)
     : (async () => {
         const limit = getOr(q.value.per_page, 30);
-        const answer = await hedged("entity",
-          () => Promise.resolve(issueStub(c, namespace, key).listComments({ after: getOr(q.value.after, 0), limit })),
-          P.LIMITS.rpc_entity_ms,
-        );
+        const flags = (await c.flags).decisions;
+        const answer = await readIssue(flags.hedge_entity_reads, () => Promise.resolve(issueStub(c, namespace, key).listComments({ after: getOr(q.value.after, 0), limit })));
         return match(answer, {
           none: () => unavailable([]),
           some: (r) => {
@@ -765,7 +782,7 @@ const inNamespace = async (c: Call, namespace: Namespace, handle: (at: Call) => 
       : withAuth(await handle({ ...c, where: found.value.place }), found.touched);
 };
 
-const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_name" | "invalid_seq" | "unknown" | "wrong_method" }>): Promise<Answer> => {
+const serve = async (c: Call, r: Exclude<Known, OperatorRoute | Readonly<{ t: "token_mint" }>>): Promise<Answer> => {
   const read = (noun: Noun): Shown => ({ noun, created_status: 200, write: "read", touched: [], attrs: {} });
   // Reads of one thing take no parameters.
   const bare = noQuery(c.url.searchParams);
@@ -789,7 +806,7 @@ const serve = async (c: Call, r: Exclude<Route, { t: "token_mint" | "invalid_nam
     case "issue_put":
       return inNamespace(c, r.namespace, (at) => createIssue(at, r.namespace, some({ key: r.key, display_key: r.display_key })));
     case "issue_get":
-      return bare.t === "err" ? invalid(bare.error) : inNamespace(c, r.namespace, async (at) => showEntity(at, await hedged("entity", () => issueStub(at, r.namespace, r.key).get(), P.LIMITS.rpc_entity_ms), read("issue")));
+      return bare.t === "err" ? invalid(bare.error) : inNamespace(c, r.namespace, async (at) => showEntity(at, await readIssue((await at.flags).decisions.hedge_entity_reads, () => issueStub(at, r.namespace, r.key).get()), read("issue")));
     case "issue_patch":
       return inNamespace(c, r.namespace, (at) => patchIssue(at, r.namespace, r.key));
     case "comment_list":
@@ -897,6 +914,177 @@ const challenge = (a: Answer, value: string): Answer => ({ ...a, headers: { ...a
 const insufficient = (message: string): Answer => challenge(refuse({ status: 403, code: "forbidden", message, touched: [] }), `${REALM}, error="insufficient_scope"`);
 
 type Known = Exclude<Route, { t: "invalid_name" | "invalid_seq" | "unknown" | "wrong_method" }>;
+type OperatorRoute = Extract<Route, { t: "flags_get" | "flags_put" | "overrides_get" | "overrides_put" }>;
+const isOperatorRoute = (r: Known): r is OperatorRoute => r.t === "flags_get" || r.t === "flags_put" || r.t === "overrides_get" || r.t === "overrides_put";
+
+// ---- feature flags (core/flags.ts, docs/flags.md) ---------------------------------------------------------
+
+// Which flags an endpoint acts on: those are the ones its wide event names (`flag.<name>`).
+const flagsUsed = (r: Known): readonly F.FlagName[] => {
+  switch (r.t) {
+    case "issue_get":
+    case "comment_list":
+      return ["hedge_entity_reads"];
+    case "issue_post":
+    case "issue_put":
+    case "issue_patch":
+    case "comment_add":
+    case "comment_remove":
+      return ["index_await_put"];
+    case "token_mint":
+    case "token_revoke":
+    case "flags_get":
+    case "flags_put":
+    case "overrides_get":
+    case "overrides_put":
+    case "namespace_list":
+    case "namespace_create":
+    case "namespace_get":
+    case "namespace_patch":
+    case "namespace_audit":
+    case "issue_list":
+    case "comment_edit":
+      return [];
+  }
+};
+// What the request is about, for targeting: the account, and the namespace and issue its route names. A
+// POST create names its issue through its Idempotency-Key, exactly as the create itself will.
+const contextOf = async (account: Account, r: Known, request: Request): Promise<F.Context> => {
+  const resource = need(r).resource;
+  const idempotency_key = option(request.headers.get("idempotency-key"));
+  const generated = r.t === "issue_post" && idempotency_key.t === "some" ? names.key(await generatedKey(account, r.namespace, idempotency_key.value)) : none;
+  switch (resource.t) {
+    case "account":
+      return { account, namespace: none, issue_key: none };
+    case "namespace":
+      return { account, namespace: some(resource.namespace), issue_key: generated };
+    case "issue":
+      return { account, namespace: some(resource.namespace), issue_key: some(resource.key) };
+  }
+};
+// Flags are decided once per request, here, from the two records as they were loaded. A record that could
+// not be loaded only removes its steps (core/flags.ts `decide`): the request is served either way.
+const flagged = async ({ records, context, used }: Readonly<{ records: Promise<FlagRecords>; context: Promise<F.Context>; used: readonly F.FlagName[] }>): Promise<Flagged> => {
+  const [held, about] = await Promise.all([records, context]);
+  const decisions = F.decideAll({ ruleset: held.ruleset.ruleset, overrides: held.account.overrides, context: about });
+  const ruleset = held.ruleset.loaded;
+  const overrides = held.account.loaded;
+  return {
+    decisions,
+    attrs: {
+      "flags.version": ruleset.t === "ruleset" ? ruleset.version : 0,
+      "flags.source": ruleset.t === "ruleset" ? ruleset.source : "defaults",
+      ...(ruleset.t === "defaults" ? { "flags.reason": ruleset.reason } : {}),
+      "overrides.source": overrides.t === "overrides" ? overrides.source : "defaults",
+      ...(overrides.t === "defaults" ? { "overrides.reason": overrides.reason } : {}),
+      ...Object.fromEntries(used.map((name) => [`flag.${name}`, decisions[name]] as const)),
+    },
+    touched: [...held.ruleset.touched, ...held.account.touched],
+  };
+};
+
+// ---- the operator's flag endpoints ---------------------------------------------------------------------
+//   GET /v1/flags                        the global ruleset, and the registry
+//   PUT /v1/flags                        replace it (If-Match: the version it replaces)
+//   GET /v1/accounts/{account}/flags     one account's overrides
+//   PUT /v1/accounts/{account}/flags     replace them (If-Match)
+// The account's config object is addressed as a mint addresses the account: ?jurisdiction=…&location_hint=…
+
+// Every flag write is conditional. If-Match is required and carries a version: "3", W/"3" or 3.
+const ifVersion = (request: Request): Result<number, Refusal> => {
+  const digits = strong(getOr(option(request.headers.get("if-match")), "").trim()).replaceAll('"', "").trim();
+  return getOr(
+    map(/^[0-9]{1,15}$/.test(digits) ? intOf(digits) : none, (version): Result<number, Refusal> => ok(version)),
+    err({ reason: "If-Match is not a version", message: 'this write needs an If-Match header carrying the version it replaces, such as "3": the ETag of a GET of the same path (0 when nothing was ever written)' }),
+  );
+};
+const flagsBody = fields({ flags: required(anything, "must be an object keyed by flag name") });
+const placeQuery = params({
+  jurisdiction: optional(oneOf(T.JURISDICTIONS), `must be one of ${T.JURISDICTIONS.join(", ")}`),
+  location_hint: optional(oneOf(T.LOCATIONS), `must be one of ${T.LOCATIONS.join(", ")}`),
+});
+const stale = (noun: string, touched: Touched): Answer => refuse({ status: 412, code: "precondition_failed", message: `If-Match is not the current version of ${noun}: read them again, then retry`, touched });
+// One line per flag write: which record, the version it left, and what became of it.
+const wrote = (record: "ruleset" | "overrides", version: number, outcome: string): void => annotate("flags.write", { "flags.record": record, "flags.version": version, outcome });
+const shownFlags = ({ version, flags, touched }: Readonly<{ version: number; flags: unknown; touched: Touched }>): Answer =>
+  jsonOk({ status: 200, body: { version, flags, registry: F.registryJson() }, headers: { etag: quoted(version) }, outcome: "ok", touched, attrs: { "flags.version": version } });
+
+const getFlags = async (ctx: Ctx, url: URL): Promise<Answer> => {
+  const bare = noQuery(url.searchParams);
+  const current = bare.t === "ok" ? await readRuleset(ctx) : { ruleset: none, touched: [] };
+  return bare.t === "err"
+    ? invalid(bare.error)
+    : match(current.ruleset, { none: () => unavailable(current.touched), some: (ruleset) => shownFlags({ version: ruleset.version, flags: F.knownRules(ruleset.flags), touched: current.touched }) });
+};
+
+const putFlags = async ({ ctx, request, url, now, sent }: Readonly<{ ctx: Ctx; request: Request; url: URL; now: number; sent: Sent }>): Promise<Answer> => {
+  const input = both(both(noQuery(url.searchParams), flagsBody(sent.json)), ifVersion(request));
+  const rules = input.t === "ok" ? F.rulesFrom(input.value[0][1].flags) : err<Refusal>({ reason: "", message: "" });
+  return input.t === "err"
+    ? invalid(input.error)
+    : rules.t === "err"
+      ? invalid(rules.error)
+      : (async (): Promise<Answer> => {
+          const { written, touched } = await writeRuleset({ ctx, if_version: input.value[1], flags: rules.value, change_id: crypto.randomUUID() });
+          wrote("ruleset", written.t === "written" ? written.ruleset.version : written.t === "unavailable" ? -1 : written.current.version, written.t);
+          switch (written.t) {
+            case "written":
+              noteRuleset(written.ruleset, now);
+              await forget(ctx, FLAGS_TAG);
+              return shownFlags({ version: written.ruleset.version, flags: F.knownRules(written.ruleset.flags), touched });
+            case "stale":
+              return stale("the flags", touched);
+            case "lost":
+              return refuse({ status: 409, code: "conflict", message: "another change to the flags was written at the same time and is the one that stands: read them again", touched });
+            case "unavailable":
+              return refuse({ status: 503, code: "unavailable", message: "fewer than two of the three flag replicas confirmed: whether the change was made is not known. Send the same request again", touched });
+          }
+        })();
+};
+
+type OverridesAsked = Readonly<{ ctx: Ctx; request: Request; url: URL; now: number; sent: Sent; account: string; write: boolean }>;
+const accountFlags = async ({ ctx, request, url, now, sent, account: raw, write }: OverridesAsked): Promise<Answer> => {
+  const query = placeQuery(url.searchParams);
+  // As when minting: an account name is given already in lower case.
+  const account = andThen(names.account(raw), (folded) => (folded === raw ? some(folded) : none));
+  const input = write ? both(flagsBody(sent.json), ifVersion(request)) : ok([{ flags: {} }, 0] as const);
+  const flags = input.t === "ok" && write ? F.overridesFrom(input.value[0].flags) : ok({});
+  return query.t === "err"
+    ? invalid(query.error)
+    : account.t === "none"
+      ? invalid({ reason: "account malformed", message: "the account in the path must be a lower-case name of 1 to 64 characters from a-z 0-9 . _ -" })
+      : input.t === "err"
+        ? invalid(input.error)
+        : flags.t === "err"
+          ? invalid(flags.error)
+          : (async (): Promise<Answer> => {
+              const where: T.Place = { jurisdiction: getOr(query.value.jurisdiction, ""), location_hint: getOr(query.value.location_hint, "") };
+              const config = stubOf({ namespace: ctx.exports.AccountConfigDO, place: where, name: names.accountName(account.value), bound_ms: P.LIMITS.rpc_config_ms });
+              const answer = await call("config.source", () => (write ? config.setFlagOverrides({ if_version: input.value[1], flags: flags.value }) : config.getFlagOverrides()), P.LIMITS.rpc_config_ms);
+              (write ? [getOr(map(answer, (a) => ({ version: a.overrides.version, outcome: a.outcome === "ok" ? "written" : "stale" })), { version: -1, outcome: "unavailable" })] : []).forEach((w) => wrote("overrides", w.version, w.outcome));
+              const changed = write && getOr(map(answer, (a) => a.outcome === "ok"), false);
+              map(changed ? answer : none, (a) => noteOverrides({ place: where, account: account.value, record: a.overrides, now }));
+              await (changed ? forget(ctx, overridesTag(account.value)) : Promise.resolve());
+              return match(answer, {
+                none: () => unavailable([]),
+                some: (a) => (a.outcome === "ok" ? shownFlags({ version: a.overrides.version, flags: F.overrideFlagsJson(F.knownOverrides(a.overrides.flags)), touched: a.touched }) : stale("this account's flags", a.touched)),
+              });
+            })();
+};
+
+const operate = ({ ctx, request, route: r, now, sent }: Readonly<{ ctx: Ctx; request: Request; route: OperatorRoute; now: number; sent: Sent }>): Promise<Answer> => {
+  const url = new URL(request.url);
+  switch (r.t) {
+    case "flags_get":
+      return getFlags(ctx, url);
+    case "flags_put":
+      return putFlags({ ctx, request, url, now, sent });
+    case "overrides_get":
+      return accountFlags({ ctx, request, url, now, sent, account: r.account, write: false });
+    case "overrides_put":
+      return accountFlags({ ctx, request, url, now, sent, account: r.account, write: true });
+  }
+};
 
 // ---- what a request may carry besides its fields --------------------------------------------------------
 // A header an endpoint has no use for is refused by name, like an unknown field: a client that sends one
@@ -921,7 +1109,13 @@ const refusedHeaders = (r: Known): readonly string[] => {
       return ["If-None-Match"];
     case "token_mint":
     case "token_revoke":
+    case "flags_get":
+    case "overrides_get":
       return ["If-Match", "If-None-Match", "Idempotency-Key"];
+    // A flag write is conditional on the version it replaces, and that is also what makes it safe to retry.
+    case "flags_put":
+    case "overrides_put":
+      return ["If-None-Match", "Idempotency-Key"];
     case "comment_add":
       return ["If-Match", "If-None-Match"];
     case "comment_edit":
@@ -969,20 +1163,29 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
   const principal = authn.principal;
   switch (principal.t) {
     case "magic":
-      // An operator token mints. It has no account, so it does nothing else.
+      // An operator token mints, and reads and writes feature flags. It has no account, so it does nothing else.
       return r.t === "token_mint"
         ? { answer: await admitted(request, r, (sent) => mintToken({ env, request, principal, now, sent })), attrs: base }
-        : { answer: insufficient("an operator token only mints tokens"), attrs: base };
+        : isOperatorRoute(r)
+          ? { answer: await admitted(request, r, (sent) => operate({ ctx, request, route: r, now, sent })), attrs: { ...base, ...(r.t === "flags_get" || r.t === "flags_put" ? {} : { account: r.account.slice(0, names.MAX_ACCOUNT).replaceAll(/[^A-Za-z0-9._-]/g, "?") }) } }
+          : { answer: insufficient("an operator token only mints tokens and sets feature flags"), attrs: base };
     case "token": {
       const attrs: Attrs = { ...base, account: principal.account, jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint, "token.id": principal.claims.token_id, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
-      const c: Omit<Call, "sent"> = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), touched: authn.touched };
+      const flags = flagged({ records: principal.flags, context: contextOf(principal.account, r, request), used: flagsUsed(r) });
+      const c: Omit<Call, "sent"> = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), touched: authn.touched, flags };
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace.
-      return r.t === "token_mint"
-        ? { answer: await admitted(request, r, (sent) => mintToken({ env, request, principal, now, sent })), attrs }
-        : !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
-          ? { answer: insufficient("the token does not allow this"), attrs }
-          : { answer: withAuth(await admitted(request, r, (sent) => serve({ ...c, sent }, r)), c.touched), attrs };
+      const answer = r.t === "token_mint"
+        ? await admitted(request, r, (sent) => mintToken({ env, request, principal, now, sent }))
+        : isOperatorRoute(r)
+          ? insufficient("the token does not allow this") // operator only; said as for any other endpoint a token cannot use
+          : !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
+            ? insufficient("the token does not allow this")
+            : withAuth(await admitted(request, r, (sent) => serve({ ...c, sent }, r)), c.touched);
+      // What the flag records were and where they came from goes on every request's wide event; what
+      // reading them touched (a cache miss, never a direct call) goes with the request's other touches.
+      const said = await flags;
+      return { answer: r.t === "token_mint" || isOperatorRoute(r) ? answer : { ...answer, touched: [...answer.touched, ...said.touched] }, attrs: { ...attrs, ...said.attrs } };
     }
   }
 };

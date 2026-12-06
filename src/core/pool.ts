@@ -37,6 +37,14 @@ export const LIMITS = {
   rpc_shard_read_ms: 3_000,
   rpc_config_ms: 5_000,
   rpc_stream_ms: 5_000,
+  // Feature flags (core/flags.ts, docs/flags.md). A request waits this long for a flag record and then goes
+  // on without it (a stale copy, or the defaults); the read itself carries on behind the answer, for at most
+  // rpc_flags_fill_ms, and fills the isolate's copy for the next request.
+  rpc_flags_ms: 50,
+  rpc_flags_fill_ms: 1_000,
+  // One flag replica's read or store. Three are asked at once, so this is also how long the ruleset's
+  // entrypoint can take behind the cache.
+  rpc_flag_replica_ms: 300,
   // Patch replay memory: a patch's key is remembered for this long, and at most this many keys per entity.
   op_memory_ms: 86_400_000,
   op_log: 1024,

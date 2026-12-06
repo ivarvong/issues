@@ -290,7 +290,7 @@ Listing an account's tokens. That needs a `TokenDO` per token and an index, writ
 
 ## Durable Object interfaces
 
-There are four classes. All calls between Workers and Durable Objects are RPC methods, and every method returns an `outcome` from a fixed set plus the list of objects it touched.
+There are five classes: the four below, and `FlagReplicaDO`, which holds a replica of the global feature-flag ruleset and is described in [docs/flags.md](docs/flags.md). All calls between Workers and Durable Objects are RPC methods, and every method returns an `outcome` from a fixed set plus the list of objects it touched.
 
 ```ts
 type Outcome =
@@ -432,6 +432,8 @@ interface PoolRecord {
 ```
 
 `pool` is the shard name without its `#{n}` suffix. A pool with no stored record has version 0 and shards 0 and 1, both listable and writable.
+
+It also holds the account's feature-flag overrides: `getFlagOverrides()` and `setFlagOverrides({ if_version, flags })`, a whole-document replace on the version read ([docs/flags.md](docs/flags.md)).
 
 ## HTTP API
 
@@ -702,18 +704,26 @@ This table is the contract. An operation may make Durable Object calls only as l
 | Archive a namespace | 0 | 1 | 1 `put` | 0 |
 | List namespaces, fan-out | 0 | 0 | `k` reads | 0 |
 | Config read, cache miss | 0 | 0 or 1 | 0 | 0 or 1 |
+| Flag overrides read, cache miss | 0 | 0 | 0 | 1 |
+| Flag ruleset read, cache miss | 0 | 0 | 0 | 0, and 3 `FlagReplicaDO` reads plus at most 3 repair stores |
 | Pool growth | 0 | 0 | `2k` `setPool` calls | 2 writes |
+| Read the global flags (operator) | 0 | 0 | 0 | 0, and 3 `FlagReplicaDO` reads |
+| Replace the global flags (operator) | 0 | 0 | 0 | 0, and 6 `FlagReplicaDO` reads plus 3 stores |
+| Read or replace an account's flag overrides (operator) | 0 | 0 | 0 | 1 |
 
 ### Cached reads are not touches
 
 Reads through `ConfigEntry` that are served from cache count as zero. A miss is one call to `NamespaceDO` or `AccountConfigDO`, bounded by the cache lifetime per key per data center.
+
+Every authenticated request also reads two feature-flag records ([docs/flags.md](docs/flags.md)): the global ruleset and its account's overrides. Both are config reads through the cache, exactly like revocations: an isolate keeps each for `MEMO_MS`, the cache behind it for `CACHE_FLAGS` and `CACHE_OVERRIDES`, and only a miss reaches an object. A miss on the overrides is one call to `AccountConfigDO`; a miss on the ruleset is three calls at once, one to each `FlagReplicaDO` (`flags-0`, `flags-1`, `flags-2`). A flag replica reports itself as class `config` in `touched`, so `touch.config` counts it when it is called directly, which only the operator's flag endpoints do. No request path calls a flag replica or reads overrides directly, and no Durable Object evaluates a flag: the gateway decides once per request and passes plain decisions down. In vitest (no Workers Cache) these reads show as `via: "cache_miss"`, as revocations do.
 
 ### Rate bounds
 
 - **`IssueDO`:** the operation rate on that one issue.
 - **Shard writes:** new rows at `(creates + re-homes) / k`, plus edits and coalesced comment bumps for the rows homed there. Bounded by the write budget and the row cap.
 - **Shard reads:** `k` per fan-out, with at most one fan-out in flight per cache key per data center.
-- **`AccountConfigDO`:** one read per cache lifetime per key per data center, and `2 * log2(k)` writes over a pool's life.
+- **`AccountConfigDO`:** one read per cache lifetime per key per data center, and `2 * log2(k)` writes over a pool's life. Its keys are the pool, the revocation record and the flag overrides.
+- **`FlagReplicaDO`:** each of the three is read once per cache lifetime of the ruleset per data center, whatever the request rate, and written only by an operator's change or a read repair.
 
 ### Enforcement
 
@@ -733,7 +743,7 @@ Use Workers Observability only. Tracing is automatic for RPC calls into Durable 
 
 | Attribute | Values |
 | --- | --- |
-| `op` | `issue.create`, `issue.get`, `issue.patch`, `comment.add`, `comment.edit`, `comment.remove`, `issue.list`, `namespace.create`, `namespace.get`, `namespace.patch`, `namespace.list`, `token.mint`, `token.revoke` |
+| `op` | `issue.create`, `issue.get`, `issue.patch`, `comment.add`, `comment.edit`, `comment.remove`, `issue.list`, `namespace.create`, `namespace.get`, `namespace.patch`, `namespace.list`, `token.mint`, `token.revoke`, `flags.get`, `flags.put`, `overrides.get`, `overrides.put` |
 | `account`, `namespace` | Account ID and normalized namespace |
 | `outcome` | The `Outcome` value, or the HTTP status for errors with none |
 | `touch.issue`, `touch.namespace`, `touch.shard`, `touch.config` | Counts from the merged `touched` list |
@@ -743,6 +753,9 @@ Use Workers Observability only. Tracing is automatic for RPC calls into Durable 
 | `pool.k`, `pool.version` | From the pool record used |
 | `cache.status` | `Cf-Cache-Status` of the cached entrypoint's response, on lists |
 | `token.token_id` | Token ID. Never log the token |
+| `flags.version`, `flags.source`, `flags.reason` | The global flag ruleset this request was decided with: its version (0: none), where it came from (`fresh`, `cache`, `stale`, `defaults`) and, for `defaults`, why (`never_written`, `timeout`, `error`, `undecodable`) |
+| `overrides.source`, `overrides.reason` | The same for the account's flag overrides |
+| `flag.hedge_entity_reads`, `flag.index_await_put` | What each flag was decided to be, on the requests that act on it |
 
 ### Attributes elsewhere
 
@@ -788,9 +801,10 @@ src/
     entity.ts           transitions for IssueDO and NamespaceDO, index sync, re-homing
     shard.ts            transitions for IndexShard over an abstract row store
     pool.ts             limits, default record, placement, growth and seal steps
+    flags.ts            feature flags: registry, records, evaluation, the replica store rule (docs/flags.md)
     merge.ts            top-k merge, dedupe, cursor, fetch size, ETag
   do/
-    issue.ts  namespace.ts  shard.ts  account-config.ts
+    issue.ts  namespace.ts  shard.ts  account-config.ts  flag-replica.ts
   entry/
     gateway.ts  list.ts  config.ts  canary.ts
   telemetry.ts

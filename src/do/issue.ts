@@ -9,7 +9,7 @@ import type { Option } from "../core/option.ts";
 import { andThen, getOr, last, map, match, none, nullable } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { CommentReply, CommentsReply, EntityReply, Kind } from "./entity.ts";
-import { EntityDO } from "./entity.ts";
+import { EntityDO, awaitIndexOf } from "./entity.ts";
 import { placeOf, spaceOf } from "../rpc.ts";
 import { one } from "./sql.ts";
 
@@ -118,8 +118,9 @@ export type CreateIssue = Readonly<{
   assignee: Option<string>;
   shards: readonly string[];
   archived: boolean; // the namespace takes no new writes; a replay is still answered
+  await_index: boolean; // wait for the index put before answering (see `awaitIndexOf`: absent means true)
 }>;
-export type PatchIssue = Readonly<{ op: string; hash: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[]; archived: boolean }>;
+export type PatchIssue = Readonly<{ op: string; hash: string; if_revision: Option<number>; change: E.IssueChange; shards: readonly string[]; archived: boolean; await_index: boolean }>;
 
 export class IssueDO extends EntityDO {
   protected kind(): Kind {
@@ -148,11 +149,11 @@ export class IssueDO extends EntityDO {
       identity,
       data: { t: "issue", title: i.title, body: i.body, state: "open", labels: i.labels, assignee: i.assignee, comment_count: 0, next_comment_seq: 1 },
       shards: i.shards,
-    });
+    }, awaitIndexOf(i));
   }
 
   get(): Promise<EntityReply> {
-    return this.request({ t: "get" });
+    return this.request({ t: "get" }, true);
   }
 
   patch(i: PatchIssue): Promise<EntityReply> {
@@ -160,20 +161,20 @@ export class IssueDO extends EntityDO {
     const refusal = this.gate(seen, i.archived);
     return refusal.t === "some"
       ? Promise.resolve(this.refused(refusal.value))
-      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: i.change, shards: i.shards });
+      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: i.change, shards: i.shards }, awaitIndexOf(i));
   }
 
-  addComment(i: Readonly<{ op: string; hash: string; author: string; body: string; archived: boolean }>): Promise<CommentReply> {
+  addComment(i: Readonly<{ op: string; hash: string; author: string; body: string; archived: boolean; await_index: boolean }>): Promise<CommentReply> {
     const replay = this.exists() ? one({ sql: this.ctx.storage.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE op = ?", bindings: [i.op] }) : none;
-    return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, i.archived);
+    return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, { archived: i.archived, await_index: awaitIndexOf(i) });
   }
 
   editComment(i: Readonly<{ op: string; seq: number; body: string; archived: boolean }>): Promise<CommentReply> {
-    return this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) }, i.archived);
+    return this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) }, { archived: i.archived, await_index: true });
   }
 
-  removeComment(i: Readonly<{ op: string; seq: number; archived: boolean }>): Promise<CommentReply> {
-    return this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, i.archived);
+  removeComment(i: Readonly<{ op: string; seq: number; archived: boolean; await_index: boolean }>): Promise<CommentReply> {
+    return this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, { archived: i.archived, await_index: awaitIndexOf(i) });
   }
 
   // One page: at most `limit` comments and at most LIMITS.comment_page_bytes of body text, and never fewer

@@ -4,7 +4,7 @@
 import { expect, test } from "vitest";
 import { getOr, map, none } from "../../src/core/option.ts";
 import type { Touched } from "../../src/core/types.ts";
-import { call, get, header, idem, send, world } from "../support/client.ts";
+import { call, get, header, idem, mint, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -127,4 +127,18 @@ test("no issue path calls a namespace or config object, whatever the outcome", a
   expect(answers.map((a) => a.status)).toEqual([201, 200, 409, 412, 404, 201, 404, 200, 200, 404]);
   expect(answers.map((a) => [direct(a).namespace, direct(a).config])).toEqual(answers.map(() => [0, 0]));
   expect(answers.map((a) => direct(a).issue)).toEqual([1, 1, 1, 1, 1, 1, 1, 1, 0, 0]);
+});
+
+test("feature flags: a request reads the flag records through the cache, never directly; only the operator's endpoints call the objects", async () => {
+  // A new account's first request: its revocations and its flag overrides are read, each a cache miss here.
+  const token = await mint("ledger-flags");
+  const first = await get(token, "/v1/namespaces/absent");
+  const config = getOr(map(first.touched, (ts) => ts.filter((t) => t.cls === "config")), []);
+  expect([first.status, direct(first).config, config.length >= 1, config.every((t) => t.via === "cache_miss")]).toEqual([404, 0, true, true]);
+  // The operator reads the three replicas of the ruleset, and one account's config object.
+  const ruleset = await get(TEST_MAGIC_TOKEN, "/v1/flags");
+  const replicas = getOr(map(ruleset.touched, (ts) => ts.filter((t) => t.via === "direct").map((t) => t.name).toSorted()), []);
+  expect([ruleset.status, replicas, direct(ruleset)]).toEqual([200, ["flags-0", "flags-1", "flags-2"], { issue: 0, namespace: 0, shard: 0, config: 3 }]);
+  const account = await get(TEST_MAGIC_TOKEN, "/v1/accounts/ledger-flags/flags");
+  expect([account.status, direct(account)]).toEqual([200, { issue: 0, namespace: 0, shard: 0, config: 1 }]);
 });

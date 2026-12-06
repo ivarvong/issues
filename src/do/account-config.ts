@@ -1,10 +1,12 @@
-// AccountConfigDO: the control plane for one account. Pool records and the revocation record.
+// AccountConfigDO: the control plane for one account. Pool records, the revocation record and the account's
+// feature-flag overrides (core/flags.ts).
 // Request paths never call it directly: they read it through ConfigEntry's cache, with defaults.
 // A thin shell over core/pool.ts. Every method is idempotent and marked retryable.
 import { DurableObject } from "cloudflare:workers";
 import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
-import { array, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts";
+import { array, canonical, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts";
+import * as F from "../core/flags.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, map, none, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
@@ -18,6 +20,9 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL)",
+  // Added after epoch 8 began, without a new epoch: an object written before it simply has no such table
+  // (read as no overrides), and gets it with its next write, like every table here.
+  "CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL)",
 ];
 // The revocation record is bounded (LIMITS.max_revoked). At the bound, a single-token revocation is refused
 // and the caller revokes by time instead. A revocation is never silently left out of the record.
@@ -42,6 +47,12 @@ export type RevocationsReply = Readonly<{ outcome: Outcome; full: boolean; revok
 // token: that token and every token minted from it; `expires_at` (seconds) is when the entry may be dropped.
 // before: ms. Every token whose root was issued before it. The mark only ever moves forward.
 export type Revoke = Readonly<{ t: "token"; token_id: string; expires_at: number }> | Readonly<{ t: "before"; before: number }>;
+
+// `outcome`: ok, or precondition_failed when `if_version` is not the version held. Either way `overrides` is
+// what the object holds now.
+export type OverridesReply = Readonly<{ outcome: Outcome; overrides: F.Overrides; touched: Touched }>;
+const overridesRow: Decoder<F.Overrides> = object({ version: int, flags: jsonOf(F.overrideFlagsOf) });
+const sameFlags = (a: F.Overrides["flags"], b: F.Overrides["flags"]): boolean => canonical(F.overrideFlagsJson(a)) === canonical(F.overrideFlagsJson(b));
 
 type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;
 
@@ -153,9 +164,36 @@ export class AccountConfigDO extends DurableObject {
     return { ...this.getRevocations(), full };
   }
 
+  private overrides(): F.Overrides {
+    const sql = this.ctx.storage.sql;
+    return getOr(hasTable(sql, "flag_overrides") ? one({ sql, decoder: overridesRow, query: "SELECT version, flags FROM flag_overrides", bindings: [] }) : none, F.NO_OVERRIDES);
+  }
+
+  getFlagOverrides(): OverridesReply {
+    return { outcome: "ok", overrides: this.overrides(), touched: [this.self()] };
+  }
+
+  // A whole-document replace, applied only on top of the version the caller read. The same write sent again
+  // finds its own document already current and is answered ok, so a retry is exact.
+  setFlagOverrides(i: Readonly<{ if_version: number; flags: F.Overrides["flags"] }>): OverridesReply {
+    const sql = this.ctx.storage.sql;
+    const done = this.ctx.storage.transactionSync(() => {
+      const held = this.overrides();
+      const found = F.precondition({ if_version: i.if_version, held_version: held.version, same: sameFlags(held.flags, i.flags) });
+      (found === "apply" ? [{ version: held.version + 1, flags: i.flags }] : []).forEach((next) => {
+        DDL.forEach((ddl) => sql.exec(ddl));
+        sql.exec("INSERT OR REPLACE INTO flag_overrides (one, version, flags) VALUES (1, ?, ?)", next.version, JSON.stringify(F.overrideFlagsJson(next.flags)));
+      });
+      return found;
+    });
+    const overrides = this.overrides();
+    annotate("config.transition", { method: "setFlagOverrides", jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome: done, "overrides.version": overrides.version });
+    return { outcome: done === "stale" ? "precondition_failed" : "ok", overrides, touched: [this.self()] };
+  }
+
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.
   static {
     const p = this.prototype;
-    retryable(p.getPool, p.grow, p.seal, p.getRevocations, p.revoke);
+    retryable(p.getPool, p.grow, p.seal, p.getRevocations, p.revoke, p.getFlagOverrides, p.setFlagOverrides);
   }
 }

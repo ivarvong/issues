@@ -113,18 +113,18 @@ export class NamespaceDO extends EntityDO {
       identity,
       data: { t: "namespace", archived: false, place: i.place },
       shards: i.shards,
-    });
+    }, true);
   }
 
   get(): Promise<EntityReply> {
-    return this.request({ t: "get" });
+    return this.request({ t: "get" }, true);
   }
 
   patch(i: PatchNamespace): Promise<EntityReply> {
     const seen = this.seen(i.op, i.hash);
     return seen === "different"
       ? Promise.resolve(this.refused("key_reused"))
-      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: { t: "namespace", archived: i.archived }, shards: i.shards });
+      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: { t: "namespace", archived: i.archived }, shards: i.shards }, true);
   }
 
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.

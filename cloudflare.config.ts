@@ -1,6 +1,6 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
 
-// One Worker: an uncached gateway, two cached entrypoints, four SQLite Durable Object classes.
+// One Worker: an uncached gateway, two cached entrypoints, five SQLite Durable Object classes.
 // Deploy with `cf deploy` (never wrangler). Secrets: TOKEN_KEY_k1, MAGIC_TOKEN_HASHES (see .env.example).
 // A setting from the environment of `cf deploy`; empty when it is not set.
 const setting = (name: string): string => [process.env[name]].join("");
@@ -19,6 +19,10 @@ export default defineConfig({
       CACHE_NAMESPACE: bindings.text(setting("CACHE_NAMESPACE")),
       CACHE_REVOCATIONS: bindings.text(setting("CACHE_REVOCATIONS")),
       CACHE_LIST: bindings.text(setting("CACHE_LIST")),
+      CACHE_FLAGS: bindings.text(setting("CACHE_FLAGS")),
+      CACHE_OVERRIDES: bindings.text(setting("CACHE_OVERRIDES")),
+      // Measurement only (src/settings.ts): replica indices whose reads never answer, e.g. FLAGS_STALL=0,2.
+      FLAGS_STALL: bindings.text(setting("FLAGS_STALL")),
       MEMO_MS: bindings.text(setting("MEMO_MS")),
       CACHE_FORGET: bindings.text(setting("CACHE_FORGET")),
       // Stream issues_events -> sink issues_events_sink -> Basin table issues.events in R2 bucket issues-events.
@@ -37,6 +41,8 @@ export default defineConfig({
       NamespaceDO: exports.durableObject({ storage: "sqlite" }),
       IndexShard: exports.durableObject({ storage: "sqlite" }),
       AccountConfigDO: exports.durableObject({ storage: "sqlite" }),
+      // Three objects, flags-0 to flags-2: the replicas of the global feature-flag ruleset (docs/flags.md).
+      FlagReplicaDO: exports.durableObject({ storage: "sqlite" }),
     },
     triggers: [triggers.scheduled({ schedule: "* * * * *" })],
   },

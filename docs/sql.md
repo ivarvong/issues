@@ -69,7 +69,18 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL);
 ```
+
+`flag_overrides` was added inside epoch 8, without a new epoch (2026-12-06): no existing statement changed, an object written before it has no such table and is read as holding no overrides, and the table appears with the object's next write. `schema.lock` was re-recorded with `node bin/schema.ts --write`.
+
+### Flag replica (`src/do/flag-replica.ts`)
+
+```sql
+CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, change_id TEXT NOT NULL, flags TEXT NOT NULL);
+```
+
+Three objects (`flags-0`, `flags-1`, `flags-2`) each hold this one row: see [flags.md](flags.md). Their names carry no epoch.
 
 An issue or namespace object creates its whole schema once, in the transaction that creates the entity. A shard creates its schema on its first write. A read of a name that was never written creates nothing.
 
@@ -120,6 +131,16 @@ An issue or namespace object creates its whole schema once, in the transaction t
 | Pool change | `INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)` | 1 row |
 | Revocations read | `SELECT revoked_before FROM revocation`, `SELECT token_id FROM revoked WHERE expires_at > ?` | at most 1,000 rows |
 | Revoke | `DELETE FROM revoked WHERE expires_at <= ?`, `SELECT count(*) AS n FROM revoked WHERE token_id != ?`, then `INSERT OR REPLACE INTO revoked ...` or the `revocation` upsert | at most 1,000 rows read |
+
+| Flag overrides read | `SELECT version, flags FROM flag_overrides` | 1 row, at most 16 KiB |
+| Flag overrides replace | the read above, then `INSERT OR REPLACE INTO flag_overrides (one, version, flags) VALUES (1, ?, ?)` | 1 row, in one transaction |
+
+### Flag replica
+
+| When | Query | How it is answered |
+|---|---|---|
+| Read | `SELECT version, change_id, flags FROM ruleset` | 1 row, at most 256 KiB |
+| Store | the read above, then `INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES (1, ?, ?, ?)` when the offer is greater | 1 row, in one transaction |
 
 ## Audit of 2026-12-05
 

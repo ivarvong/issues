@@ -8,7 +8,8 @@ import { andThen, getOr, option } from "../src/core/option.ts";
 
 const minutes = Number(getOr(option(process.argv[2]), "60"));
 const to = Date.now();
-const SITES = ["entity", "config", "config.source", "config.ask", "config.purge", "shard.put", "shard.read", "shard.pool", "list", "stream.send"];
+// `flags` and `overrides` record the whole read (bound rpc_flags_fill_ms): a request waits rpc_flags_ms of it at most.
+const SITES = ["entity", "config", "config.source", "config.ask", "config.purge", "shard.put", "shard.read", "shard.pool", "list", "stream.send", "flags", "overrides", "flags.replica.0", "flags.replica.1", "flags.replica.2", "flags.store"];
 const OPERATORS = ["count", "median", "p99", "p999", "max"];
 const result = object({ calculations: array(object({ alias: str, aggregates: array(object({ value: num })) })) });
 const row = (site: string): string => {

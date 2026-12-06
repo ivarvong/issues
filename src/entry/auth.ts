@@ -8,7 +8,8 @@ import type { Option } from "../core/option.ts";
 import { andThen, getOr, map, match, none, some } from "../core/option.ts";
 import * as T from "../core/token.ts";
 import type { Touched } from "../core/types.ts";
-import { readRevocations } from "./config.ts";
+import type { LoadedAccount, LoadedRuleset } from "./config.ts";
+import { loadOverrides, loadRuleset, readRevocations } from "./config.ts";
 
 const text = new TextEncoder();
 
@@ -45,7 +46,10 @@ const isMagic = (env: Cloudflare.Env, hash: string): boolean =>
     .map((h) => h.length === hash.length && crypto.subtle.timingSafeEqual(text.encode(h), text.encode(hash)))
     .some((hit) => hit);
 
-export type Principal = Readonly<{ t: "magic" }> | Readonly<{ t: "token"; claims: T.Claims; account: names.Account }>;
+// The two feature-flag records for a token's account, loaded while its revocations are read. The promise
+// always resolves, within LIMITS.rpc_flags_ms: a record that could not be read is a value, never a failure.
+export type FlagRecords = Readonly<{ ruleset: LoadedRuleset; account: LoadedAccount }>;
+export type Principal = Readonly<{ t: "magic" }> | Readonly<{ t: "token"; claims: T.Claims; account: names.Account; flags: Promise<FlagRecords> }>;
 export type Authn =
   | Readonly<{ t: "ok"; principal: Principal; touched: Touched }>
   | Readonly<{ t: "denied"; status: 401 | 503; code: string; touched: Touched }>;
@@ -71,11 +75,18 @@ export const authenticate = async ({ ctx, env, header, now }: Readonly<{ ctx: Ex
   const magic = token.t === "some" && isMagic(env, hash);
   const claims = token.t === "some" && !magic ? await claimsOf({ env, token: token.value, hash, now }) : none;
   const account = andThen(claims, (c) => names.account(c.account));
-  const revocations = account.t === "some" ? await readRevocations({ ctx, place: getOr(map(claims, (c): T.Place => ({ jurisdiction: c.jurisdiction, location_hint: c.location_hint })), T.ANYWHERE), account: account.value, now }) : none;
+  const home = getOr(map(claims, (c): T.Place => ({ jurisdiction: c.jurisdiction, location_hint: c.location_hint })), T.ANYWHERE);
+  // The token's MAC is good, so its account is known: the flag records are asked for now, alongside the
+  // revocations, and awaited only where a flag is used.
+  const flags = map(account, async (a): Promise<FlagRecords> => {
+    const [ruleset, overrides] = await Promise.all([loadRuleset(ctx, now), loadOverrides({ ctx, place: home, account: a, now })]);
+    return { ruleset, account: overrides };
+  });
+  const revocations = account.t === "some" ? await readRevocations({ ctx, place: home, account: account.value, now }) : none;
   const denied = (status: 401 | 503, code: string): Authn => ({ t: "denied", status, code, touched: [] });
   return magic
     ? { t: "ok", principal: { t: "magic" }, touched: [] }
-    : claims.t === "none" || account.t === "none"
+    : claims.t === "none" || account.t === "none" || flags.t === "none"
       ? denied(401, "invalid_token")
       : match(revocations, {
           // Unreadable and no copy under an hour old: fail closed.
@@ -83,7 +94,7 @@ export const authenticate = async ({ ctx, env, header, now }: Readonly<{ ctx: Ex
           some: (r): Authn => {
             switch (T.validity(claims.value, now, r.value)) {
               case "valid":
-                return { t: "ok", principal: { t: "token", claims: claims.value, account: account.value }, touched: r.touched };
+                return { t: "ok", principal: { t: "token", claims: claims.value, account: account.value, flags: flags.value }, touched: r.touched };
               case "expired":
                 return denied(401, "token_expired");
               case "revoked":

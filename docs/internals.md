@@ -22,6 +22,8 @@ A few rules hold the design together:
 - **The state machines are plain functions** ([`src/core/`](../src/core)), checked by a model checker that explores interleavings and lost messages ([`test/checker/`](../test/checker)), with mutation tests that prove the checker catches each broken rule.
 - **Requests are decoded against one declared contract** ([`src/entry/check.ts`](../src/entry/check.ts)): what is not declared is refused.
 
+Behaviour that is being rolled out, or that an operator may need to switch off, sits behind a feature flag: see [flags.md](flags.md).
+
 The full design is in [`spec.md`](../spec.md). The build log, with every production measurement and every mistake, is in [`notebook/`](../notebook/).
 
 ## Data location
@@ -38,7 +40,7 @@ The local runtime does not implement jurisdictions, so they are checked in produ
 
 ## Fault injection
 
-Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`. In production the door does nothing. [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).
+Every call that leaves an object goes through one door, `door.pass` in [`src/rpc.ts`](../src/rpc.ts), named by what it is: `shard.put`, `shard.read`, `entity`, `config`, `stream.send`, and for feature flags `flags`, `overrides`, `flags.replica.0` to `flags.replica.2` and `flags.store`. In production the door does nothing. [`test/faults/`](../test/faults) replaces it with a vitest spy and runs each scenario three ways: with no fault (the positive control), with one named call failing (the degraded answer the design promises, and nothing worse), and after the fault clears (the system heals without help).
 
 A fault is either **dropped** (the call is never sent) or **reply lost** (the call runs and its answer is lost). They are different failures, and the second is the one that makes idempotency necessary.
 
@@ -52,6 +54,9 @@ A fault is either **dropped** (the call is never sent) or **reply lost** (the ca
 | A shard unreadable | The list is `503`, never partial | The next list is complete |
 | Config unreadable | An unknown namespace takes no writes; an unknown account's token is refused | Both work when config returns |
 | Event stream down | Writes are unaffected | |
+| One flag replica failing or stalling | Requests are served; the ruleset comes from the other two | The replica is repaired by the next read behind the cache |
+| All three flag replicas failing | Requests are served: by the isolate's last copy of the ruleset, or by the defaults in an isolate that never held one | The next read behind the cache |
+| A flag record's read never answers | The request waits 50 ms for it and goes on without | The read finishes behind the answer and fills the isolate's copy |
 
 The state machines themselves are checked separately by the model checker, where the retry timer is the only thing allowed to move the world to convergence, and a mutation that never arms it is caught.
 
@@ -125,6 +130,8 @@ Every trouble path has a line, so a wrong answer can be traced to its cause:
 | `idempotency.replay` | a write was answered as a replay, or refused as a re-used key |
 | `storage.undecodable` | a stored row did not decode: table and count |
 | `stream.send` | the event stream did not take a row |
+| `flags.replicas` | one per read of the flag ruleset behind the cache: each replica's time, outcome and version, and the version chosen |
+| `flags.write` | an operator's flag write: which record, the version it left, the outcome |
 
 Every span carries the code version that ran it. Storage is documented in [sql.md](sql.md).
 

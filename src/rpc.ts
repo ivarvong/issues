@@ -33,7 +33,10 @@ export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T
 // Every call that leaves an object goes through `door.pass`, named by what it is. In production the door
 // does nothing. Tests replace `door.pass` (vi.spyOn) to make a named call fail, lose its answer, or stall:
 // that is how every trouble branch gets a positive and a negative control.
-export type Site = "shard.put" | "shard.read" | "shard.pool" | "entity" | "config" | "config.source" | "config.ask" | "config.purge" | "stream.send" | "list";
+// `flags`, `overrides`: the gateway's read of a flag record through the cache. `flags.replica.N`: a read of
+// one replica of the global ruleset. `flags.store`: a store to a replica.
+export type ReplicaSite = "flags.replica.0" | "flags.replica.1" | "flags.replica.2";
+export type Site = "shard.put" | "shard.read" | "shard.pool" | "entity" | "config" | "config.source" | "config.ask" | "config.purge" | "stream.send" | "list" | "flags" | "overrides" | ReplicaSite | "flags.store";
 export const door = { pass: <T>(_site: Site, work: () => Promise<T>): Promise<T> => work() };
 // A named call with its bound. `work` is started inside the door, so a fault can stop it from being sent.
 // A call that is not answered is always reported: which call, whether it failed or outlived its bound, how
@@ -41,7 +44,9 @@ export const door = { pass: <T>(_site: Site, work: () => Promise<T>): Promise<T>
 // retryable and whether the object is overloaded). No message text: it is free text.
 type Ran<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "threw"; name: string; retryable: boolean; overloaded: boolean }>;
 const flag = (e: unknown, k: string): boolean => e instanceof Error && Reflect.get(e, k) === true;
-export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Option<T>> => {
+// What became of a call, for a caller that reports on each one (the flag replicas).
+export type Asked<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "timeout" }> | Readonly<{ t: "error" }>;
+export const ask = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Asked<T>> => {
   const started = Date.now();
   const ran = await bounded(
     door.pass(site, () => Promise.resolve().then(work)).then(
@@ -51,7 +56,7 @@ export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number
     ms,
   );
   const took_ms = Date.now() - started;
-  const answer: Option<T> = ran.t === "some" && ran.value.t === "answered" ? some(ran.value.value) : none;
+  const answer: Asked<T> = ran.t === "none" ? { t: "timeout" } : ran.value.t === "answered" ? { t: "answered", value: ran.value.value } : { t: "error" };
   // How long every call took, answered or not, on the span it was made from: `rpc.<site>.ms` (the last such
   // call of the invocation). Bounds are set from these: a bound belongs near the call's own p99.9 to p99.99.
   mark({ [`rpc.${site}.ms`]: took_ms, [`rpc.${site}.bound_ms`]: ms });
@@ -59,6 +64,10 @@ export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number
     (trouble) => annotate("rpc.unanswered", { site, bound_ms: ms, took_ms, ...trouble }),
   );
   return answer;
+};
+export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Option<T>> => {
+  const asked = await ask(site, work, ms);
+  return asked.t === "answered" ? some(asked.value) : none;
 };
 
 // A call that is slow to answer is sent once more, and whichever answers first is the answer. Safe only

@@ -11,6 +11,11 @@ type IssueRef = Readonly<{ namespace: Namespace; key: Key; display_key: string }
 export type Route =
   | Readonly<{ t: "token_mint" }>
   | Readonly<{ t: "token_revoke" }>
+  // The operator's flag endpoints (docs/flags.md). `account` is as typed: the handler validates it.
+  | Readonly<{ t: "flags_get" }>
+  | Readonly<{ t: "flags_put" }>
+  | Readonly<{ t: "overrides_get"; account: string }>
+  | Readonly<{ t: "overrides_put"; account: string }>
   | Readonly<{ t: "namespace_list" }>
   | Readonly<{ t: "namespace_create"; namespace: Namespace; display_name: string }>
   | Readonly<{ t: "namespace_get"; namespace: Namespace }>
@@ -45,6 +50,10 @@ const ISSUE = "/v1/namespaces/:namespace/issues/:key";
 const table: readonly Readonly<{ method: string; pattern: string; make: (vars: Vars) => Option<Route> }>[] = [
   { method: "POST", pattern: "/v1/tokens", make: () => some({ t: "token_mint" }) },
   { method: "POST", pattern: "/v1/tokens/revoke", make: () => some({ t: "token_revoke" }) },
+  { method: "GET", pattern: "/v1/flags", make: () => some({ t: "flags_get" }) },
+  { method: "PUT", pattern: "/v1/flags", make: () => some({ t: "flags_put" }) },
+  { method: "GET", pattern: "/v1/accounts/:account/flags", make: (x) => some({ t: "overrides_get", account: v(x, "account") }) },
+  { method: "PUT", pattern: "/v1/accounts/:account/flags", make: (x) => some({ t: "overrides_put", account: v(x, "account") }) },
   { method: "GET", pattern: "/v1/namespaces", make: () => some({ t: "namespace_list" }) },
   { method: "PUT", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_create", namespace, display_name: v(x, "namespace") })) },
   { method: "GET", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_get", namespace })) },
@@ -97,6 +106,10 @@ export type Op =
   | "namespace.audit"
   | "token.mint"
   | "token.revoke"
+  | "flags.get"
+  | "flags.put"
+  | "overrides.get"
+  | "overrides.put"
   | "none";
 
 // What each endpoint is called in telemetry, which action it needs, and which resource it is about.
@@ -109,6 +122,15 @@ export const need = (r: Route): Need => {
       return { op: "token.mint", action: "mint", resource: account };
     case "token_revoke":
       return { op: "token.revoke", action: "admin", resource: account };
+    // Operator only: no token's actions reach these, whatever `action` says here.
+    case "flags_get":
+      return { op: "flags.get", action: "admin", resource: account };
+    case "flags_put":
+      return { op: "flags.put", action: "admin", resource: account };
+    case "overrides_get":
+      return { op: "overrides.get", action: "admin", resource: account };
+    case "overrides_put":
+      return { op: "overrides.put", action: "admin", resource: account };
     case "namespace_list":
       return { op: "namespace.list", action: "read", resource: account };
     case "namespace_create":

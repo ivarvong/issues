@@ -2,7 +2,7 @@
 declare namespace Cloudflare {
   interface GlobalProps {
     mainModule: typeof import("./index.ts");
-    durableNamespaces: "IssueDO" | "NamespaceDO" | "IndexShard" | "AccountConfigDO";
+    durableNamespaces: "IssueDO" | "NamespaceDO" | "IndexShard" | "AccountConfigDO" | "FlagReplicaDO";
   }
   interface Env {
     MAGIC_TOKEN_HASHES: string;
@@ -15,6 +15,9 @@ declare namespace Cloudflare {
     CACHE_NAMESPACE: string;
     CACHE_REVOCATIONS: string;
     CACHE_LIST: string;
+    CACHE_FLAGS: string;
+    CACHE_OVERRIDES: string;
+    FLAGS_STALL: string; // measurement only: replica indices whose reads never answer (settings.ts)
     MEMO_MS: string;
     CACHE_FORGET: string;
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only

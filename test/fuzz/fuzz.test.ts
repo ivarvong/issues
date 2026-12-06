@@ -161,8 +161,8 @@ const HEAVY: readonly (readonly [string, string])[] = [
 
 // ---- the documented surface ----------------------------------------------------------------------------
 
-type BodyKind = "issue_create" | "issue_patch" | "comment" | "comment_edit" | "namespace_create" | "namespace_patch" | "mint" | "revoke" | "none";
-type QueryKind = "none" | "issue_list" | "namespace_list" | "comment_list" | "audit";
+type BodyKind = "issue_create" | "issue_patch" | "comment" | "comment_edit" | "namespace_create" | "namespace_patch" | "mint" | "revoke" | "flags" | "overrides" | "none";
+type QueryKind = "none" | "issue_list" | "namespace_list" | "comment_list" | "audit" | "place";
 type Field = Readonly<{ key: string; required: boolean; good: readonly string[] }>;
 const LOCATIONS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"].map(quote);
 // Values the README allows, at the edge of what it allows: they are stored, indexed, listed and read back.
@@ -200,6 +200,9 @@ const FIELDS: Readonly<Record<BodyKind, readonly Field[]>> = {
     field("token_id", false, ['"0f8fad5b-d9cb-469f-a165-70867728950e"', '"0F8FAD5B-D9CB-469F-A165-70867728950E"', '"7c9e6679-7425-40de-944b-e07fc1f90ae7"', '"3d6f4e1a-0b7c-4f1e-9a55-1c2d3e4f5a6b"']),
     field("before", false, [isoAt(NOW), isoAt(0), isoAt(1), isoAt(NOW + 30_000), isoAt(NOW - 86_400_000)]),
   ],
+  // The operator's feature-flag documents (docs/flags.md, not in the README: operators only).
+  flags: [field("flags", true, ["{}", '{"index_await_put":{"percentage":0}}', '{"hedge_entity_reads":{"percentage":50,"salt":"s1"}}', '{"index_await_put":{"percentage":12.34},"hedge_entity_reads":{"percentage":100}}'])],
+  overrides: [field("flags", true, ["{}", '{"index_await_put":{"account":false}}', '{"index_await_put":{"namespaces":{"fz":false},"issues":{"fz/one":true}}}', '{"hedge_entity_reads":{"account":false,"namespaces":{},"issues":{}}}'])],
   none: [],
 };
 // A route with no body of its own is still sent one now and then: the fields of an issue stand in.
@@ -209,7 +212,10 @@ type Target = Readonly<{ namespace: string; key: string; seq: string }>;
 type Endpoint = Readonly<{ name: string; method: string; path: (t: Target) => string; body: BodyKind; query: QueryKind; idempotency: "required" | "optional" | "refused"; weight: number }>;
 const NS = (t: Target): string => `/v1/namespaces/${t.namespace}`;
 const ISSUE = (t: Target): string => `${NS(t)}/issues/${t.key}`;
-// Every row of the README's endpoint table.
+// The account an operator's flag request names: the fuzz's own account, or whatever the shot aims at.
+const ACCOUNT_FLAGS = (t: Target): string => `/v1/accounts/${t.namespace === "fz" ? "fuzz" : t.namespace}/flags`;
+const OPERATOR_ONLY = ["flags_get", "flags_put", "overrides_get", "overrides_put"];
+// Every row of the README's endpoint table, and the four operator-only flag endpoints of docs/flags.md.
 const ENDPOINTS: readonly Endpoint[] = [
   { name: "namespace_create", method: "PUT", path: NS, body: "namespace_create", query: "none", idempotency: "required", weight: 5 },
   { name: "namespace_get", method: "GET", path: NS, body: "none", query: "none", idempotency: "refused", weight: 4 },
@@ -227,6 +233,10 @@ const ENDPOINTS: readonly Endpoint[] = [
   { name: "comment_remove", method: "DELETE", path: (t) => `${ISSUE(t)}/comments/${t.seq}`, body: "none", query: "none", idempotency: "refused", weight: 5 },
   { name: "token_mint", method: "POST", path: () => "/v1/tokens", body: "mint", query: "none", idempotency: "refused", weight: 8 },
   { name: "token_revoke", method: "POST", path: () => "/v1/tokens/revoke", body: "revoke", query: "none", idempotency: "refused", weight: 5 },
+  { name: "flags_get", method: "GET", path: () => "/v1/flags", body: "none", query: "none", idempotency: "refused", weight: 1 },
+  { name: "flags_put", method: "PUT", path: () => "/v1/flags", body: "flags", query: "none", idempotency: "refused", weight: 2 },
+  { name: "overrides_get", method: "GET", path: ACCOUNT_FLAGS, body: "none", query: "place", idempotency: "refused", weight: 1 },
+  { name: "overrides_put", method: "PUT", path: ACCOUNT_FLAGS, body: "overrides", query: "place", idempotency: "refused", weight: 2 },
 ];
 
 // ---- the world the shots land in -----------------------------------------------------------------------
@@ -405,6 +415,8 @@ const paramsFor = (rng: Rng, kind: QueryKind, world: World): readonly Param[] =>
       return [["per_page", PER_PAGE], ["after", [...PER_PAGE, "5", "2", world.issue_cursor]]];
     case "audit":
       return [["shard", [...PER_PAGE, "7", "8"]], ["limit", [...PER_PAGE, "1000"]], ["after", [...POSITIONS.map(b64), cursorFor(rng, world.issue_cursor), "", "%00", "a".repeat(10_000)]]];
+    case "place":
+      return [["jurisdiction", ["eu", "us", "fedramp", ...ENUMS]], ["location_hint", ["weur", "wnam", "apac", ...ENUMS]]];
   }
 };
 const queryFor = (rng: Rng, kind: QueryKind, world: World): Readonly<{ note: string; query: string }> => {
@@ -470,7 +482,7 @@ const authFor = (rng: Rng, world: World, endpoint: Endpoint): Auth => {
     [5, () => (endpoint.name === "token_revoke" ? main : bearer("a token minted earlier in the run", LOOT_TOKEN))],
     [4, () => (endpoint.name === "token_revoke" ? main : bearer("token of an account with a location hint", t.placed))],
     [2, (r) => (endpoint.name === "token_revoke" ? main : bearer("validly signed token with unusual claims", pick(r, t.signed)))],
-    [endpoint.name === "token_mint" ? 14 : 2, () => bearer("operator token", TEST_MAGIC_TOKEN)],
+    [endpoint.name === "token_mint" ? 14 : OPERATOR_ONLY.includes(endpoint.name) ? 120 : 2, () => bearer("operator token", TEST_MAGIC_TOKEN)],
     [4, (r) => bearer("forged token", forged(r, world))],
     [
       6,
@@ -546,6 +558,7 @@ const CALM_QUERIES: Readonly<Record<QueryKind, readonly string[]>> = {
   namespace_list: ["", "?state=archived", "?state=active&sort=updated&direction=asc", "?per_page=0", "?per_page=1", "?per_page=100", "?creator=fuzzer", "?since=1970-01-01T00:00:00Z", "?state=all&direction=asc&per_page=2"],
   comment_list: ["", "?per_page=1", "?per_page=100", "?after=0", "?after=1&per_page=1", "?after=9007199254740991", "?after=99999999999999999999"],
   audit: ["", "?shard=0", "?shard=1", "?shard=0&limit=1", "?limit=100", `?after=${b64('[0,""]')}`, `?shard=1&after=${b64('[1e308,"x"]')}`],
+  place: ["", "?location_hint=weur"],
 };
 const calmShot = (world: World, index: number, rng: Rng): Shot => {
   const endpoint = weighted<Endpoint>(rng, ENDPOINTS.map((e): Weighted<Endpoint>[number] => [e.weight, () => e]));
@@ -558,7 +571,8 @@ const calmShot = (world: World, index: number, rng: Rng): Shot => {
   const cursor = endpoint.query === "issue_list" ? world.issue_cursor : endpoint.query === "namespace_list" ? world.namespace_cursor : "";
   const query = cursor !== "" && chance(rng, 0.3) ? `${pick(rng, ["?per_page=1", "?per_page=2", "?per_page=100", "?state=all&per_page=1", "?sort=updated&direction=asc&state=all&per_page=2", "?labels=bug&per_page=1"])}&after=${pick(rng, [cursor, LOOT_CURSOR, LOOT_CURSOR])}` : pick(rng, CALM_QUERIES[endpoint.query]);
   const t = world.tokens;
-  const token = endpoint.name === "token_revoke" ? VICTIM : endpoint.name === "token_mint" && chance(rng, 0.4) ? TEST_MAGIC_TOKEN : weighted<string>(rng, [[77, () => t.full], [5, () => t.writer], [5, () => t.issue], [5, () => t.placed], [8, () => LOOT_TOKEN]]);
+  const operator = OPERATOR_ONLY.includes(endpoint.name);
+  const token = endpoint.name === "token_revoke" ? VICTIM : (endpoint.name === "token_mint" && chance(rng, 0.4)) || (operator && chance(rng, 0.9)) ? TEST_MAGIC_TOKEN : weighted<string>(rng, [[77, () => t.full], [5, () => t.writer], [5, () => t.issue], [5, () => t.placed], [8, () => LOOT_TOKEN]]);
   const keyed = endpoint.idempotency === "required" || (endpoint.idempotency === "optional" && chance(rng, 0.6));
   const key = weighted<string>(rng, [[65, () => `shot-${index}`], [25, (r) => pick(r, ["seed-one", "seed-comment", "replay-1", "replay-2", "replay-3"])], [10, (r) => pick(r, ["k".repeat(128), "a b", "0", "'; DROP TABLE op;--", "%00", "__proto__"])]]);
   const patch = endpoint.name === "issue_patch" || endpoint.name === "namespace_patch";
@@ -566,7 +580,9 @@ const calmShot = (world: World, index: number, rng: Rng): Shot => {
     ["authorization", `Bearer ${token}`],
     ...(keyed ? [["idempotency-key", key] as const] : []),
     ...(patch && chance(rng, 0.35) ? [["if-match", pick(rng, ['"1"', '"2"', 'W/"3"', "4", "*", '"0"', '"9007199254740991"', LOOT_ETAG, LOOT_ETAG])] as const] : []),
-    ...(endpoint.method === "GET" && chance(rng, 0.25) ? [["if-none-match", pick(rng, ['"1"', 'W/"1"', "*", '"2"', '"deadbeef.deadbeef"', LOOT_ETAG, LOOT_ETAG, LOOT_ETAG])] as const] : []),
+    // A flag write names the version it replaces: low versions, so some of these land.
+    ...(operator && endpoint.method === "PUT" ? [["if-match", pick(rng, ['"0"', '"0"', '"1"', '"2"', "3", 'W/"4"', LOOT_ETAG])] as const] : []),
+    ...(endpoint.method === "GET" && !operator && chance(rng, 0.25) ? [["if-none-match", pick(rng, ['"1"', 'W/"1"', "*", '"2"', '"deadbeef.deadbeef"', LOOT_ETAG, LOOT_ETAG, LOOT_ETAG])] as const] : []),
   ];
   return {
     index,
@@ -923,7 +939,8 @@ const tally = (keys: readonly string[]): Readonly<Record<string, number>> =>
 // How far a shot went, from its telemetry: past authentication (the gateway line names the account, or the
 // operator minted), and into an object (an entity or a shard did something, or a list fanned out).
 const gatewayLine = (f: Fired): string => getOr(option(f.lines.find((line) => spanOf(line) === "gateway")), "");
-const authenticated = (f: Fired): boolean => gatewayLine(f).includes('"account":"') || (gatewayLine(f).includes('"op":"token.mint"') && !gatewayLine(f).includes('"status":401'));
+const OPERATOR_OPS = ['"op":"token.mint"', '"op":"flags.get"', '"op":"flags.put"', '"op":"overrides.get"', '"op":"overrides.put"'];
+const authenticated = (f: Fired): boolean => gatewayLine(f).includes('"account":"') || (OPERATOR_OPS.some((op) => gatewayLine(f).includes(op)) && !gatewayLine(f).includes('"status":401'));
 const DEEP = ["issue.transition", "namespace.transition", "config.transition", "shard.put", "list", "revocations.write"];
 const inObjects = (f: Fired): boolean => f.lines.some((line) => DEEP.includes(spanOf(line))) || (f.landed.t === "answered" && getOr(map(andThen(andThen(option(f.landed.headers.get("x-touched")), json), array(object({ cls: str }))), (t) => t.length > 0), false));
 const answers = (all: readonly Fired[]): readonly Extract<Landed, { t: "answered" }>[] => all.flatMap((f) => (f.landed.t === "answered" ? [f.landed] : []));
@@ -997,6 +1014,8 @@ const STREAMED: readonly (readonly [string, string])[] = [
   ["PATCH", "/v1/namespaces/fz-arch"],
   ["POST", "/v1/tokens"],
   ["POST", "/v1/tokens/revoke"],
+  ["PUT", "/v1/flags"],
+  ["PUT", "/v1/accounts/fuzz/flags"],
 ];
 
 test("fuzz: a body that stalls, breaks off, never ends or drips is answered, never left hanging", async () => {
@@ -1006,7 +1025,7 @@ test("fuzz: a body that stalls, breaks off, never ends or drips is answered, nev
   const fired = await Promise.all(
     STREAMED.flatMap(([method, path]) =>
       STREAMS.map(async ([note, make]) => {
-        const token = path === "/v1/tokens/revoke" ? victim : world.tokens.full;
+        const token = path === "/v1/tokens/revoke" ? victim : path.endsWith("/flags") ? TEST_MAGIC_TOKEN : world.tokens.full;
         const landed = await land(new Request(`${ORIGIN}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": "streamed" }, body: make() }));
         return { line: `${method} ${path} with ${note} -> ${landed.t === "answered" ? `${landed.status} ${clip(landed.text, 120)}` : landed.t}`, broke: verdict(landed, method), status: landed.t === "answered" ? landed.status : 0 };
       }),
