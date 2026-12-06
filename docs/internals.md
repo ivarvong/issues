@@ -111,6 +111,8 @@ npm run dev            # serve locally on :8787
 bin/ship.sh            # every gate, then deploy, then smoke-test production
 ```
 
+Two gates in `bin/ship.sh` are about what is already out there: `bin/schema.ts` (stored data: the epoch is frozen and stored shapes change only by migration steps, [migrations.md](migrations.md)) and `bin/rpc-lock.ts` (objects running the previous build, [rpc.md](rpc.md)).
+
 | Tool | Does |
 |---|---|
 | [`bin/examples.ts`](../bin/examples.ts) | Runs this document's examples against the live service and prints the exchanges |
@@ -141,11 +143,12 @@ Every unit of work has one wide event (`gateway`, `object`, `entry`: "Cost", bel
 | `index.behind`, `index.retry` | an index write was not confirmed; the retry timer fired |
 | `idempotency.replay` | a write was answered as a replay, or refused as a re-used key |
 | `storage.undecodable` | a stored row did not decode: table and count |
+| `storage.migrated` | an object brought its storage up to date when it woke: the steps it applied, and `outcome` (`applied`, or `failed`: nothing was changed and the call that woke it failed). [migrations.md](migrations.md) |
 | `stream.send` | the event stream did not take a row |
 | `flags.replicas` | one per read of the flag ruleset behind the cache: each replica's time, outcome and version, and the version chosen |
 | `flags.write` | an operator's flag write: which record, the version it left, the outcome |
 
-Every span carries the code version that ran it. Storage is documented in [sql.md](sql.md).
+Every span carries the code version that ran it. Storage is documented in [sql.md](sql.md), and how a stored shape changes without losing what is stored in [migrations.md](migrations.md).
 
 ## RPC bounds
 

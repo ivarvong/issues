@@ -1,1 +1,26 @@
-9 19cc2619c4fd30bd
+{
+ "epoch": "9",
+ "created": {
+  "pool": "CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID",
+  "revoked": "CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID",
+  "revocation": "CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL)",
+  "revocation_version": "CREATE TABLE IF NOT EXISTS revocation_version (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL)",
+  "flag_overrides": "CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL)",
+  "op": "CREATE TABLE IF NOT EXISTS op (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL)",
+  "comment": "CREATE TABLE IF NOT EXISTS comment ( seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+  "comment_op": "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)",
+  "gone": "CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY) WITHOUT ROWID",
+  "ruleset": "CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, change_id TEXT NOT NULL, flags TEXT NOT NULL)",
+  "proposal": "CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, promised TEXT NOT NULL, accepted TEXT NOT NULL)",
+  "fault_rules": "CREATE TABLE IF NOT EXISTS fault_rules (one INTEGER PRIMARY KEY CHECK (one = 1), rules TEXT NOT NULL)",
+  "issue": "CREATE TABLE IF NOT EXISTS issue ( one INTEGER PRIMARY KEY CHECK (one = 1), account TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL, create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT, state TEXT NOT NULL, labels TEXT NOT NULL, assignee TEXT, comment_count INTEGER NOT NULL, next_comment_seq INTEGER NOT NULL, revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL, last_op TEXT NOT NULL)",
+  "body": "CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 1), body TEXT NOT NULL)",
+  "namespace": "CREATE TABLE IF NOT EXISTS namespace ( one INTEGER PRIMARY KEY CHECK (one = 1), account TEXT NOT NULL, namespace TEXT NOT NULL, display_key TEXT NOT NULL, create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived INTEGER NOT NULL, jurisdiction TEXT NOT NULL, location_hint TEXT NOT NULL, revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL, last_op TEXT NOT NULL)",
+  "row": "CREATE TABLE IF NOT EXISTS row ( seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, display_id TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, state TEXT NOT NULL, title TEXT NOT NULL, creator TEXT NOT NULL, assignee TEXT, comment_count INTEGER NOT NULL, labels TEXT NOT NULL)",
+  "by_created": "CREATE INDEX IF NOT EXISTS by_created ON row (created_at DESC, id)",
+  "by_updated": "CREATE INDEX IF NOT EXISTS by_updated ON row (updated_at DESC, id)",
+  "label": "CREATE TABLE IF NOT EXISTS label ( label TEXT NOT NULL, created_at INTEGER NOT NULL, id TEXT NOT NULL, PRIMARY KEY (label, created_at, id)) WITHOUT ROWID",
+  "meta": "CREATE TABLE IF NOT EXISTS meta ( one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, pool_version INTEGER NOT NULL, writable INTEGER NOT NULL)"
+ },
+ "migrations": []
+}

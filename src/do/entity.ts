@@ -18,7 +18,7 @@ import type { Attrs } from "../telemetry.ts";
 import { annotate, line, mark, transition } from "../telemetry.ts";
 import { alarmAt, alarmOff, background, carried, invoked, uncarried } from "./invocation.ts";
 import type { Tables } from "./sql.ts";
-import { all, metered, one, tablesOf } from "./sql.ts";
+import { all, one, stored, tablesOf } from "./sql.ts";
 
 // `events`: the event rows this request's write produced while the request was still here to carry them (see
 // "the event" below). The gateway sends them to the stream; the object does not.
@@ -183,8 +183,8 @@ export abstract class EntityDO extends DurableObject {
   private sent = 0;
   // The gateway request that made each recent write, by the write's operation id ("whose write it was").
   private readonly makers = new Map<string, string>();
-  // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
-  protected readonly sql: Sql = metered(this.ctx.storage.sql).sql;
+  // Every statement of this object runs through this port, which brings its storage up to date first and counts it (sql.ts `stored`).
+  protected readonly sql: Sql = stored(this.ctx.storage).sql;
   protected readonly tables: Tables = tablesOf(this.sql);
 
   // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).

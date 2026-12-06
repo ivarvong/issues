@@ -18,7 +18,7 @@ echo "$deployed" | grep -E "Version ID|Uploaded|error" || true
 # The deploy is out: record its wire surface and when. Commit rpc.lock; the next deploy is checked against it.
 node bin/rpc-lock.ts --write
 # Two versions answer for a while after a deploy: 3 s measured at 20:56 UTC on 2026-12-05, more than 12 s at
-# 22:09. A smoke run inside that window fails whenever the deploy changed the token format, the epoch or an
+# 22:09. A smoke run inside that window fails whenever the deploy changed the token format or an
 # internal shape, because the two versions disagree. So: up to three runs, 15 s apart. A real fault fails all three.
 smoked=1
 for attempt in 1 2 3; do

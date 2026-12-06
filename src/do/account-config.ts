@@ -18,7 +18,7 @@ import { annotate } from "../telemetry.ts";
 import type { Sql } from "../rpc/sqlite.ts";
 import { carried, invoked } from "./invocation.ts";
 import type { Tables } from "./sql.ts";
-import { all, metered, one, tablesOf } from "./sql.ts";
+import { all, one, stored, tablesOf } from "./sql.ts";
 
 // All five are made together, by the object's first write of any kind: an object has all of them or none.
 const DDL = [
@@ -66,8 +66,8 @@ const sameFlags = (a: F.Overrides["flags"], b: F.Overrides["flags"]): boolean =>
 type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;
 
 export class AccountConfigDO extends DurableObject {
-  // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
-  private readonly sql: Sql = metered(this.ctx.storage.sql).sql;
+  // Every statement of this object runs through this port, which brings its storage up to date first and counts it (sql.ts `stored`).
+  private readonly sql: Sql = stored(this.ctx.storage).sql;
   // Whether the schema is there: asked of SQLite once per wake, not on every read (sql.ts `Tables`).
   private readonly tables: Tables = tablesOf(this.sql);
   private made(): boolean {

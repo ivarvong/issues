@@ -16,7 +16,7 @@ import { serverOf } from "../rpc/server.ts";
 import { annotate } from "../telemetry.ts";
 import { invoked, uncarried } from "./invocation.ts";
 import type { Tables } from "./sql.ts";
-import { metered, one, tablesOf } from "./sql.ts";
+import { one, stored, tablesOf } from "./sql.ts";
 
 // A replica's name carries no epoch, so a replica can hold one table and not the other: each is asked for by
 // name, once per wake (sql.ts `Tables`), and made by the first change that finds it missing.
@@ -36,8 +36,8 @@ const proposalOf: Decoder<F.Proposal> = (u) => map(object({ version: int, promis
 type Stepped = RpcStepped<F.ReplicaMessage, F.ReplicaReply, F.Replica>;
 
 export class FlagReplicaDO extends DurableObject {
-  // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
-  private readonly database = metered(this.ctx.storage.sql);
+  // Every statement of this object runs through this port, which brings its storage up to date first and counts it (sql.ts `stored`).
+  private readonly database = stored(this.ctx.storage);
   private readonly tables: Tables = tablesOf(this.database.sql);
   // The tables the transaction now running has made: remembered as made once it has committed.
   private making: readonly string[] = [];
