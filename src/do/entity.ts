@@ -11,7 +11,7 @@ import { andThen, getOr, map, match, none, option, some } from "../core/option.t
 import { LIMITS } from "../core/pool.ts";
 import { ONE_CALL, costIn } from "../core/cost.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
-import { bool, maybe, object, str } from "../core/decode.ts";
+import { bool, int, maybe, object, str } from "../core/decode.ts";
 import { ask, bounded, call, placeOf, stubOf } from "../rpc.ts";
 import type { Sql } from "../rpc/sqlite.ts";
 import type { Attrs } from "../telemetry.ts";
@@ -95,7 +95,14 @@ const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
 export type Seen = "new" | "same" | "different";
 // The tables an entity may never need, each made by the first write that needs it (sql.ts `Tables`): the patch
 // log by the first patch, the comments by the first comment, the removed comments' ops by the first removal.
-const OP_DDL = ["CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL)"];
+// `op` has no index on its key. A row written is 1,000 times the price of a row read, and an index entry is a
+// row written on every patch; the log is small (it holds the patches of the last LIMITS.op_memory_ms, at most
+// LIMITS.op_log of them), so the one lookup a patch makes reads it through instead. `seq` is the rowid, given
+// in time order, so the old end is found without a sort.
+const OP_DDL = ["CREATE TABLE IF NOT EXISTS op (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL)"];
+// The log is tidied on every OP_TIDY_EVERY-th patch, up to twice that many rows from its old end: so it never
+// holds more than LIMITS.op_log + OP_TIDY_EVERY rows, and a patch runs no statement that deletes nothing.
+const OP_TIDY_EVERY = 8;
 const COMMENT_DDL = [
   `CREATE TABLE IF NOT EXISTS comment (
     seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
@@ -189,14 +196,14 @@ export abstract class EntityDO extends DurableObject {
       }
       case "store_op": {
         const made = this.make({ name: "op", ddl: OP_DDL });
-        // REPLACE, not IGNORE: a key whose earlier row has expired but is not yet pruned must be recorded
-        // again, or a retry of this write would be applied twice. A replaced row gets a new rowid, so
-        // rowid order is time order, and both bounds are index seeks with no scan and no sort.
-        sql.exec("INSERT OR REPLACE INTO op (key, hash, at) VALUES (?, ?, ?)", e.op, e.hash, Date.now());
-        // By count: nothing older than the newest op_log rowids.
-        sql.exec("DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?", LIMITS.op_log);
-        // By age: collect up to four expired rows from the old end. `seen` ignores expired rows either way.
-        sql.exec("DELETE FROM op WHERE rowid IN (SELECT rowid FROM op ORDER BY rowid LIMIT 4) AND at < ?", Date.now() - LIMITS.op_memory_ms);
+        // Always a new row, with the next seq: a key whose earlier row has expired but is not yet tidied away
+        // is recorded again (or a retry of this write would be applied twice), and `seen` ignores the old row.
+        const now = Date.now();
+        const logged = one({ sql, decoder: object({ seq: int }), query: "INSERT INTO op (key, hash, at) VALUES (?, ?, ?) RETURNING seq", bindings: [e.op, e.hash, now] });
+        // From the old end: rows that have expired, and rows older than the newest op_log.
+        (logged.t === "some" && logged.value.seq % OP_TIDY_EVERY === 0 ? [logged.value.seq] : []).forEach((seq) =>
+          sql.exec("DELETE FROM op WHERE seq IN (SELECT seq FROM op ORDER BY seq LIMIT ?) AND (at < ? OR seq <= ?)", 2 * OP_TIDY_EVERY, now - LIMITS.op_memory_ms, seq - LIMITS.op_log),
+        );
         return made;
       }
       case "call_shard":

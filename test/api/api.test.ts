@@ -471,6 +471,10 @@ test("an Idempotency-Key identifies the request by meaning: re-serialized JSON r
   const reused = await send(w.token, "PATCH", at, { title: "Changed" }, idem("p"));
   const after = await get(w.token, at);
   expect([same.status, reused.status, errorCode(reused), getOr(map(read(after, issue), (i) => i.title), "")]).toEqual([200, 422, "key_reused", "One"]);
+  // Past the patch that tidies the log (every eighth), a key from before it is still remembered.
+  const later = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map((n) => send(w.token, "PATCH", at, { title: `Title ${n}` }, idem(`q${n}`))));
+  const replayed = await send(w.token, "PATCH", at, { title: "Changed" }, idem("p"));
+  expect([later.map((answer) => answer.status), replayed.status, errorCode(replayed)]).toEqual([[200, 200, 200, 200, 200, 200, 200, 200], 422, "key_reused"]);
 });
 
 test("text must be text: invalid UTF-8, NUL and unpaired surrogates are refused, not rewritten", async () => {

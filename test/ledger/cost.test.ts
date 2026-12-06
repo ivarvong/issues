@@ -81,11 +81,11 @@ const PINNED: Pinned = {
   create: [4, 4, 4, 1, 1],
   // The put of a new row: into a shard that holds rows already, or into one that makes its tables now.
   first_put: [[4, 2, 5, 0, 0], [12, 18, 14, 0, 0]],
-  patch: [7, 10, 7, 1, 1],
-  patch_again: [6, 10, 4, 1, 1],
+  patch: [5, 6, 5, 1, 1],
+  patch_again: [4, 4, 3, 1, 1],
   // The put of a row the shard holds: a patch's, and a comment's.
   patch_put: [6, 5, 6, 0, 0],
-  comment: [7, 14, 7, 1, 1],
+  comment: [7, 12, 7, 1, 1],
   comment_again: [4, 3, 4, 1, 1],
   comments_page: [2, 10, 0, 0, 0],
   namespace_create: [4, 4, 4, 1, 1],

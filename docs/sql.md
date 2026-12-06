@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS namespace (
 Each is made by the first write that needs it, in that write's transaction: `op` by the first patch, `comment` and its index by the first comment, `gone` by the first comment removed. A statement on a table that may not exist asks `sqlite_master` first, once per table for as long as the object is in memory (`Tables` in `src/do/sql.ts`).
 
 ```sql
-CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS op (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS comment (
   seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -52,7 +52,7 @@ CREATE INDEX IF NOT EXISTS comment_op ON comment (op);
 CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY) WITHOUT ROWID;
 ```
 
-Why this shape (rows written, as the counted port reports them in the local runtime; `test/ledger/cost.test.ts`): making a table is 2 rows written, 3 when it has a text primary key and a rowid (the key is then an index of its own), and an index is 1. Every issue is its own object, so every create paid for every table: 15 rows of schema before this (epoch 8: `identity`, `issue`, `body`, `comment`, `comment_op`, `op`, `gone`), 2 now. `gone` holds nothing but its key, so `WITHOUT ROWID` makes the table its own index: 2 rows to make and 1 per removed comment, not 3 and 2.
+Why this shape (rows written, as the counted port reports them in the local runtime; `test/ledger/cost.test.ts`): making a table is 2 rows written, 3 when it has a text primary key and a rowid (the key is then an index of its own), and an index is 1. Every issue is its own object, so every create paid for every table: 15 rows of schema before this (epoch 8: `identity`, `issue`, `body`, `comment`, `comment_op`, `op`, `gone`), 2 now. `gone` holds nothing but its key, so `WITHOUT ROWID` makes the table its own index: 2 rows to make and 1 per removed comment, not 3 and 2. `op` has no index on its key: an index entry is a row written on every patch ($1.00 per million), and reading the log through instead is rows read ($0.001 per million each) of a log that holds one day's patches of one issue, 1,024 at the very most, which is where the two prices meet.
 
 ### Index shard (`src/do/shard.ts`)
 
@@ -109,10 +109,9 @@ An issue or namespace object creates its one table in the transaction that creat
 | Every write (the create too), and again when the index confirms | `INSERT OR REPLACE INTO issue ...` (or `namespace`) | 1 row: identity, state, and a body of at most 4,096 characters |
 | A write that changes a long body | `INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)` | 1 row, up to 65,536 characters |
 | A write that makes a long body short | `DELETE FROM body` | 1 row |
-| Patch with a key: seen before? | `SELECT hash FROM op WHERE key = ? AND at >= ?` | primary key seek |
-| Patch with a key: remember it | `INSERT OR REPLACE INTO op (key, hash, at) VALUES (?, ?, ?)` | 1 row |
-| ... bound by count | `DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?` | rowid seek |
-| ... bound by age | `DELETE FROM op WHERE rowid IN (SELECT rowid FROM op ORDER BY rowid LIMIT 4) AND at < ?` | reads 4 rows |
+| Patch with a key: seen before? | `SELECT hash FROM op WHERE key = ? AND at >= ?` | reads the log through: the patches of the last 24 hours, at most 1,032 rows |
+| Patch with a key: remember it | `INSERT INTO op (key, hash, at) VALUES (?, ?, ?) RETURNING seq` | 1 row, no index entry |
+| ... every 8th patch: bound by age and by count | `DELETE FROM op WHERE seq IN (SELECT seq FROM op ORDER BY seq LIMIT 16) AND (at < ? OR seq <= ?)` | reads 16 rows from the old end |
 | Comment add: replay? | `SELECT * FROM comment WHERE op = ?` | index `comment_op` |
 | Comment add: was it removed? | `SELECT 1 FROM gone WHERE op = ?` | primary key seek |
 | Comment add, edit | `INSERT OR REPLACE INTO comment ...` | 1 row |
