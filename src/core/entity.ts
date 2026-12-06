@@ -94,6 +94,23 @@ export type Comment = Readonly<{
   updated_at: number;
 }>;
 
+// One page of comments, cut from the comments that follow the cursor, in order, with the UTF-8 size of each
+// body: at most `limit` of them and at most `max_bytes` of body text, and never fewer than one when one was
+// fetched (a first comment longer than the cap is a page by itself). `more`: comments follow the page. The
+// shell fetches `limit + 1`, so a page that is full by count still knows.
+export type SizedComment = Readonly<{ comment: Comment; bytes: number }>;
+export type CommentPage = Readonly<{ comments: readonly Comment[]; more: boolean }>;
+export const commentPage = ({ fetched, limit, max_bytes }: Readonly<{ fetched: readonly SizedComment[]; limit: number; max_bytes: number }>): CommentPage => {
+  const cut = fetched.reduce<Readonly<{ comments: readonly Comment[]; bytes: number; open: boolean }>>(
+    (page, next) => {
+      const fits = page.open && page.comments.length < limit && (page.comments.length === 0 || page.bytes + next.bytes <= max_bytes);
+      return fits ? { comments: [...page.comments, next.comment], bytes: page.bytes + next.bytes, open: true } : { ...page, open: false };
+    },
+    { comments: [], bytes: 0, open: true },
+  );
+  return { comments: cut.comments, more: fetched.length > cut.comments.length };
+};
+
 export type IssueChange = Readonly<{
   t: "issue";
   title: Option<string>;

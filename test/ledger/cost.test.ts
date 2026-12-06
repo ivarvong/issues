@@ -89,10 +89,10 @@ const PINNED: Pinned = {
   woken_put: [6, 9, 5, 0, 0],
   comment: [7, 12, 7, 1, 1],
   comment_again: [4, 3, 4, 1, 1],
-  comments_page: [2, 10, 0, 0, 0],
+  comments_page: [1, 2, 0, 0, 0],
   namespace_create: [4, 4, 4, 1, 1],
-  revoke_first: [14, 22, 12, 0, 0],
-  revoke: [14, 17, 2, 0, 0],
+  revoke_first: [12, 12, 12, 0, 0],
+  revoke: [7, 7, 2, 0, 0],
   // Every statement a list's two shard reads run: two, or three when one shard has no tables yet (it is asked for its schema twice).
   list_miss_statements: [2, 3],
 };

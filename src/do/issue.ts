@@ -3,10 +3,10 @@
 import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
 import { array, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts";
-import type * as E from "../core/entity.ts";
+import * as E from "../core/entity.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, is, last, map, match, none, nullable, orElse, some } from "../core/option.ts";
+import { andThen, getOr, is, map, match, none, nullable, orElse, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { CommentReply, CommentsReply, EntityReply, Kind } from "./entity.ts";
 import { EntityDO, awaitIndexOf } from "./entity.ts";
@@ -54,6 +54,7 @@ const issueRow = object({
 });
 
 const commentRow: Decoder<E.Comment> = object({ seq: int, op: str, hash: str, author: str, body: str, created_at: int, updated_at: int });
+const sizedRow: Decoder<E.SizedComment> = (u) => andThen(commentRow(u), (comment) => map(object({ bytes: int })(u), (sized) => ({ comment, bytes: sized.bytes })));
 
 const kind: Kind = {
   cls: "issue",
@@ -194,29 +195,16 @@ export class IssueDO extends EntityDO {
   }
 
   // One page: at most `limit` comments and at most LIMITS.comment_page_bytes of body text, and never fewer
-  // than one comment when one follows `after`. The inner LIMIT bounds what is read; the running sum of body
-  // bytes then cuts the page (the first row's sum is its own length, so it always passes).
+  // than one comment when one follows `after`. One statement reads at most one comment more than the page
+  // can hold, each with the size of its body; core/entity.ts `commentPage` cuts the page and says whether more
+  // follow. (Until 2026-12-06 a windowed query cut the page and a second statement asked whether more follow:
+  // 6 rows read in 2 statements for a page of one comment.)
   listComments(i: Readonly<{ after: number; limit: number }>): Promise<CommentsReply> {
     return this.served({ method: "listComments", work: () => this.commentsListed(i) });
   }
   private commentsListed(i: Readonly<{ after: number; limit: number }>): CommentsReply {
-    const comments = this.comments(
-      commentRow,
-      `SELECT seq, op, hash, author, body, created_at, updated_at FROM (
-         SELECT *, length(CAST(body AS BLOB)) AS bytes, sum(length(CAST(body AS BLOB))) OVER (ORDER BY seq) AS bytes_through
-         FROM (SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT ?)
-       ) WHERE bytes_through <= ? OR bytes_through = bytes ORDER BY seq`,
-      i.after,
-      i.limit,
-      LIMITS.comment_page_bytes,
-    );
-    const through = getOr(map(last(comments), (c) => c.seq), i.after);
-    return {
-      outcome: this.exists() ? "ok" : "not_found",
-      comments,
-      more: this.comments(commentRow, "SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT 1", through).length > 0,
-      touched: [this.self()],
-    };
+    const fetched = this.comments(sizedRow, "SELECT *, length(CAST(body AS BLOB)) AS bytes FROM comment WHERE seq > ? ORDER BY seq LIMIT ?", i.after, i.limit + 1);
+    return { outcome: this.exists() ? "ok" : "not_found", ...E.commentPage({ fetched, limit: i.limit, max_bytes: LIMITS.comment_page_bytes }), touched: [this.self()] };
   }
 
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.

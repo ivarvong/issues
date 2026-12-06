@@ -17,20 +17,21 @@ import { call, limitsOf, placeOf, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import type { Sql } from "../rpc/sqlite.ts";
 import { carried, invoked } from "./invocation.ts";
-import { all, hasTable, metered, one } from "./sql.ts";
+import type { Tables } from "./sql.ts";
+import { all, metered, one, tablesOf } from "./sql.ts";
 
+// All five are made together, by the object's first write of any kind: an object has all of them or none.
 const DDL = [
   "CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL)",
   // How many times the revocation record was written. It only ever rises, so it orders two copies of the
-  // record: the mark and the count of revoked tokens do not (entries leave when they expire). Added after
-  // epoch 8 began, like flag_overrides: an object written before it is at version 0 until its next revoke.
+  // record: the mark and the count of revoked tokens do not (entries leave when they expire).
   "CREATE TABLE IF NOT EXISTS revocation_version (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL)",
-  // Added after epoch 8 began, without a new epoch: an object written before it simply has no such table
-  // (read as no overrides), and gets it with its next write, like every table here.
   "CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL)",
 ];
+// The table whose presence says the schema is there.
+const SCHEMA = "pool";
 // The revocation record is bounded (LIMITS.max_revoked). At the bound, a single-token revocation is refused
 // and the caller revokes by time instead. A revocation is never silently left out of the record.
 
@@ -67,6 +68,21 @@ type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;
 export class AccountConfigDO extends DurableObject {
   // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
   private readonly sql: Sql = metered(this.ctx.storage.sql).sql;
+  // Whether the schema is there: asked of SQLite once per wake, not on every read (sql.ts `Tables`).
+  private readonly tables: Tables = tablesOf(this.sql);
+  private made(): boolean {
+    return this.tables.has(SCHEMA);
+  }
+  // One write, in one transaction, making the schema first if this object does not know it has it.
+  private write<T>(work: () => T): T {
+    const making = this.tables.unknown(SCHEMA);
+    const done = this.ctx.storage.transactionSync(() => {
+      (making ? DDL : []).forEach((ddl) => this.sql.exec(ddl));
+      return work();
+    });
+    this.tables.made(making ? [SCHEMA] : []);
+    return done;
+  }
   // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).
   private served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R | Promise<R> }>): Promise<R> {
     return invoked({ ctx: this.ctx, object: "AccountConfigDO", method, work, outcome: (reply) => reply.outcome, identity: () => ({}), carry: carried });
@@ -78,25 +94,15 @@ export class AccountConfigDO extends DurableObject {
 
   private stored(pool: string): P.PoolRecord {
     const sql = this.sql;
-    const found = hasTable(sql, "pool") ? one({ sql, decoder: object({ record: jsonOf(poolRecordOf) }), query: "SELECT record FROM pool WHERE name = ?", bindings: [pool] }) : none;
+    const found = this.made() ? one({ sql, decoder: object({ record: jsonOf(poolRecordOf) }), query: "SELECT record FROM pool WHERE name = ?", bindings: [pool] }) : none;
     return getOr(map(found, (f) => f.record), P.defaultRecord(pool));
   }
 
   // Apply a step's effects: store version changes, send every setPool with a bound, feed the acks back.
   private async drive(pool: string, st: P.ConfigStep, touched: Touched): Promise<Run> {
     const sql = this.sql;
-    this.ctx.storage.transactionSync(() =>
-      st.effects.forEach((e) => {
-        switch (e.t) {
-          case "store":
-            DDL.forEach((ddl) => sql.exec(ddl));
-            sql.exec("INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)", pool, JSON.stringify(e.record));
-            break;
-          case "set_pool":
-            break;
-        }
-      }),
-    );
+    const records = st.effects.flatMap((e) => (e.t === "store" ? [e.record] : []));
+    (records.length > 0 ? [records] : []).forEach((storing) => this.write(() => storing.forEach((record) => sql.exec("INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)", pool, JSON.stringify(record)))));
     const calls = st.effects.flatMap((e) => (e.t === "set_pool" ? [e] : []));
     const answers = await Promise.all(
       calls.map(async (c) => {
@@ -143,9 +149,9 @@ export class AccountConfigDO extends DurableObject {
 
   private revocations(): Revocations & Readonly<{ version: number }> {
     const sql = this.sql;
-    const exists = hasTable(sql, "revoked");
+    const exists = this.made();
     return {
-      version: getOr(map(hasTable(sql, "revocation_version") ? one({ sql, decoder: object({ version: int }), query: "SELECT version FROM revocation_version", bindings: [] }) : none, (r) => r.version), 0),
+      version: getOr(map(exists ? one({ sql, decoder: object({ version: int }), query: "SELECT version FROM revocation_version", bindings: [] }) : none, (r) => r.version), 0),
       revoked_before: exists ? getOr(map(one({ sql, decoder: object({ revoked_before: int }), query: "SELECT revoked_before FROM revocation", bindings: [] }), (r) => r.revoked_before), 0) : 0,
       // The table never holds more than LIMITS.max_revoked unexpired rows (see `revoke`), so this is the whole set.
       revoked: exists ? all({ sql, decoder: object({ token_id: str }), query: "SELECT token_id FROM revoked WHERE expires_at > ?", bindings: [Math.floor(Date.now() / 1000)] }).map((r) => r.token_id) : [],
@@ -166,8 +172,7 @@ export class AccountConfigDO extends DurableObject {
     const sql = this.sql;
     const now_s = Math.floor(Date.now() / 1000);
     const max = limitsOf(this.env).max_revoked;
-    const full = this.ctx.storage.transactionSync(() => {
-      DDL.forEach((ddl) => sql.exec(ddl));
+    const full = this.write(() => {
       sql.exec("DELETE FROM revoked WHERE expires_at <= ?", now_s); // expired entries are dropped on later writes
       // Every revoke counts, changed or not: all the version has to do is rise whenever the record changes.
       sql.exec("INSERT INTO revocation_version (one, version) VALUES (1, 1) ON CONFLICT (one) DO UPDATE SET version = version + 1");
@@ -190,7 +195,7 @@ export class AccountConfigDO extends DurableObject {
 
   private overrides(): F.Overrides {
     const sql = this.sql;
-    return getOr(hasTable(sql, "flag_overrides") ? one({ sql, decoder: overridesRow, query: "SELECT version, flags FROM flag_overrides", bindings: [] }) : none, F.NO_OVERRIDES);
+    return getOr(this.made() ? one({ sql, decoder: overridesRow, query: "SELECT version, flags FROM flag_overrides", bindings: [] }) : none, F.NO_OVERRIDES);
   }
 
   getFlagOverrides(): Promise<OverridesReply> {
@@ -204,15 +209,14 @@ export class AccountConfigDO extends DurableObject {
   }
   private overridesSet(i: Readonly<{ if_version: number; flags: F.Overrides["flags"] }>): OverridesReply {
     const sql = this.sql;
-    const done = this.ctx.storage.transactionSync(() => {
-      const held = this.overrides();
-      const found = F.precondition({ if_version: i.if_version, held_version: held.version, same: sameFlags(held.flags, i.flags) });
-      (found === "apply" ? [{ version: held.version + 1, flags: i.flags }] : []).forEach((next) => {
-        DDL.forEach((ddl) => sql.exec(ddl));
-        sql.exec("INSERT OR REPLACE INTO flag_overrides (one, version, flags) VALUES (1, ?, ?)", next.version, JSON.stringify(F.overrideFlagsJson(next.flags)));
-      });
-      return found;
-    });
+    // Read and replace with no await between them: nothing can come in between.
+    const held = this.overrides();
+    const done = F.precondition({ if_version: i.if_version, held_version: held.version, same: sameFlags(held.flags, i.flags) });
+    (done === "apply" ? [{ version: held.version + 1, flags: i.flags }] : []).forEach((next) =>
+      this.write(() =>
+        sql.exec("INSERT OR REPLACE INTO flag_overrides (one, version, flags) VALUES (1, ?, ?)", next.version, JSON.stringify(F.overrideFlagsJson(next.flags))),
+      ),
+    );
     const overrides = this.overrides();
     annotate("config.transition", { method: "setFlagOverrides", jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome: done, "overrides.version": overrides.version });
     return { outcome: done === "stale" ? "precondition_failed" : "ok", overrides, touched: [this.self()] };

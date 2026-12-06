@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS revocation_version (one INTEGER PRIMARY KEY CHECK (on
 CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL);
 ```
 
-`flag_overrides` was added inside epoch 8, without a new epoch (2026-12-06): no existing statement changed, an object written before it has no such table and is read as holding no overrides, and the table appears with the object's next write. `schema.lock` was re-recorded with `node bin/schema.ts --write`. `revocation_version` was added the same way (2026-12-06): an object written before it is at version 0, and gets the table with its next revoke.
+All five are made together by the object's first write of any kind, so an object has all of them or none, and it asks `sqlite_master` once per wake whether it has them (until 2026-12-06 every read asked, once per table: 10 of the 13 rows a revocations read counted). `flag_overrides` and `revocation_version` were added inside epoch 8 without a new epoch; since epoch 9 no object lacks them.
 
 ### Flag replica (`src/do/flag-replica.ts`)
 
@@ -117,7 +117,7 @@ An issue or namespace object creates its one table in the transaction that creat
 | Comment add, edit | `INSERT OR REPLACE INTO comment ...` | 1 row |
 | Comment remove | `INSERT OR IGNORE INTO gone (op) SELECT op FROM comment WHERE seq = ?`, `DELETE FROM comment WHERE seq = ?` | rowid seeks |
 | Comment read | `SELECT * FROM comment WHERE seq = ?` | rowid seek |
-| Comment list | `SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT ?` | rowid range, no sort |
+| Comment list | `SELECT *, length(CAST(body AS BLOB)) AS bytes FROM comment WHERE seq > ? ORDER BY seq LIMIT ?` | rowid range, no sort: one comment more than the page can hold, so the page knows whether more follow; `commentPage` (`src/core/entity.ts`) cuts it by count and by bytes |
 
 ### Index shard
 

@@ -447,7 +447,7 @@ export abstract class EntityDO extends DurableObject {
     return this.current().entity.t === "live";
   }
 
-  protected comments(d: Decoder<E.Comment>, query: string, ...bindings: readonly SqlStorageValue[]): readonly E.Comment[] {
+  protected comments<T>(d: Decoder<T>, query: string, ...bindings: readonly SqlStorageValue[]): readonly T[] {
     return this.tables.has("comment") ? all({ sql: this.sql, decoder: d, query, bindings }) : [];
   }
 }
