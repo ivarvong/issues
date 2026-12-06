@@ -12,7 +12,7 @@ import type { Limits } from "./core/pool.ts";
 import type { Place } from "./core/token.ts";
 import { env as bindings, waitUntil } from "cloudflare:workers";
 import { memoMs } from "./settings.ts";
-import { annotate } from "./telemetry.ts";
+import { annotate, mark } from "./telemetry.ts";
 
 // none: the call failed or outlived its bound. Either way the outcome is unknown.
 export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T>> => {
@@ -52,6 +52,9 @@ export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number
   );
   const took_ms = Date.now() - started;
   const answer: Option<T> = ran.t === "some" && ran.value.t === "answered" ? some(ran.value.value) : none;
+  // How long every call took, answered or not, on the span it was made from: `rpc.<site>.ms` (the last such
+  // call of the invocation). Bounds are set from these: a bound belongs near the call's own p99.9 to p99.99.
+  mark({ [`rpc.${site}.ms`]: took_ms, [`rpc.${site}.bound_ms`]: ms });
   (ran.t === "none" ? [{ outcome: "timeout" }] : ran.value.t === "threw" ? [{ outcome: "error", "error.name": ran.value.name, "error.retryable": ran.value.retryable, "error.overloaded": ran.value.overloaded }] : []).forEach(
     (trouble) => annotate("rpc.unanswered", { site, bound_ms: ms, took_ms, ...trouble }),
   );

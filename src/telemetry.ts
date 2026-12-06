@@ -14,6 +14,9 @@ export const annotate = (span: string, attrs: Attrs): void => {
   console.log(JSON.stringify({ span, ...attrs }));
 };
 
+// Attributes only, no log line: for things recorded on every call, where a line each would be too many.
+export const mark = (attrs: Attrs): void => void map(option(tracing.getActiveSpan()), (active) => active.setAttributes({ ...attrs }));
+
 export const touchCounts = (touched: Touched): Attrs => {
   const count = (cls: string): number => touched.filter((t) => t.cls === cls && t.via === "direct").length;
   return {
