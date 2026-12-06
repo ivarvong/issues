@@ -261,6 +261,8 @@ Account-level calls require `scope` of `*`.
 
 Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for at most 5 minutes or until `expires_at`. Step 3 still runs on every request.
 
+**A read of one thing does not wait for step 3 before it starts.** Steps 1, 2 and 4 need no I/O and always run first: a request with no token, a bad or expired one, or one whose scope or actions do not cover it starts nothing. Step 3 needs the revocation record, and an isolate that holds no copy of it recent enough to decide by (it is new, or was idle past `LIMITS.trust_ms`) has to wait for one. For `GET` of an issue, of an issue's comments and of a namespace, the gateway does not hold the read back for that wait: it starts the read at once, alongside it, and releases the answer only when step 3 has passed. If the token is revoked, or the record cannot be read, the read's answer is thrown away unseen and the response is the `401 token_revoked` or `503 revocations_unavailable` every other request gets: same status, body and headers, returned when the revocation answer arrives and not when the read does. So a revoked token can cause one object read whose answer nobody sees, and nothing else. Writes and lists wait for step 3 before they start anything: a write must not happen, and a list started ahead could be a fan-out to every shard. Measured before the change: the wait cost a read 21 to 31 ms on an isolate idle for 32 to 72 s, and about 120 ms on a new isolate.
+
 ### Minting
 
 `POST /v1/tokens` with `{account?, scope, actions, ttl_seconds}`.
@@ -519,7 +521,7 @@ Every write commits in the entity first and then sends its row to one index shar
 
 ### Gateway, for every issue request
 
-1. Verify the token and authorize against the resource path.
+1. Verify the token and authorize against the resource path. (A read of one thing is started while the revocation record is still being read, and released once the token has passed: see Verification.)
 2. Normalize the namespace and key.
 3. For writes, read the cached namespace record. Answer `404` if it does not exist and `409 archived` if it is archived.
 4. For calls that may send a row, read the cached pool record and choose two distinct writable shards with two-choice placement.
@@ -706,6 +708,7 @@ This table is the contract. An operation may make Durable Object calls only as l
 | List or count issues, fan-out | 0 | 0 | `k` reads, plus refills | 0 |
 | Create a namespace | 0 | 1 | 1 `put` | 0 |
 | Read a namespace | 0 | 1 | 0 | 0 |
+| Read one issue, its comments or a namespace with a revoked token, on an isolate that had to wait for the revocation record (`read.discarded`) | 1, or 0 | 0, or 1 for a namespace | 0 | 0 |
 | Archive a namespace | 0 | 1 | 1 `put` | 0 |
 | List namespaces, fan-out | 0 | 0 | `k` reads | 0 |
 | Config read, cache miss | 0 | 0 or 1 | 0 | 0 or 1 |
@@ -744,7 +747,7 @@ A unit of work is one invocation: a gateway request, a run of a cached entrypoin
 
 | Event (`span`) | Written | Carries |
 |---|---|---|
-| `gateway` | when the response is returned | identity (`op`, `account`, `namespace`, `token.id`), `outcome`, `status`, `build`, `answer_ms` and where it went (`authentication_ms`, `config_reads_ms`, `entity_ms`, `list_ms`, and the sums by site), `touch.*`, and the request's cost as its objects reported it back: `cost.do_requests`, `cost.statements`, `cost.rows_read`, `cost.rows_written`, `cost.alarms_set`, and `cost.<class>.requests`, `.rows_read`, `.rows_written` for each class reached |
+| `gateway` | when the response is returned (for a read whose answer was discarded, `read.discarded`: when that read has ended, behind the response) | identity (`op`, `account`, `namespace`, `token.id`), `outcome`, `status`, `build`, `answer_ms` and where it went (`authentication_ms`, `config_reads_ms`, `entity_ms`, `list_ms`, and the sums by site), `touch.*`, and the request's cost as its objects reported it back: `cost.do_requests`, `cost.statements`, `cost.rows_read`, `cost.rows_written`, `cost.alarms_set`, and `cost.<class>.requests`, `.rows_read`, `.rows_written` for each class reached |
 | `object` | when the invocation is over, the work behind its reply included | `object` (the class), `method` (or `alarm`), `outcome`, `build`, `jurisdiction`, `account` and `namespace` for an entity that exists, `ran_ms`, `downstream.count` and `downstream_ms` (calls it made), `background_ms`, and everything it used: `cost.statements`, `cost.rows_read`, `cost.rows_written`, `cost.alarms_set`, `cost.alarms_deleted`, `cost.active_ms` (wall time it kept the object active: the proxy for billed duration) |
 | `entry` | when `ListEntry` or `ConfigEntry` has run (a cache miss) | `entrypoint`, `read`, `outcome`, `status`, `build`, `took_ms`, `downstream.count`, `downstream_ms`, a list's statistics, and `cost.*` as on the gateway's event |
 
@@ -776,6 +779,8 @@ Rules for cost:
 | `pool.k`, `pool.version` | From the pool record used |
 | `cache.status` | `Cf-Cache-Status` of the cached entrypoint's response, on lists |
 | `token.token_id` | Token ID. Never log the token |
+| `read.ahead` | `true` when the request's read was started before the revocation record had answered (the isolate held no copy to decide by). Absent otherwise |
+| `read.discarded` | `true` when such a read's answer was thrown away because the token did not pass (`401 token_revoked`, `503 revocations_unavailable`). `touch.*` and `cost.*` on that event still count the read: it did reach an object |
 | `flags.version`, `flags.source`, `flags.reason` | The global flag ruleset this request was decided with: its version (0: none), where it came from (`fresh`, `cache`, `stale`, `defaults`) and, for `defaults`, why (`never_written`, `timeout`, `error`, `undecodable`) |
 | `overrides.source`, `overrides.reason` | The same for the account's flag overrides |
 | `flag.hedge_entity_reads`, `flag.index_await_put` | What each flag was decided to be, on the requests that act on it |

@@ -394,6 +394,10 @@ export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ c
   }));
   return checked;
 };
+// Whether this isolate holds a copy of the account's revocation record recent enough to decide by: a request
+// that finds one does not wait for `readRevocations`.
+export const trustsRevocations = ({ place, account, now }: Readonly<{ place: Place; account: names.Account; now: number }>): boolean =>
+  fresh(revocations.get(inPlace(place, account), now), trustMs()).t === "some";
 export const noteRevocations = ({ place, account, record, now }: Readonly<{ place: Place; account: names.Account; record: RevocationRecord; now: number }>): void =>
   void learnRevocations(inPlace(place, account), record, now);
 

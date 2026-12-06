@@ -24,9 +24,9 @@ import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
 import { bounded, buildId, cachedFetch, call, hedged, named, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
-import { annotate, costAttrs, noted, scoped, summed, touchCounts } from "../telemetry.ts";
-import type { Authn, FlagRecords, Principal } from "./auth.ts";
-import { authenticate, sha256Hex, sign } from "./auth.ts";
+import { annotate, costAttrs, mark, noted, scoped, summed, touchCounts } from "../telemetry.ts";
+import type { Admitted, FlagRecords, Principal } from "./auth.ts";
+import { arrive, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
 import { FLAGS_TAG, followPool, forget, locateNamespace, namespaceTag, noteNamespace, noteOverrides, noteRevocations, noteRuleset, overridesTag, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
 import { readRuleset, writeRuleset } from "./flags.ts";
@@ -822,7 +822,10 @@ const serve = async (c: Call, r: Exclude<Known, OperatorRoute | Readonly<{ t: "t
 
 const withAuth = (a: Answer, touched: Touched): Answer => ({ ...a, touched: [...touched, ...a.touched] });
 
-type Handled = Readonly<{ answer: Answer; attrs: Attrs }>;
+type Served = Readonly<{ answer: Answer; attrs: Attrs }>;
+// `discarded`: the request's read was started ahead of its revocation check and its answer was thrown away
+// (see `authenticated`). What that read touched, known once it has ended: the response does not wait for it.
+type Handled = Served & Readonly<{ discarded: Option<Promise<Touched>> }>;
 
 // ---- audit ------------------------------------------------------------------------------------------
 // Walks one shard of a namespace's issue pool, one page per call, and asks each row's entity whether it
@@ -1155,7 +1158,7 @@ const admitted = async (request: Request, r: Known, run: (sent: Sent) => Promise
 
 type Arrived = Readonly<{ ctx: Ctx; env: Cloudflare.Env; request: Request; route: Known; now: number }>;
 
-const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived & Readonly<{ authn: Extract<Authn, { t: "ok" }> }>): Promise<Handled> => {
+const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived & Readonly<{ authn: Admitted }>): Promise<Served> => {
   const n = need(r);
   const base: Attrs = { op: n.op };
   const principal = authn.principal;
@@ -1188,9 +1191,25 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
   }
 };
 
+// A read of one thing (an issue, a page of its comments, a namespace) costs at most one object read, so it may
+// be started before the token's revocation check has answered (`authenticated`). A list may not: started
+// ahead, a revoked token would cause a fan-out to every shard of a pool. A write never is.
+const readsAhead = (r: Known): boolean => r.t === "issue_get" || r.t === "comment_list" || r.t === "namespace_get";
+
+// Everything decided about a token without I/O is decided before anything is started: its MAC and its expiry
+// (auth.ts `arrive`), and here its scope and actions. Then, when the isolate holds no copy of the revocation
+// record to decide by and has to wait for one (it is new, or was idle), a read of one thing is started at
+// once, alongside that wait, and its answer is released only if the token passes. If it does not (revoked, or
+// the record cannot be read), the read's answer is thrown away unseen and the refusal is the one any other
+// request gets, returned when the revocation answer arrives and not when the read does. Every other request
+// waits for the revocation answer first.
 const authenticated = async (arrived: Arrived): Promise<Handled> => {
   const { ctx, env, request, route: r, now } = arrived;
-  const authn = await authenticate({ ctx, env, header: option(request.headers.get("authorization")), now });
+  const arriving = await arrive({ ctx, env, header: option(request.headers.get("authorization")), now });
+  const ahead = arriving.t === "pending" && readsAhead(r) && T.allows(arriving.claims, need(r).action, names.resourcePath(need(r).resource)) ? some(authorized({ ...arrived, authn: arriving.presumed })) : none;
+  // What the read touched, whatever became of it: a read that threw touched nothing it can report.
+  const reading = map(ahead, (handling) => ({ handling, touching: handling.then((served) => served.answer.touched, (): Touched => []) }));
+  const authn = arriving.t === "decided" ? arriving.authn : await arriving.checked;
   // How long the request waited to know who is asking: the token's check and the revocation record's read.
   const authentication_ms = Date.now() - now;
   switch (authn.t) {
@@ -1203,26 +1222,32 @@ const authenticated = async (arrived: Arrived): Promise<Handled> => {
                 request.headers.has("authorization") ? `${REALM}, error="invalid_token"` : REALM,
               )
             : refuse({ status: authn.status, code: authn.code, message: "the token could not be checked", touched: authn.touched }),
-        attrs: { op: need(r).op, authentication_ms },
+        attrs: { op: need(r).op, authentication_ms, ...(reading.t === "some" ? { "read.ahead": true, "read.discarded": true } : {}) },
+        discarded: map(reading, (started) => started.touching),
       };
     case "ok":
-      return authorized({ ...arrived, authn }).then((handled): Handled => ({ ...handled, attrs: { ...handled.attrs, authentication_ms } }));
+      return match(reading, {
+        none: () => authorized({ ...arrived, authn }),
+        // The answer made under the presumed token, with what reading the revocation record touched put first, as `authorized` puts it.
+        some: (started) => started.handling.then((served): Served => ({ answer: withAuth(served.answer, authn.touched), attrs: { ...served.attrs, "read.ahead": true } })),
+      }).then((served): Handled => ({ ...served, attrs: { ...served.attrs, authentication_ms }, discarded: none }));
   }
 };
 
 export const handle = (ctx: Ctx, env: Cloudflare.Env, request: Request): Promise<Handled> => {
   const r = route(request.method, new URL(request.url).pathname);
   return r.t === "unknown"
-    ? Promise.resolve({ answer: refuse({ status: 404, code: "not_found", message: "no such endpoint", touched: [] }), attrs: { op: "none" } })
+    ? Promise.resolve({ answer: refuse({ status: 404, code: "not_found", message: "no such endpoint", touched: [] }), attrs: { op: "none" }, discarded: none })
     : r.t === "wrong_method"
       ? Promise.resolve({
           answer: { ...refuse({ status: 405, code: "method_not_allowed", message: `this path accepts ${r.allow.join(", ")}`, touched: [] }), headers: { "content-type": "application/json", allow: r.allow.join(", ") } },
           attrs: { op: "none" },
+          discarded: none,
         })
       : r.t === "invalid_name"
-      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_name", message: "a namespace name is 1 to 64 characters and an issue key 1 to 128, from A-Z a-z 0-9 . _ - only", touched: [] }), attrs: { op: "none" } })
+      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_name", message: "a namespace name is 1 to 64 characters and an issue key 1 to 128, from A-Z a-z 0-9 . _ - only", touched: [] }), attrs: { op: "none" }, discarded: none })
       : r.t === "invalid_seq"
-      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_request", message: "a comment is addressed by its seq: a whole number, 1 or more, in plain digits with no sign and no leading zero", touched: [] }), attrs: { op: "none" } })
+      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_request", message: "a comment is addressed by its seq: a whole number, 1 or more, in plain digits with no sign and no leading zero", touched: [] }), attrs: { op: "none" }, discarded: none })
       : authenticated({ ctx, env, request, route: r, now: Date.now() });
 };
 
@@ -1236,12 +1261,14 @@ export default class Gateway extends WorkerEntrypoint {
     const started = Date.now();
     // A 500 is a bug, never an expected answer. If anything throws, say so in telemetry (the error's class
     // only: its text may hold request content) and answer in the service's own error shape.
-    const { answer, attrs } = await handle(this.ctx, this.env, request).catch(
+    const { answer, attrs, discarded } = await handle(this.ctx, this.env, request).catch(
       (e: unknown): Handled => ({
         answer: refuse({ status: 500, code: "internal", message: "an internal error; this is a bug and has been recorded", touched: [] }),
         attrs: { op: "none", "error.unhandled": e instanceof Error ? e.name : "unknown" },
+        discarded: none,
       }),
     );
+    const answer_ms = Date.now() - started;
     // The request's ONE wide event (docs/internals.md "Cost"): everything noted on its span on the way, then
     // who and what, how it ended, the build, the time and where it went, what it touched and what that cost.
     // `answer_ms`: until the response was returned. The span itself also covers what runs behind the answer
@@ -1250,19 +1277,26 @@ export default class Gateway extends WorkerEntrypoint {
     // is checked), the cached config reads, the calls to the entity, the list. Reads made at once overlap, so the
     // parts can add up to more than the whole; each call is also its own `rpc.call` line.
     const waited = (chosen: (key: string) => boolean): number => summed(chosen).total_ms;
-    annotate("gateway", {
-      ...noted(),
-      ...attrs,
-      ...answer.attrs,
-      outcome: answer.outcome,
-      status: answer.status,
-      build: buildId(),
-      answer_ms: Date.now() - started,
-      config_reads_ms: waited((key) => key.startsWith("read.cache.") && key !== "read.cache.list"),
-      entity_ms: waited((key) => key === "rpc.entity"),
-      list_ms: waited((key) => key === "rpc.list"),
-      ...touchCounts(answer.touched),
-      ...costAttrs(answer.touched),
+    const ended: Attrs = { ...attrs, ...answer.attrs, outcome: answer.outcome, status: answer.status, build: buildId(), answer_ms };
+    const event = (touched: Touched): void =>
+      annotate("gateway", {
+        ...noted(),
+        ...ended,
+        config_reads_ms: waited((key) => key.startsWith("read.cache.") && key !== "read.cache.list"),
+        entity_ms: waited((key) => key === "rpc.entity"),
+        list_ms: waited((key) => key === "rpc.list"),
+        ...touchCounts(touched),
+        ...costAttrs(touched),
+      });
+    // A read whose answer was discarded (`authenticated`) is not waited for by the response, and is by the
+    // event: it did touch and cost an object, and the event says so once the read has ended (it is bounded like
+    // any read). How the request ended goes on the span now, as for every request; the one line follows.
+    match(discarded, {
+      none: () => event(answer.touched),
+      some: (touching) => {
+        mark(ended);
+        this.ctx.waitUntil(touching.then((touched) => event([...answer.touched, ...touched])));
+      },
     });
     return new Response(nullable(answer.body), {
       status: answer.status,

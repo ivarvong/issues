@@ -5,11 +5,11 @@
 // a real one back at the door.
 import { exports } from "cloudflare:workers";
 import { afterEach, expect, test, vi } from "vitest";
-import { json, object, str } from "../../src/core/decode.ts";
+import { bool, int, json, object, str } from "../../src/core/decode.ts";
 import * as names from "../../src/core/names.ts";
 import { andThen, getOr, map, none, option, some } from "../../src/core/option.ts";
 import { door } from "../../src/rpc.ts";
-import { errorCode, get, mint, read, send } from "../support/client.ts";
+import { errorCode, get, header, mint, read, send } from "../support/client.ts";
 
 const real = Date.now.bind(Date);
 const clock = { ahead_ms: 0 };
@@ -73,7 +73,7 @@ test("refresh behind the answer: a copy past the refresh age and inside the trus
 });
 
 // The `source` on the last line of one kind ("gate": a write's view of its namespace; "locate": where a request found it).
-const sourceOn = (span: "gate" | "locate", lines: readonly string[]): string =>
+const sourceOn = ({ span, lines }: Readonly<{ span: "gate" | "locate"; lines: readonly string[] }>): string =>
   getOr(map(andThen(andThen(option(lines.findLast((l) => l.includes(`"span":"${span}"`))), json), object({ [`${span}.source`]: str })), (line) => String(line[`${span}.source`])), "no such line");
 
 test("an isolate decides by its copy of a namespace record for LIMITS.trust_ms, as for a revocation record, and by a namespace remembered as missing for MEMO_MS only", async () => {
@@ -88,16 +88,70 @@ test("an isolate decides by its copy of a namespace record for LIMITS.trust_ms, 
   // 6 s on: past the old 5 s and inside the 25. Decided by the copy held, and read again behind the answer.
   clock.ahead_ms += 6_000;
   late(300);
-  expect([(await create("a")).status, sourceOn("gate", lines())]).toEqual([201, "memory"]);
+  expect([(await create("a")).status, sourceOn({ span: "gate", lines: lines() })]).toEqual([201, "memory"]);
   await settle(450);
-  expect([errorCode(await create("b")), sourceOn("gate", lines())]).toEqual(["archived", "memory"]);
+  expect([errorCode(await create("b")), sourceOn({ span: "gate", lines: lines() })]).toEqual(["archived", "memory"]);
   vi.restoreAllMocks();
   const again = vi.spyOn(console, "log").mockImplementation(() => none);
-  const located = async (): Promise<readonly [number, string]> => [(await get(root, "/v1/namespaces/never/issues/a")).status, sourceOn("locate", again.mock.calls.map((c) => String(c[0])))];
+  const located = async (): Promise<readonly [number, string]> => [(await get(root, "/v1/namespaces/never/issues/a")).status, sourceOn({ span: "locate", lines: again.mock.calls.map((c) => String(c[0])) })];
   // A namespace that does not exist: remembered for 5 s, so that one just created elsewhere is not refused for 25.
   expect(await located()).toEqual([404, "config"]);
   age();
   expect(await located()).toEqual([404, "memory"]);
   clock.ahead_ms += 6_000;
   expect(await located()).toEqual([404, "config"]);
+});
+
+// ---- a read started ahead of the revocation check (src/entry/gateway.ts `authenticated`) -------------------
+// An account with one issue, in an isolate that holds no copy of its revocation record recent enough to decide
+// by (the clock is past LIMITS.trust_ms), and config reads that take 300 ms. `order`: what happened when. A read
+// finds its namespace in the isolate's memory at any age, so the one config read it makes is the revocation record's.
+const AHEAD_ISSUE = "/v1/namespaces/n/issues/a";
+type Idle = Readonly<{ root: string; child: Readonly<{ token: string; token_id: string }>; order: string[] }>;
+const idle = async (account: string): Promise<Idle> => {
+  const root = await mint(account);
+  const child = await minted(root);
+  expect((await send(root, "PUT", "/v1/namespaces/n", {}, { "idempotency-key": "n" })).status).toBe(201);
+  expect((await send(root, "PUT", AHEAD_ISSUE, { title: "secret" }, { "idempotency-key": "a" })).status).toBe(201);
+  clock.ahead_ms += 31_000;
+  const order: string[] = [];
+  vi.spyOn(door, "pass").mockImplementation((at, work) => {
+    order.push(...(at === "entity" ? ["entity started"] : []));
+    return at === "config" ? work().then((answer) => settle(300).then(() => (order.push("config answered"), answer))) : pass(at, work);
+  });
+  return { root, child, order };
+};
+
+test("read ahead: with no trusted copy of the revocation record, an issue read is started before the record answers, and released once it has", async () => {
+  const { root, order } = await idle("config-faults-ahead");
+  const spy = vi.spyOn(console, "log").mockImplementation(() => none);
+  const got = await get(root, AHEAD_ISSUE);
+  expect([got.status, read(got, object({ title: str })), order]).toEqual([200, some({ title: "secret" }), ["entity started", "config answered"]]);
+  expect(spy.mock.calls.map((c) => String(c[0])).findLast((l) => l.includes('"span":"gateway"'))).toContain('"read.ahead":true');
+});
+
+test("read ahead, token revoked: 401 token_revoked exactly as when nothing was started, nothing of the issue, and the discarded read is on the ledger", async () => {
+  const { child, order } = await idle("config-faults-discarded");
+  const account = exports.AccountConfigDO.getByName(getOr(map(names.account("config-faults-discarded"), names.accountName), ""));
+  expect((await account.revoke({ t: "token", token_id: child.token_id, expires_at: Math.floor(real() / 1000) + 3_600 })).revoked).toEqual([child.token_id]);
+  const spy = vi.spyOn(console, "log").mockImplementation(() => none);
+  const refused = await get(child.token, AHEAD_ISSUE);
+  expect([refused.status, errorCode(refused), header(refused, "etag"), header(refused, "x-touched"), order]).toEqual([401, "token_revoked", "", "[]", ["entity started", "config answered"]]);
+  // The isolate now holds the record, so the same token's next read is refused before anything is started: the same response.
+  const again = await get(child.token, AHEAD_ISSUE);
+  expect([again.status, again.body, [...again.headers]]).toEqual([refused.status, refused.body, [...refused.headers]]);
+  expect(order).toEqual(["entity started", "config answered"]);
+  await settle(50);
+  const lines = spy.mock.calls.map((c) => String(c[0]));
+  // One event each. The first says what the discarded read touched and cost; the second touched nothing.
+  expect(lines.filter((l) => l.includes('"span":"gateway"')).length).toBe(2);
+  expect(andThen(andThen(option(lines.find((l) => l.includes('"read.discarded":true'))), json), object({ status: int, "read.ahead": bool, "touch.issue": int, "cost.issue.requests": int }))).toEqual(some({ status: 401, "read.ahead": true, "touch.issue": 1, "cost.issue.requests": 1 }));
+  expect(lines.findLast((l) => l.includes('"span":"gateway"'))).not.toContain('"read.');
+});
+
+test("read ahead is for reads: a write in the same situation does not call the issue until the revocation record has answered", async () => {
+  const { root, order } = await idle("config-faults-write-waits");
+  expect((await send(root, "PATCH", AHEAD_ISSUE, { title: "changed" })).status).toBe(200);
+  // two config reads at once, the revocation record and the namespace record (a write's gate), then the issue
+  expect(order).toEqual(["config answered", "config answered", "entity started"]);
 });

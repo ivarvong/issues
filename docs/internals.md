@@ -271,7 +271,9 @@ Three kinds of unit, each with exactly one wide event, written as a log line and
 | `op`, `account`, `namespace`, `token.id`, `jurisdiction` | who and what |
 | `outcome`, `status`, `build` | how it ended, and the build id of the code that ran |
 | `answer_ms` | until the response was returned |
-| `authentication_ms` | of that, until the token was checked (its signature, and the revocation record through the cache) |
+| `authentication_ms` | of that, until the token was checked (its signature, and the revocation record through the cache). With `read.ahead` the read ran during this time, not after it |
+| `read.ahead` | `true`: the isolate held no copy of the revocation record to decide by, and this read of one thing (an issue, its comments, a namespace) was started alongside the wait for it and released once the token passed. Absent otherwise |
+| `read.discarded` | `true`: such a read's answer was thrown away, because the token turned out revoked or the record could not be read. The response (`401`, `503`) did not wait for the read; this event did, so its `touch.*` and `cost.*` say what the read touched and cost |
 | `config_reads_ms`, `entity_ms`, `list_ms` | time waited on cached config reads, on calls to the issue or namespace object, on the list. Sums of calls: calls made at once overlap, so the parts can exceed the whole. Each is also there by site: `rpc.<site>.count`, `.total_ms`, `.max_ms`, `read.cache.<kind>.*` |
 | `touch.*` | the touch ledger's counts, as before |
 | `cost.do_requests` | billed requests to objects made for this request, as reported back: the gateway's own calls, the calls those objects made (the shard put), and the calls a cached entrypoint made when this request's read missed the cache |

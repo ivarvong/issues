@@ -1,6 +1,6 @@
 // Token verification at the edge of core/token.ts: hashing and the MAC need WebCrypto, everything
 // decided about a token is decided in core. Verifying a token on a warm isolate performs no I/O;
-// only the revocation record is read, through the cache.
+// only the revocation record is read, through the cache. `arrive` says whether that read has to be waited for.
 import { memo, fresh } from "../cache.ts";
 import { binaryOf, b64url, bytesOf, hexOf, object, str, unb64url } from "../core/decode.ts";
 import * as names from "../core/names.ts";
@@ -9,7 +9,7 @@ import { andThen, getOr, map, match, none, some } from "../core/option.ts";
 import * as T from "../core/token.ts";
 import type { Touched } from "../core/types.ts";
 import type { LoadedAccount, LoadedRuleset } from "./config.ts";
-import { loadOverrides, loadRuleset, readRevocations } from "./config.ts";
+import { loadOverrides, loadRuleset, readRevocations, trustsRevocations } from "./config.ts";
 
 const text = new TextEncoder();
 
@@ -53,6 +53,17 @@ export type Principal = Readonly<{ t: "magic" }> | Readonly<{ t: "token"; claims
 export type Authn =
   | Readonly<{ t: "ok"; principal: Principal; touched: Touched }>
   | Readonly<{ t: "denied"; status: 401 | 503; code: string; touched: Touched }>;
+export type Admitted = Extract<Authn, { t: "ok" }>;
+// What is known of a request's token once everything that needs no I/O has been checked.
+// `decided`: the whole answer. Nothing had to be waited for (no token, a bad one, an operator's, or this
+// isolate holds a copy of the account's revocation record it decides by), or it was waited for here.
+// `pending`: the token's MAC is good, it has not expired, and the isolate holds no such copy: the record is
+// being read, and `checked` is the answer once it has been. `presumed` is what `checked` will be if the token
+// is not revoked, less what reading the record touched. Only the gateway's reads of one thing act on it
+// (entry/gateway.ts `authenticated`); nothing is released to the client before `checked`.
+export type Arriving =
+  | Readonly<{ t: "decided"; authn: Authn }>
+  | Readonly<{ t: "pending"; claims: T.Claims; presumed: Admitted; checked: Promise<Authn> }>;
 
 // Verified claims, keyed by the token's hash, for at most 5 minutes. Expiry and revocation are still
 // checked on every request.
@@ -67,7 +78,7 @@ const claimsOf = async ({ env, token, hash, now }: Readonly<{ env: Cloudflare.En
   return held.t === "some" ? held : good;
 };
 
-export const authenticate = async ({ ctx, env, header, now }: Readonly<{ ctx: ExecutionContext; env: Cloudflare.Env; header: Option<string>; now: number }>): Promise<Authn> => {
+export const arrive = async ({ ctx, env, header, now }: Readonly<{ ctx: ExecutionContext; env: Cloudflare.Env; header: Option<string>; now: number }>): Promise<Arriving> => {
   // RFC 6750: the credential arrives in the Authorization header with the Bearer scheme, and nowhere else
   // (no query parameter, no body field, no cookie, no custom header). The scheme name is case-insensitive.
   const token = andThen(header, (h) => (/^bearer /i.test(h) ? some(h.slice(7).trim()) : none));
@@ -82,24 +93,32 @@ export const authenticate = async ({ ctx, env, header, now }: Readonly<{ ctx: Ex
     const [ruleset, overrides] = await Promise.all([loadRuleset(ctx, now), loadOverrides({ ctx, place: home, account: a, now })]);
     return { ruleset, account: overrides };
   });
-  const revocations = account.t === "some" ? await readRevocations({ ctx, place: home, account: account.value, now }) : none;
   const denied = (status: 401 | 503, code: string): Authn => ({ t: "denied", status, code, touched: [] });
+  const decided = (authn: Authn): Arriving => ({ t: "decided", authn });
   return magic
-    ? { t: "ok", principal: { t: "magic" }, touched: [] }
+    ? decided({ t: "ok", principal: { t: "magic" }, touched: [] })
     : claims.t === "none" || account.t === "none" || flags.t === "none"
-      ? denied(401, "invalid_token")
-      : match(revocations, {
-          // Unreadable and no copy under an hour old: fail closed.
-          none: () => denied(503, "revocations_unavailable"),
-          some: (r): Authn => {
-            switch (T.validity(claims.value, now, r.value)) {
-              case "valid":
-                return { t: "ok", principal: { t: "token", claims: claims.value, account: account.value, flags: flags.value }, touched: r.touched };
-              case "expired":
-                return denied(401, "token_expired");
-              case "revoked":
-                return denied(401, "token_revoked");
-            }
-          },
-        });
+      ? decided(denied(401, "invalid_token"))
+      : (() => {
+          const admitted = (touched: Touched): Admitted => ({ t: "ok", principal: { t: "token", claims: claims.value, account: account.value, flags: flags.value }, touched });
+          // An expired token is waited for as it always was: only a token good in every other way is `pending`.
+          const waits = T.validity(claims.value, now, T.noRevocations) === "valid" && !trustsRevocations({ place: home, account: account.value, now });
+          const checked = readRevocations({ ctx, place: home, account: account.value, now }).then((revocations) =>
+            match(revocations, {
+              // Unreadable and no copy under an hour old: fail closed.
+              none: () => denied(503, "revocations_unavailable"),
+              some: (r): Authn => {
+                switch (T.validity(claims.value, now, r.value)) {
+                  case "valid":
+                    return admitted(r.touched);
+                  case "expired":
+                    return denied(401, "token_expired");
+                  case "revoked":
+                    return denied(401, "token_revoked");
+                }
+              },
+            }),
+          );
+          return waits ? { t: "pending", claims: claims.value, presumed: admitted([]), checked } : checked.then(decided);
+        })();
 };
