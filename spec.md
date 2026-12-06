@@ -722,6 +722,8 @@ Reads through `ConfigEntry` that are served from cache count as zero. A miss is 
 
 Every authenticated request also reads two feature-flag records ([docs/flags.md](docs/flags.md)): the global ruleset and its account's overrides. Both are config reads through the cache, exactly like revocations: an isolate decides by its copy for up to `LIMITS.trust_ms` (25 s) and refreshes it behind the answer once it is 1 s old, the cache behind it for `CACHE_FLAGS` and `CACHE_OVERRIDES`, and only a miss reaches an object. A miss on the overrides is one call to `AccountConfigDO`; a miss on the ruleset is three calls at once, one to each `FlagReplicaDO` (`flags-0`, `flags-1`, `flags-2`). A flag replica reports itself as class `config` in `touched`, so `touch.config` counts it when it is called directly, which only the operator's flag endpoints do. No request path calls a flag replica or reads overrides directly, and no Durable Object evaluates a flag: the gateway decides once per request and passes plain decisions down. In vitest (no Workers Cache) these reads show as `via: "cache_miss"`, as revocations do.
 
+The global ruleset also carries the fault rules of [docs/chaos.md](docs/chaos.md): which calls to break on purpose, for whose requests, until when. A request is armed with the rules that apply to it from the copy its isolate already holds (no read is added), every call it makes asks what is armed before it is sent, and what is armed travels to the issue's object in the RPC argument. Rules are written by an operator through `GET`, `PUT` and `DELETE /v1/faults` (the last is the kill switch), every rule has an end time at most an hour ahead, and a deploy with `FAULT_INJECTION=off` injects nothing.
+
 ### Rate bounds
 
 - **`IssueDO`:** the operation rate on that one issue.
@@ -785,7 +787,7 @@ Rules for cost:
 - **`ListEntry` root span:** `pool.k`, `shards.read`, `rows.fetched`, `rows.returned`, `refills`, `pool.refetched` (also on its `entry` event).
 - **Each Durable Object method:** `method`, `outcome`, and for entities `revision` and `indexed_revision`.
 - **Each `put` and `remove`:** `id` and `revision`, so shard spans can be matched to an entity when they are not in the same trace.
-- **Every RPC is one `rpc.call` line of its own**, written by the caller and keyed by `call_id`, so several calls to one site in one request never overwrite each other. Every call has `site`, `object` and `kind` (empty for a call that is not yet on the RPC library, except a config read's kind), `outcome`, `took_ms`, `bound_ms`, `caller_build` and `server_build`. A call made through the library ([docs/rpc.md](docs/rpc.md)) adds: `ended` (which limit ended it), `attempts`, `answered_by`, `hedged`, `backoff_ms`, each attempt's `attempt.N.outcome` and `attempt.N.ms`, `skew` (the builds differ), the object's own facts `ran_ms`, `woke` (it loaded its state from storage for this call), `sql_statements`, `rows_read`, `rows_written`, `replayed`, and `transit_ms` (the answering attempt less `ran_ms`). A call that was not answered is also one `rpc.unanswered` line; a second send of a hedged call that is not on the library is one `rpc.hedged` line.
+- **Every RPC is one `rpc.call` line of its own**, written by the caller and keyed by `call_id`, so several calls to one site in one request never overwrite each other. Every call has `site`, `object` and `kind` (empty for a call that is not yet on the RPC library, except a config read's kind), `outcome`, `took_ms`, `bound_ms`, `caller_build` and `server_build`. A call made through the library ([docs/rpc.md](docs/rpc.md)) adds: `ended` (which limit ended it), `attempts`, `answered_by`, `hedged`, `backoff_ms`, each attempt's `attempt.N.outcome` and `attempt.N.ms`, `skew` (the builds differ), the object's own facts `ran_ms`, `woke` (it loaded its state from storage for this call), `sql_statements`, `rows_read`, `rows_written`, `replayed`, and `transit_ms` (the answering attempt less `ran_ms`). A call that was not answered is also one `rpc.unanswered` line; a second send of a hedged call that is not on the library is one `rpc.hedged` line. Every `rpc.call` line has `fault.injected`; a call a fault rule injected into also has `fault.rule`, and the unit of work that made it has `fault.count` and `fault.rules` on its wide event. A gateway request a rule was armed for has `fault.armed`. `node bin/q.ts` leaves armed requests of `internal-*` accounts out of the SLI and counts them apart; armed requests of any other account (a widened rule) stay in it ([docs/chaos.md](docs/chaos.md)).
 - **Every RPC is also summed on the span it was made from,** by site: `rpc.<site>.count`, `rpc.<site>.total_ms`, `rpc.<site>.max_ms`. The sums are per unit of work (a gateway request, a run of `ListEntry` or `ConfigEntry`, an object's invocation), include what runs behind the answer, and are on the unit's wide event.
 - **Each call served by a library-based object** is one `rpc.served` line, and the same fields on the object's span under `rpc.`: `call_id`, `attempt`, `object`, `kind`, `outcome` (`answered`, `unsupported` with a `reason`), both builds and `skew`, `ran_ms`, `woke`, `sql_statements`, `rows_read`, `rows_written`, `replayed`, `rerun` (the same attempt arrived twice: a retry by the runtime).
 - **The gateway's line and span carry `answer_ms`:** the time until the response was returned. The span's own duration also covers `waitUntil` work, so it is not what the client waited.
@@ -834,6 +836,7 @@ src/
     shard.ts            transitions for IndexShard over an abstract row store
     pool.ts             limits, default record, placement, growth and seal steps
     flags.ts            feature flags: registry, records, evaluation, the replicas' agreement on a write and their protocol (docs/flags.md)
+    faults.ts           fault rules: the rule, what may be written, and which fault a call gets (docs/chaos.md)
     merge.ts            top-k merge, dedupe, cursor, fetch size, ETag
   do/
     issue.ts  namespace.ts  shard.ts  account-config.ts  flag-replica.ts
@@ -842,7 +845,7 @@ src/
   entry/
     gateway.ts  list.ts  config.ts  canary.ts
   rpc/                  the RPC library: protocol, policy, client, server (docs/rpc.md). Nothing in it knows this service
-  rpc.ts                bounds, the door, addressing, and the library wired to this service
+  rpc.ts                bounds, the door, addressing, the library wired to this service, and fault rules applied to every call
   telemetry.ts
 test/
   core/                 unit tests for every core module
