@@ -57,6 +57,7 @@ type Call = Readonly<{
   // The id of this request's write: its Idempotency-Key, or one made up once. The same for every attempt.
   op: string;
   touched: Touched; // what authentication touched
+  sent: Sent; // the request's body, read once before the handler runs (see `admitted`)
 }>;
 
 const LIMIT = { title: 256, body: 65_536, labels: 20, label: 64, person: 128, idempotency_key: 128 } as const;
@@ -199,33 +200,41 @@ const showComment = ({ answer, status, touched, listed }: Readonly<{ answer: Opt
 
 // The body as JSON, and a short hash of its bytes: a retry is the same key with the same bytes.
 type Sent = Readonly<{ json: Option<unknown>; hash: string; empty: boolean }>;
-// The body as sent: strict UTF-8, strict JSON, sound text. Anything else reads as no JSON at all, and the
-// request is refused. `hash` identifies the request for Idempotency-Key replays: it is taken over the
-// canonical form of the decoded JSON, so key order and spacing do not make a retry look like a new request.
+// What became of reading the body. `too_large`: it passed LIMITS.body_bytes, declared or while being read.
+// `unread`: the service gave up on it (the upload was too slow, or it broke off).
+type Received = Readonly<{ t: "read"; sent: Sent }> | Readonly<{ t: "too_large" }> | Readonly<{ t: "unread" }>;
 // The body's bytes, read piece by piece and given up on past the cap: a body is never held whole before its
 // size is known. A declared Content-Length above the cap is refused without reading anything.
 const declared = (request: Request): number => getOr(andThen(option(request.headers.get("content-length")), intOf), 0);
-const gather = async (reader: ReadableStreamDefaultReader<Uint8Array>, held: readonly Uint8Array[], size: number): Promise<Option<ArrayBuffer>> => {
+const gather = async (reader: ReadableStreamDefaultReader<Uint8Array>, held: readonly Uint8Array[], size: number): Promise<Result<ArrayBuffer, "too_large">> => {
   const next = await reader.read();
   return next.done
-    ? some(await new Blob([...held]).arrayBuffer())
+    ? ok(await new Blob([...held]).arrayBuffer())
     : size + next.value.byteLength > P.LIMITS.body_bytes
-      ? reader.cancel().then(() => none)
+      ? reader.cancel().then(() => err("too_large" as const))
       : gather(reader, [...held, next.value], size + next.value.byteLength);
 };
-const capped = (request: Request): Promise<Option<ArrayBuffer>> =>
-  declared(request) > P.LIMITS.body_bytes ? Promise.resolve(none) : match(option(request.body), { none: () => Promise.resolve(some(new ArrayBuffer(0))), some: (body: ReadableStream<Uint8Array>) => gather(body.getReader(), [], 0) });
-const bodyOf = async (request: Request): Promise<Sent> => {
-  const bytes = await bounded(capped(request), P.LIMITS.rpc_entity_ms).then((read) => andThen(read, (r) => r));
+const capped = (request: Request): Promise<Result<ArrayBuffer, "too_large">> =>
+  declared(request) > P.LIMITS.body_bytes
+    ? Promise.resolve(err("too_large" as const))
+    : match(option(request.body), { none: () => Promise.resolve(ok(new ArrayBuffer(0))), some: (body: ReadableStream<Uint8Array>) => gather(body.getReader(), [], 0) });
+// The body as sent: strict UTF-8, strict JSON, sound text. Anything else reads as no JSON at all, and the
+// request is refused. `hash` identifies the request for Idempotency-Key replays: it is taken over the
+// canonical form of the decoded JSON, so key order and spacing do not make a retry look like a new request.
+// No bytes at all (the body was not read): no JSON, and not empty either.
+const sentOf = async (bytes: Option<ArrayBuffer>): Promise<Sent> => {
   const text = andThen(bytes, utf8);
   const parsed = andThen(andThen(text, json), (u) => (shallow(u) && soundText(u) ? some(u) : none));
   return { json: parsed, hash: (await sha256Hex(getOr(map(parsed, canonical), getOr(text, "")))).slice(0, 16), empty: getOr(map(bytes, (b) => b.byteLength === 0), false) };
 };
-const readBody = (c: Call): Promise<Sent> => bodyOf(c.request);
+const receive = async (request: Request): Promise<Received> => {
+  const got = await bounded(capped(request), P.LIMITS.rpc_entity_ms);
+  return got.t === "none" ? { t: "unread" } : got.value.t === "err" ? { t: "too_large" } : { t: "read", sent: await sentOf(some(got.value.value)) };
+};
+const readBody = (c: Call): Sent => c.sent;
 // An endpoint that takes no body refuses one: nothing sent is dropped unread.
-// A Content-Length above zero already says there is one, without reading it.
-const noBody = async (request: Request): Promise<Result<true, Refusal>> =>
-  declared(request) <= 0 && (await bodyOf(request)).empty
+const noBody = (request: Request, sent: Sent): Result<true, Refusal> =>
+  declared(request) <= 0 && sent.empty
     ? ok(true)
     : err({ reason: "unexpected body", message: "this endpoint takes no body" });
 
@@ -366,7 +375,7 @@ const gate = async (c: Call, namespace: Namespace): Promise<Gate> => {
 // ---- issues ------------------------------------------------------------------------------------------
 
 const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly<{ key: Key; display_key: string }>>): Promise<Answer> => {
-  const sent = await readBody(c);
+  const sent = readBody(c);
   const input = both(both(noQuery(c.url.searchParams), idemKey(c, true)), createSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   const idem = input.t === "ok" ? input.value[0][1] : none;
@@ -414,7 +423,7 @@ const ifMatch = (c: Call): Result<Option<number>, Refusal> => {
 };
 
 const patchIssue = async (c: Call, namespace: Namespace, key: Key): Promise<Answer> => {
-  const sent = await readBody(c);
+  const sent = readBody(c);
   const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(patchSpec(sent.json), ifMatch(c)));
   const empty = read.t === "ok" && Object.values(read.value[1][0]).every((f) => f.t === "none");
   const input: typeof read = empty
@@ -436,7 +445,7 @@ const patchIssue = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
 
 // Comment writes follow the namespace's gate like every other issue write: none in an archived namespace.
 const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answer> => {
-  const sent = await readBody(c);
+  const sent = readBody(c);
   const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
@@ -456,7 +465,7 @@ const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
 };
 
 const editComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Call; namespace: Namespace; key: Key; seq: number }>): Promise<Answer> => {
-  const sent = await readBody(c);
+  const sent = readBody(c);
   const input = both(noQuery(c.url.searchParams), commentEditSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
@@ -472,7 +481,7 @@ const editComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Ca
 };
 
 const removeComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Call; namespace: Namespace; key: Key; seq: number }>): Promise<Answer> => {
-  const input = both(noQuery(c.url.searchParams), await noBody(c.request));
+  const input = both(noQuery(c.url.searchParams), noBody(c.request, c.sent));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
     ? gated.answer
@@ -614,7 +623,7 @@ const namespaceCreateSpec = fields({
 });
 // A create may carry a body saying where the namespace's issues will live. No body: where the account lives.
 const createNamespace = async (c: Call, namespace: Namespace, display_name: string): Promise<Answer> => {
-  const sent = await readBody(c);
+  const sent = readBody(c);
   const spec = sent.empty ? namespaceCreateSpec(some({})) : namespaceCreateSpec(sent.json);
   const input = both(both(noQuery(c.url.searchParams), spec), idemKey(c, true));
   const idem = input.t === "ok" ? input.value[1] : none;
@@ -639,7 +648,7 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
 };
 
 const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> => {
-  const sent = await readBody(c);
+  const sent = readBody(c);
   const read = both(both(noQuery(c.url.searchParams), idemKey(c, false)), both(namespacePatchSpec(sent.json), ifMatch(c)));
   const empty = read.t === "ok" && Object.values(read.value[1][0]).every((f) => f.t === "none");
   const input: typeof read = empty ? err({ reason: "no fields", message: "give the field to change: archived" }) : read;
@@ -674,8 +683,8 @@ const placeJson = (c: T.Claims): Readonly<Record<string, string>> => ({
 
 // Minting writes nothing and touches nothing. Authority is judged here, on the decoded request: a token may
 // mint within its own scope, whatever that scope is.
-const mintToken = async ({ env, request, principal, now }: Readonly<{ env: Cloudflare.Env; request: Request; principal: Principal; now: number }>): Promise<Answer> => {
-  const body = both(noQuery(new URL(request.url).searchParams), mintSpec((await bodyOf(request)).json));
+const mintToken = async ({ env, request, principal, now, sent }: Readonly<{ env: Cloudflare.Env; request: Request; principal: Principal; now: number; sent: Sent }>): Promise<Answer> => {
+  const body = both(noQuery(new URL(request.url).searchParams), mintSpec(sent.json));
   const minter: T.Minter = principal.t === "magic" ? { t: "magic" } : { t: "token", claims: principal.claims };
   const lacking = body.t === "ok" && principal.t === "magic" && body.value[1].account.t === "none";
   const minted =
@@ -708,7 +717,7 @@ const mintToken = async ({ env, request, principal, now }: Readonly<{ env: Cloud
 };
 
 const revokeToken = async (c: Call): Promise<Answer> => {
-  const sent = await readBody(c);
+  const sent = readBody(c);
   const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
   const config = stubOf({ namespace: c.ctx.exports.AccountConfigDO, place: c.where, name: names.accountName(c.account), bound_ms: P.LIMITS.rpc_config_ms });
   // Exactly one form: {token_id} for one token and every token minted from it, or {before} for every token
@@ -928,10 +937,28 @@ const noHeader = (r: Known, name: string): Refusal =>
 
 // Checked once the token is known to cover the request and before anything is addressed: the handler runs
 // only for a request that carries nothing its endpoint does not take. A GET takes no body.
-const admitted = async (request: Request, r: Known, run: () => Promise<Answer>): Promise<Answer> => {
+// The body is read here, once, for every endpoint, so one place answers for a body past the cap: 413, whether
+// Content-Length declared it (nothing is read) or the bytes passed the cap on the way in. A body the service
+// gave up reading goes on to the handler as no JSON at all, and is refused there like any other body that
+// is not JSON.
+const tooLarge = (): Answer => refuse({ status: 413, code: "payload_too_large", message: "the request body is at most 1 MiB (1,048,576 bytes)", touched: [] });
+const admitted = async (request: Request, r: Known, run: (sent: Sent) => Promise<Answer>): Promise<Answer> => {
   const extra = find(refusedHeaders(r), (name) => request.headers.has(name));
-  const bare = request.method === "GET" ? await noBody(request) : ok<true>(true);
-  return extra.t === "some" ? invalid(noHeader(r, extra.value)) : bare.t === "err" ? invalid(bare.error) : run();
+  const carrying = (sent: Sent): Promise<Answer> => {
+    const bare = request.method === "GET" ? noBody(request, sent) : ok<true>(true);
+    return bare.t === "err" ? Promise.resolve(invalid(bare.error)) : run(sent);
+  };
+  const taken = async (received: Received): Promise<Answer> => {
+    switch (received.t) {
+      case "read":
+        return carrying(received.sent);
+      case "too_large":
+        return tooLarge();
+      case "unread":
+        return carrying(await sentOf(none));
+    }
+  };
+  return extra.t === "some" ? invalid(noHeader(r, extra.value)) : taken(await receive(request));
 };
 
 type Arrived = Readonly<{ ctx: Ctx; env: Cloudflare.Env; request: Request; route: Known; now: number }>;
@@ -944,18 +971,18 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
     case "magic":
       // An operator token mints. It has no account, so it does nothing else.
       return r.t === "token_mint"
-        ? { answer: await admitted(request, r, () => mintToken({ env, request, principal, now })), attrs: base }
+        ? { answer: await admitted(request, r, (sent) => mintToken({ env, request, principal, now, sent })), attrs: base }
         : { answer: insufficient("an operator token only mints tokens"), attrs: base };
     case "token": {
       const attrs: Attrs = { ...base, account: principal.account, jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint, "token.id": principal.claims.token_id, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
-      const c: Call = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), touched: authn.touched };
+      const c: Omit<Call, "sent"> = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), touched: authn.touched };
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace.
       return r.t === "token_mint"
-        ? { answer: await admitted(request, r, () => mintToken({ env, request, principal, now })), attrs }
+        ? { answer: await admitted(request, r, (sent) => mintToken({ env, request, principal, now, sent })), attrs }
         : !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
           ? { answer: insufficient("the token does not allow this"), attrs }
-          : { answer: withAuth(await admitted(request, r, () => serve(c, r)), c.touched), attrs };
+          : { answer: withAuth(await admitted(request, r, (sent) => serve({ ...c, sent }, r)), c.touched), attrs };
     }
   }
 };

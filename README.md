@@ -35,7 +35,7 @@ This is pre-release software: the API can change without notice. The examples be
 ## Conventions
 
 - **Names.** A namespace name is 1 to 64 characters and an issue key 1 to 128, from `A-Z a-z 0-9 . _ -`. The names `.` and `..` cannot be used. Names are case-insensitive: `Fix-Login` and `fix-login` are the same issue, displayed as first written.
-- **Bodies** are JSON objects in UTF-8. Bytes that are not UTF-8, a NUL character or an unpaired surrogate in any string, or nesting deeper than 16 levels, are a `400`: text is stored as sent or not at all. `Content-Type` is not required. `Content-Encoding` is not supported: a body is plain JSON, not compressed. A `GET` takes no body, and neither does a comment `DELETE`: one sent there is a `400`. If a JSON object repeats a key, the last one counts, as in any JSON parser.
+- **Bodies** are JSON objects in UTF-8. Bytes that are not UTF-8, a NUL character or an unpaired surrogate in any string, or nesting deeper than 16 levels, are a `400`: text is stored as sent or not at all. `Content-Type` is not required. `Content-Encoding` is not supported: a body is plain JSON, not compressed. A `GET` takes no body, and neither does a comment `DELETE`: one sent there is a `400`. A body larger than 1 MiB is a `413` on every endpoint. If a JSON object repeats a key, the last one counts, as in any JSON parser.
 - **Methods.** Only the methods in the endpoint table exist: `HEAD` and `OPTIONS` are `405`. This is a server-to-server API with no CORS headers, so a browser page cannot call it directly, and none are planned.
 - **Timestamps** are ISO 8601, UTC.
 - **Lengths** are counted in Unicode code points: an emoji is one character.
@@ -456,6 +456,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 422 | `key_reused` | This `Idempotency-Key` was already used here with a different body | Use a new key for a new write |
 | 409 | `revocation_limit` | The account already holds 1,000 single-token revocations | Revoke by time with `{"before": ...}` |
 | 412 | `precondition_failed` | `If-Match` is not the current revision | Read again, then retry |
+| 413 | `payload_too_large` | The request body is larger than 1 MiB (1,048,576 bytes), on any endpoint | Send a smaller body |
 | 500 | `internal` | A bug in the service. It is recorded | Report it |
 | 503 | `unavailable`, `list_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry with backoff and the same `Idempotency-Key` |
 
@@ -470,7 +471,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | Body, comment body | 65,536 characters |
 | Labels | 20 per issue, 64 characters each |
 | `assignee`, `creator`, `author` | 128 characters |
-| Request body | 512 KiB, refused with `400` before it is parsed |
+| Request body | 1 MiB (1,048,576 bytes); a larger one is refused with `413 payload_too_large` before it is parsed |
 | `per_page` | 100 |
 | Comment text in one page of comments | 1 MiB (1,048,576 bytes of bodies in UTF-8); a page ends early and `Link` gives the next |
 | Token lifetime | 90 days |

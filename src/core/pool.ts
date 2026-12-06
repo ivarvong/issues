@@ -48,9 +48,10 @@ export const LIMITS = {
   // The list lifetime used when a namespace's record cannot be read. See entry/gateway.ts `list`.
   list_max_age_degraded_s: 60,
   list_ms: 10_000,
-  // The most bytes of request body that are read. The largest body the API accepts is about 1 MiB of text,
-  // which JSON escaping can inflate twelvefold; anything larger is refused before it is held in memory.
-  body_bytes: 512 * 1024,
+  // The most bytes of request body that are read: 1 MiB. The largest text field is 65,536 characters, and a
+  // character outside the basic plane written as a pair of JSON escapes is 12 bytes: 786,432 bytes for one
+  // valid `body`. Anything past the cap is answered 413 before it is held in memory.
+  body_bytes: 1024 * 1024,
   // The most comment text one page of comments carries, in UTF-8 bytes of the bodies. A page ends before the
   // comment that would pass it, and always holds at least one comment. Without it a page of 100 comments of
   // 65,536 four-byte characters is 26 MB.

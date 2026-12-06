@@ -138,7 +138,7 @@ const BAD_VALUES: readonly string[] = [
 // Heavy values, built once. Each is named, so a report can say which one without printing it.
 const HEAVY: readonly (readonly [string, string])[] = [
   ["twice the limit of 'a'", quote("a".repeat(2 * MAX_TEXT))],
-  ["past the request bound of 'a'", quote("a".repeat(9 * MAX_TEXT))],
+  ["past the request bound of 'a'", quote("a".repeat(17 * MAX_TEXT))],
   [`${MAX_TEXT} x 'a'`, quote("a".repeat(MAX_TEXT))],
   [`${MAX_TEXT + 1} x 'a'`, quote("a".repeat(MAX_TEXT + 1))],
   [`${MAX_TEXT} x U+00E9 (2 bytes each)`, quote("é".repeat(MAX_TEXT))],
@@ -617,6 +617,7 @@ const CODES: Readonly<Record<string, readonly string[]>> = {
   "405": ["method_not_allowed"],
   "409": ["conflict", "archived", "revocation_limit"],
   "412": ["precondition_failed"],
+  "413": ["payload_too_large"],
   "422": ["key_reused"],
   "503": ["unavailable", "list_unavailable", "revocations_unavailable"],
 };
@@ -1048,7 +1049,7 @@ test("after the fuzz, everything stored reads back", async () => {
 
 // ---- named cases ---------------------------------------------------------------------------------------
 // REGRESSIONS: requests that once broke the promise, each shrunk to the smallest one that did. DENSE: bodies
-// too slow to draw thousands of times, just under the largest body the service reads (512 KiB) and packed with
+// too slow to draw thousands of times, just under the largest body the service reads (1 MiB) and packed with
 // as many values as fit. All are fired at the seeded world and judged exactly as a shot is.
 type Named = Readonly<{ name: string; method: string; path: string; headers: readonly HeaderPair[]; payload: Payload }>;
 const REGRESSIONS: readonly Named[] = [
@@ -1069,12 +1070,12 @@ const REGRESSIONS: readonly Named[] = [
     payload: textBody("`labels` = objects 100,000 deep", `{"labels":${nestObject(100_000)}}`),
   },
 ];
-const CAP = 512 * 1024;
+const CAP = 1024 * 1024;
 const packed = (unit: string, open: string, close: string): string => `${open}${`${unit},`.repeat(Math.floor((CAP - open.length - close.length - unit.length - 64) / (unit.length + 1)))}${unit}${close}`;
 const DENSE: readonly Named[] = [
-  { name: "512 KiB of empty arrays", method: "PUT", path: "/v1/namespaces/fz/issues/dense", headers: [["idempotency-key", "dense"]], payload: textBody("[[],[],...] just under 512 KiB", packed("[]", "[", "]")) },
-  { name: "512 KiB of empty arrays in `labels`", method: "PATCH", path: "/v1/namespaces/fz/issues/one", headers: [], payload: textBody("`labels` = [[],[],...] just under 512 KiB", packed("[]", '{"labels":[', "]}")) },
-  { name: "512 KiB of arrays 15 deep", method: "POST", path: "/v1/namespaces/fz/issues/one/comments", headers: [], payload: textBody("15-deep arrays, just under 512 KiB", packed(nest("[", "]", 15), "[", "]")) },
+  { name: "1 MiB of empty arrays", method: "PUT", path: "/v1/namespaces/fz/issues/dense", headers: [["idempotency-key", "dense"]], payload: textBody("[[],[],...] just under 1 MiB", packed("[]", "[", "]")) },
+  { name: "1 MiB of empty arrays in `labels`", method: "PATCH", path: "/v1/namespaces/fz/issues/one", headers: [], payload: textBody("`labels` = [[],[],...] just under 1 MiB", packed("[]", '{"labels":[', "]}")) },
+  { name: "1 MiB of arrays 15 deep", method: "POST", path: "/v1/namespaces/fz/issues/one/comments", headers: [], payload: textBody("15-deep arrays, just under 1 MiB", packed(nest("[", "]", 15), "[", "]")) },
 ];
 
 test.each([...REGRESSIONS, ...DENSE])("named case: $name", async (named) => {
