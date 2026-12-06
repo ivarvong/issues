@@ -1,5 +1,7 @@
 # Issues
 
+**New here? Start with the [quickstart](docs/quickstart.md).**
+
 An issue tracker you talk to over HTTPS and JSON, built for programs and agents: every write is safe to retry, every refusal says what was wrong, and a single issue is always read current.
 
 ```
@@ -19,7 +21,7 @@ curl -X PATCH "$B/v1/namespaces/backend/issues/fix-login" -H "$H" -H 'If-Match: 
 curl          "$B/v1/namespaces/backend/issues?state=all" -H "$H"
 ```
 
-This is pre-release software: the API can change without notice. The examples below are real exchanges with the production service, captured on 2026-12-05.
+This is pre-release software: the shape of the API may change, and a change is announced on the repository's [GitHub issues](https://github.com/ivarvong/issues/issues). The examples below are real exchanges with the production service, captured on 2026-12-05.
 
 **Contents:** [What you can rely on](#what-you-can-rely-on) · [Conventions](#conventions) · [Authentication](#authentication) · [Endpoints](#endpoints) · [Writes](#writes) · [Issues](#issues) · [Comments](#comments) · [Lists](#lists) · [Namespaces](#namespaces) · [Tokens](#tokens) · [Errors](#errors) · [Limits](#limits) · [Reliability](#reliability) · [For agents](#for-agents) · [Known limits](#known-limits)
 
@@ -484,7 +486,7 @@ There is no request rate limit today.
 
 - **A `500` is a bug.** The service is built never to answer one.
 - **A `503` means part of the service did not answer within its time bound**, so a request never hangs: a read is answered within 1 second, a write within 2 and a list within 3.5, and a server that must first load your token's revocations and the namespace's record can take up to 2.5 seconds more (3.5, 4.5 and 6 seconds at the very most). Before it answers `503` the service has already tried again where that is safe. Every `503` carries `Retry-After: 1`. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
-- **Alpha: the data is reset without notice.** Until release, a deploy may empty the service and invalidate every token. Each reset is announced on [issue #6](https://github.com/ivarvong/issues/issues/6) after the fact. Do not keep anything here you cannot recreate.
+- **Alpha: stored data is kept across deploys.** The shape of the API may still change before release; a change is announced on the repository's [GitHub issues](https://github.com/ivarvong/issues/issues).
 - **Objective:** 99.9% of requests answered without a server error while the service is in alpha, and 99.99% at release.
 - **Typical latency** inside the service: read 7 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 500 ms for the list index, and normally hears back in about 70 ms). Reuse connections: a new connection (TCP and TLS) added 42 to 47 ms at the median in our measurements, more than the read itself. Many HTTP clients close a connection idle for a few seconds (Node's `fetch` after 4), so a client that calls less often than that pays it every time unless its keep-alive is lengthened.
 
