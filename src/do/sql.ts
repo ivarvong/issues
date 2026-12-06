@@ -3,8 +3,14 @@ import type { Decoder } from "../core/decode.ts";
 import { object, str } from "../core/decode.ts";
 import type { Option } from "../core/option.ts";
 import { head, somes } from "../core/option.ts";
-import type { Sql } from "../rpc/sqlite.ts";
-import { annotate } from "../telemetry.ts";
+import type { Counted, Sql } from "../rpc/sqlite.ts";
+import { counted } from "../rpc/sqlite.ts";
+import { NOTHING_SPENT, annotate, spend } from "../telemetry.ts";
+
+// THE way an object reaches its SQLite: every Durable Object class makes one of these from `ctx.storage.sql`
+// and runs every statement through it. Each statement is run to its end and its rows read and written are
+// charged to the invocation that ran it (telemetry.ts `spend`; docs/internals.md "Cost").
+export const metered = (sql: SqlStorage): Counted => counted({ sql, tell: (statement) => spend({ ...NOTHING_SPENT, ...statement }) });
 
 type Asked<T> = Readonly<{ sql: Sql; decoder: Decoder<T>; query: string; bindings: readonly SqlStorageValue[] }>;
 

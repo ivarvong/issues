@@ -16,7 +16,8 @@ import type { Address, Namespace, Sending, Sent } from "./rpc/client.ts";
 import { send as sendWith } from "./rpc/client.ts";
 import type { Faults, Sink, Tagged } from "./rpc/protocol.ts";
 import { noFaults } from "./rpc/protocol.ts";
-import { line, mark, scoped, tally } from "./telemetry.ts";
+import { touchedOf } from "./core/cost.ts";
+import { costAttrs, line, mark, noted, scoped, summed, tally } from "./telemetry.ts";
 
 // none: the call failed or outlived its bound. Either way the outcome is unknown.
 export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T>> => {
@@ -144,12 +145,31 @@ export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonl
   return got;
 };
 // The entrypoint behind the cache, measured: it runs only when the cache did not answer by itself.
-// It is an invocation of its own, so the calls it makes are summed on its own span (telemetry.ts `scoped`).
-export const origin = ({ read, place, work }: Readonly<{ read: string; place: Place; work: () => Promise<Response> }>): Promise<Response> =>
+// It is an invocation of its own, and so one unit of work (telemetry.ts `scoped`): the calls it makes are summed
+// on its own span, and it writes ONE wide event, `span: "entry"`: which entrypoint and read, how it ended, the
+// build, how long it took and how long its calls took in all (`downstream_ms`; they run at once, so that can be
+// more than `took_ms`), everything noted on its span (a list's shards read and rows fetched, the sums by site),
+// and what the objects it called say they cost (`cost.*`, from the same `touched` it returns in X-Touched).
+export const origin = ({ entrypoint, read, place, work }: Readonly<{ entrypoint: "ListEntry" | "ConfigEntry"; read: string; place: Place; work: () => Promise<Response> }>): Promise<Response> =>
   scoped(async () => {
     const started = Date.now();
     const res = await work();
-    noteRead({ layer: "origin", read, cache: "", status: res.status, took_ms: Date.now() - started, jurisdiction: place.jurisdiction, policy: policyOf(res) });
+    const took_ms = Date.now() - started;
+    noteRead({ layer: "origin", read, cache: "", status: res.status, took_ms, jurisdiction: place.jurisdiction, policy: policyOf(res) });
+    const calls = summed((key) => key.startsWith("rpc."));
+    line("entry", {
+      ...noted(),
+      entrypoint,
+      read,
+      outcome: res.status < 400 ? "ok" : String(res.status),
+      status: res.status,
+      build: buildId(),
+      jurisdiction: place.jurisdiction,
+      took_ms,
+      "downstream.count": calls.count,
+      downstream_ms: calls.total_ms,
+      ...costAttrs(getOr(andThen(andThen(option(res.headers.get("x-touched")), json), touchedOf), [])),
+    });
     return res;
   });
 

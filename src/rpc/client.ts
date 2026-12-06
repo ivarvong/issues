@@ -249,7 +249,7 @@ export const send = async <M extends Tagged, R>({ client, protocol, address, sit
       // true: a fault was injected into at least one attempt of this call, so its failure (or slowness) was asked for.
       "fault.injected": injected.size > 0,
       ...getOr(
-        map(facts, (f): Fields => ({ ran_ms: f.ran_ms, transit_ms: Math.max(0, answer_ms - f.ran_ms), woke: f.woke, sql_statements: f.sql_statements, replayed: f.replayed })),
+        map(facts, (f): Fields => ({ ran_ms: f.ran_ms, transit_ms: Math.max(0, answer_ms - f.ran_ms), woke: f.woke, sql_statements: f.sql_statements, rows_read: f.rows_read, rows_written: f.rows_written, replayed: f.replayed })),
         {},
       ),
     },

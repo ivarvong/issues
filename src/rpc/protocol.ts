@@ -37,13 +37,17 @@ export type Unsupported = (typeof UNSUPPORTED)[number];
 //                   step that does none reads 0)
 //   woke            the object had to load its state from storage for this call
 //   sql_statements  statements run for this call, where the store counts them
+//   rows_read       rows those statements read, and
+//   rows_written    rows they wrote, as their cursors counted them (what the platform bills; sqlite.ts)
 //   replayed        the reply came from the reply memory: the step did not run again
 //   rerun           this same attempt of this operation was seen before: a retry made by the runtime
 //   fault           the kind of fault injected at the object for this call ("": none)
-export type Facts = Readonly<{ server_build: string; ran_ms: number; woke: boolean; sql_statements: number; replayed: boolean; rerun: boolean; fault: string }>;
+export type Facts = Readonly<{ server_build: string; ran_ms: number; woke: boolean; sql_statements: number; rows_read: number; rows_written: number; replayed: boolean; rerun: boolean; fault: string }>;
 // An object from before the fault hook says nothing of faults: that is none, not an undecodable reply.
 const tolerant: Decoder<string> = (u) => some(getOr(str(u), ""));
-export const factsOf: Decoder<Facts> = object({ server_build: str, ran_ms: num, woke: bool, sql_statements: int, replayed: bool, rerun: bool, fault: tolerant });
+// An object from before it counted rows says nothing of them: that is zero, not an undecodable reply.
+const uncounted: Decoder<number> = (u) => some(getOr(int(u), 0));
+export const factsOf: Decoder<Facts> = object({ server_build: str, ran_ms: num, woke: bool, sql_statements: int, rows_read: uncounted, rows_written: uncounted, replayed: bool, rerun: bool, fault: tolerant });
 export type Wire = Readonly<{ t: "answered"; reply: unknown; facts: Facts }> | Readonly<{ t: "unsupported"; reason: Unsupported; facts: Facts }>;
 export const wireOf: Decoder<Wire> = variant<Wire>({ answered: { reply: anything, facts: factsOf }, unsupported: { reason: oneOf(UNSUPPORTED), facts: factsOf } });
 

@@ -2,19 +2,20 @@
 // reached through the real client over a namespace that hands out stubs made here.
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "vitest";
+import { ONE_CALL, costIn } from "../../src/core/cost.ts";
 import { int, object } from "../../src/core/decode.ts";
 import type { Option } from "../../src/core/option.ts";
-import { getOr, none, option, some } from "../../src/core/option.ts";
+import { getOr, map, none, option, some } from "../../src/core/option.ts";
 import type { Client, Namespace, Sent, Wired } from "../../src/rpc/client.ts";
 import { send } from "../../src/rpc/client.ts";
 import type { Policy } from "../../src/rpc/policy.ts";
 import { attemptBound, backoffCeiling, policy, problemsOf, runtimeRetry, schedule, worstCase } from "../../src/rpc/policy.ts";
 import type { Call, Fault, Faults, Fields, Protocol, Wire } from "../../src/rpc/protocol.ts";
-import { noFaults } from "../../src/rpc/protocol.ts";
+import { factsOf, noFaults } from "../../src/rpc/protocol.ts";
 import type { Replies, Server } from "../../src/rpc/server.ts";
 import { serverOf } from "../../src/rpc/server.ts";
 import type { Sql } from "../../src/rpc/sqlite.ts";
-import { sqlReplies } from "../../src/rpc/sqlite.ts";
+import { NOTHING_SPENT, sqlReplies } from "../../src/rpc/sqlite.ts";
 
 // ---- a protocol in a dozen lines: a counter --------------------------------------------------------------
 type Message = Readonly<{ t: "get" }> | Readonly<{ t: "add"; by: number }>;
@@ -34,7 +35,7 @@ const counter = (replies: (clock: { now: number }) => Option<Replies>): Counter 
   const server = serverOf<Message, Reply, number>({
     protocol: COUNTER,
     step,
-    store: { transaction: (work) => work(), load: () => ((disk.loads += 1), disk.count), save: ({ after }) => void (disk.count = after), statements: () => 0 },
+    store: { transaction: (work) => work(), load: () => ((disk.loads += 1), disk.count), save: ({ after }) => void (disk.count = after), spent: () => NOTHING_SPENT },
     replies: replies(clock),
     observe: () => none,
     faults: (attempt) => chaos.faults(attempt),
@@ -60,7 +61,7 @@ const call = (message: unknown, operation_id: string): Call => ({ message, call_
 test("the shell: a message is decoded, stepped and answered with the server's facts; what it cannot read is `unsupported`, changes nothing and never throws", async () => {
   const { server, stored, loads, lines } = counter(remembering({ max_count: 8, max_age_ms: 1_000 }));
   const first = await server.handle(call({ t: "add", by: 2 }, "a"));
-  expect(first).toEqual({ t: "answered", reply: { count: 2 }, facts: { server_build: "build-server", ran_ms: 0, woke: true, sql_statements: 0, replayed: false, rerun: false, fault: "" } });
+  expect(first).toEqual({ t: "answered", reply: { count: 2 }, facts: { server_build: "build-server", ran_ms: 0, woke: true, sql_statements: 0, rows_read: 0, rows_written: 0, replayed: false, rerun: false, fault: "" } });
   // the state is held in memory from then on: no second load, and the same (operation, attempt) again is a re-run
   const again = await server.handle(call({ t: "get" }, "b"));
   const rerun = await server.handle(call({ t: "get" }, "b"));
@@ -255,7 +256,14 @@ test("a reply lost after the step was committed: an `add`, which is not idempote
   const plain = { count: 0 };
   const chaos = { faults: firstAttempt("server", { t: "reply_lost" }) };
   const NAIVE: Protocol<Message, Reply> = { ...COUNTER, idempotency: { get: "natural", add: "natural" } };
-  const server = serverOf<Message, Reply, number>({ protocol: NAIVE, step, store: { transaction: (work) => work(), load: () => plain.count, save: ({ after }) => void (plain.count = after), statements: () => 0 }, replies: none, observe: () => none, faults: (attempt) => chaos.faults(attempt), build: () => "b", sink: () => none, now: Date.now });
+  const server = serverOf<Message, Reply, number>({ protocol: NAIVE, step, store: { transaction: (work) => work(), load: () => plain.count, save: ({ after }) => void (plain.count = after), spent: () => NOTHING_SPENT }, replies: none, observe: () => none, faults: (attempt) => chaos.faults(attempt), build: () => "b", sink: () => none, now: Date.now });
   const sent = await sendTo(world((_stub, call_) => server.handle(call_)), { t: "add", by: 1 });
   expect([sent.t, plain.count]).toEqual(["answered", 2]);
+});
+
+// ---- cost, across version skew (docs/internals.md "Cost") ------------------------------------------------
+test("an object from before costs were counted is read as one call that used nothing, never as a failure", () => {
+  expect(costIn({ cls: "issue", name: "n", via: "direct" })).toEqual(ONE_CALL);
+  expect(costIn({ cls: "issue", name: "n", via: "direct", cost: { rows_written: 3 } })).toEqual({ ...ONE_CALL, rows_written: 3 });
+  expect(map(factsOf({ server_build: "b", ran_ms: 1, woke: false, sql_statements: 2, replayed: false, rerun: false }), (facts) => [facts.rows_read, facts.rows_written])).toEqual(some([0, 0]));
 });

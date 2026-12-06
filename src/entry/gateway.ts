@@ -4,7 +4,7 @@
 // (writes only), read the cached pool record and pick two shards (calls that may send a row), then call
 // the one IssueDO by name. Nothing here calls NamespaceDO or AccountConfigDO on an issue path.
 import { WorkerEntrypoint } from "cloudflare:workers";
-import type { Decoder } from "../core/decode.ts";
+import { touchedOf } from "../core/cost.ts";
 import { anything, array, bool, canonical, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
 import * as F from "../core/flags.ts";
@@ -22,9 +22,9 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { bounded, cachedFetch, call, hedged, named, stubOf } from "../rpc.ts";
+import { bounded, buildId, cachedFetch, call, hedged, named, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
-import { annotate, scoped, touchCounts } from "../telemetry.ts";
+import { annotate, costAttrs, noted, scoped, summed, touchCounts } from "../telemetry.ts";
 import type { Authn, FlagRecords, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
@@ -577,7 +577,6 @@ const listing = async ({ call: c, pool, kind, default_state, max_age }: Readonly
 };
 
 const CACHED = ["HIT", "STALE", "UPDATING"];
-const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "namespace", "shard", "config"]), name: str, via: oneOf(["direct", "cache_miss"]) }));
 
 // How long a list may be served from cache is the service's own rule, applied by the list route (see
 // `cacheControl` in entry/list.ts): the gateway asks for 0 more. The exception is a namespace whose state
@@ -1192,6 +1191,8 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
 const authenticated = async (arrived: Arrived): Promise<Handled> => {
   const { ctx, env, request, route: r, now } = arrived;
   const authn = await authenticate({ ctx, env, header: option(request.headers.get("authorization")), now });
+  // How long the request waited to know who is asking: the token's check and the revocation record's read.
+  const authentication_ms = Date.now() - now;
   switch (authn.t) {
     case "denied":
       return {
@@ -1202,10 +1203,10 @@ const authenticated = async (arrived: Arrived): Promise<Handled> => {
                 request.headers.has("authorization") ? `${REALM}, error="invalid_token"` : REALM,
               )
             : refuse({ status: authn.status, code: authn.code, message: "the token could not be checked", touched: authn.touched }),
-        attrs: { op: need(r).op },
+        attrs: { op: need(r).op, authentication_ms },
       };
     case "ok":
-      return authorized({ ...arrived, authn });
+      return authorized({ ...arrived, authn }).then((handled): Handled => ({ ...handled, attrs: { ...handled.attrs, authentication_ms } }));
   }
 };
 
@@ -1241,9 +1242,28 @@ export default class Gateway extends WorkerEntrypoint {
         attrs: { op: "none", "error.unhandled": e instanceof Error ? e.name : "unknown" },
       }),
     );
+    // The request's ONE wide event (docs/internals.md "Cost"): everything noted on its span on the way, then
+    // who and what, how it ended, the build, the time and where it went, what it touched and what that cost.
     // `answer_ms`: until the response was returned. The span itself also covers what runs behind the answer
     // (waitUntil: flag refreshes, purges, pool follow-ups), so its duration is not what the client waited.
-    annotate("gateway", { ...attrs, ...answer.attrs, outcome: answer.outcome, status: answer.status, answer_ms: Date.now() - started, ...touchCounts(answer.touched) });
+    // Where it went, as far as it was spent waiting on something else: `authentication_ms` (set where the token
+    // is checked), the cached config reads, the calls to the entity, the list. Reads made at once overlap, so the
+    // parts can add up to more than the whole; each call is also its own `rpc.call` line.
+    const waited = (chosen: (key: string) => boolean): number => summed(chosen).total_ms;
+    annotate("gateway", {
+      ...noted(),
+      ...attrs,
+      ...answer.attrs,
+      outcome: answer.outcome,
+      status: answer.status,
+      build: buildId(),
+      answer_ms: Date.now() - started,
+      config_reads_ms: waited((key) => key.startsWith("read.cache.") && key !== "read.cache.list"),
+      entity_ms: waited((key) => key === "rpc.entity"),
+      list_ms: waited((key) => key === "rpc.list"),
+      ...touchCounts(answer.touched),
+      ...costAttrs(answer.touched),
+    });
     return new Response(nullable(answer.body), {
       status: answer.status,
       // Responses are per token: never stored by a shared cache, and revalidated (ETag) by a private one.

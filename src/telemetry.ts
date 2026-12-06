@@ -1,41 +1,115 @@
-// Workers Observability only. A small fixed vocabulary of attributes on the active span, and one
-// structured log line per Durable Object transition. Never a token, a body or free text.
+// Workers Observability only. A small fixed vocabulary of attributes on the active span, one wide event per
+// unit of work, and one structured log line per Durable Object transition. Never a token, a body or free text.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { tracing } from "cloudflare:workers";
 import type { Entity } from "./core/entity.ts";
-import { getOr, map, option } from "./core/option.ts";
+import { costIn, sum } from "./core/cost.ts";
+import type { Option } from "./core/option.ts";
+import { getOr, map, none, option } from "./core/option.ts";
 import type { Touched } from "./core/types.ts";
 
 export type Attrs = Readonly<Record<string, string | number | boolean>>;
 
-// Sets attributes on the invocation's root span (or the active custom span), and logs the same line so
-// the local loop and prod read the same vocabulary.
-export const annotate = (span: string, attrs: Attrs): void => {
-  map(option(tracing.getActiveSpan()), (active) => active.setAttributes({ ...attrs }));
-  console.log(JSON.stringify({ span, ...attrs }));
-};
+// ---- one unit of work ------------------------------------------------------------------------------------
+// A unit of work is one invocation: a gateway request, a cached entrypoint's fetch, an object's method or alarm.
+// `scoped` opens it, and it follows the work through every await, waitUntil included (AsyncLocalStorage). It
+// gathers what the unit's ONE wide event says (docs/internals.md "Cost"):
+//   noted    every attribute set on the span during the unit, by whichever line set it
+//   sums     what happens several times, summed by key: `<key>.count`, `<key>.total_ms`, `<key>.max_ms`
+//   spent    storage used: SQL statements and the rows they read and wrote (the counted port, src/do/sql.ts),
+//            and alarms set and deleted
+//   behind   the work the unit left running when it replied; the unit is over when all of it has ended
+type Sum = Readonly<{ count: number; total_ms: number; max_ms: number }>;
+export type Spending = Readonly<{ statements: number; rows_read: number; rows_written: number; alarms_set: number; alarms_deleted: number }>;
+export const NOTHING_SPENT: Spending = { statements: 0, rows_read: 0, rows_written: 0, alarms_set: 0, alarms_deleted: 0 };
+type Unit = { readonly sums: Map<string, Sum>; readonly noted: Map<string, string | number | boolean>; spent: Spending; readonly behind: Promise<unknown>[] };
+const units = new AsyncLocalStorage<Unit>();
+const unit = (): Option<Unit> => option(units.getStore());
+export const scoped = <T>(work: () => T): T => units.run({ sums: new Map<string, Sum>(), noted: new Map<string, string | number | boolean>(), spent: NOTHING_SPENT, behind: [] }, work);
+// `method` and `outcome` name the line they are on, and a unit has several lines: its wide event states its own.
+const OWN = ["method", "outcome"];
+const note = (attrs: Attrs): void => void map(unit(), (held) => Object.entries(attrs).forEach(([key, value]) => (OWN.includes(key) ? none : held.noted.set(key, value))));
+export const noted = (): Attrs => getOr(map(unit(), (held) => Object.fromEntries(held.noted)), {});
 
 // Attributes only, no log line: for things recorded on every call, where a line each would be too many.
-export const mark = (attrs: Attrs): void => void map(option(tracing.getActiveSpan()), (active) => active.setAttributes({ ...attrs }));
+// They go on the invocation's root span (or the active custom span), and into the unit's wide event.
+export const mark = (attrs: Attrs): void => {
+  map(option(tracing.getActiveSpan()), (active) => active.setAttributes({ ...attrs }));
+  note(attrs);
+};
+
+// Sets attributes as `mark` does, and logs the same line so the local loop and prod read the same vocabulary.
+export const annotate = (span: string, attrs: Attrs): void => {
+  mark(attrs);
+  console.log(JSON.stringify({ span, ...attrs }));
+};
 
 // A log line and nothing else: for what happens several times in one invocation, where attributes on the span
 // would overwrite each other. The line is in the same trace, under the span it was written from.
 export const line = (span: string, attrs: Attrs): void => console.log(JSON.stringify({ span, ...attrs }));
 
-// What happens several times in one invocation is also summed on its span, by key: `<key>.count`,
-// `<key>.total_ms`, `<key>.max_ms`. The sums belong to one invocation: `scoped` opens them (an entrypoint's
-// fetch does), and they follow its work through every await, waitUntil included (AsyncLocalStorage). Outside
-// any scope (an object calling another) there are only the lines.
-type Sum = Readonly<{ count: number; total_ms: number; max_ms: number }>;
-const sums = new AsyncLocalStorage<Map<string, Sum>>();
-export const scoped = <T>(work: () => T): T => sums.run(new Map<string, Sum>(), work);
+// What happens several times in one unit is summed on its span, by key. Outside any unit there are only the lines.
 export const tally = ({ key, took_ms }: Readonly<{ key: string; took_ms: number }>): void =>
-  void map(option(sums.getStore()), (held) => {
-    const was = getOr(option(held.get(key)), { count: 0, total_ms: 0, max_ms: 0 });
+  void map(unit(), (held) => {
+    const was = getOr(option(held.sums.get(key)), { count: 0, total_ms: 0, max_ms: 0 });
     const now: Sum = { count: was.count + 1, total_ms: was.total_ms + took_ms, max_ms: Math.max(was.max_ms, took_ms) };
-    held.set(key, now);
+    held.sums.set(key, now);
     mark({ [`${key}.count`]: now.count, [`${key}.total_ms`]: now.total_ms, [`${key}.max_ms`]: now.max_ms });
   });
+// The sums whose key `chosen` picks, added up: how many, and how long in all. The times of things that ran at
+// once add up to more than the clock did.
+export const summed = (chosen: (key: string) => boolean): Readonly<{ count: number; total_ms: number }> =>
+  getOr(map(unit(), (held) => [...held.sums].filter(([key]) => chosen(key))), []).reduce((total, [, each]) => ({ count: total.count + each.count, total_ms: total.total_ms + each.total_ms }), { count: 0, total_ms: 0 });
+
+// Storage used by this unit. Outside any unit it is not counted.
+export const spend = (more: Spending): void =>
+  void map(unit(), (held) => {
+    held.spent = {
+      statements: held.spent.statements + more.statements,
+      rows_read: held.spent.rows_read + more.rows_read,
+      rows_written: held.spent.rows_written + more.rows_written,
+      alarms_set: held.spent.alarms_set + more.alarms_set,
+      alarms_deleted: held.spent.alarms_deleted + more.alarms_deleted,
+    };
+  });
+export const spent = (): Spending => getOr(map(unit(), (held) => held.spent), NOTHING_SPENT);
+// Work this unit leaves running behind its reply. `ended` resolves when all of it has, whatever became of it,
+// including work that such work started in turn.
+export const behind = (work: Promise<unknown>): void =>
+  void map(unit(), (held) =>
+    held.behind.push(
+      work.then(
+        () => none,
+        () => none,
+      ),
+    ),
+  );
+export const ended = (): Promise<void> => {
+  const running = getOr(map(unit(), (held) => held.behind.splice(0)), []);
+  return running.length === 0 ? Promise.resolve() : Promise.all(running).then(ended);
+};
+
+// What a request cost in Durable Objects, added up from what each object it reached reported back on its entry
+// in `touched` (core/cost.ts): in all, and by class, for the classes it reached. Only what was reported back: an object's work after its
+// reply, a call that was not answered and the losing send of a hedged call are on the objects' own wide events.
+const CLASSES = ["issue", "namespace", "shard", "config"] as const;
+export const costAttrs = (touched: Touched): Attrs => {
+  const all = sum(touched.map(costIn));
+  return {
+    "cost.do_requests": all.requests,
+    "cost.statements": all.statements,
+    "cost.rows_read": all.rows_read,
+    "cost.rows_written": all.rows_written,
+    "cost.alarms_set": all.alarms_set,
+    ...Object.fromEntries(
+      CLASSES.flatMap((cls) => {
+        const reached = touched.filter((touch) => touch.cls === cls);
+        const cost = sum(reached.map(costIn));
+        return reached.length === 0 ? [] : [[`cost.${cls}.requests`, cost.requests] as const, [`cost.${cls}.rows_read`, cost.rows_read] as const, [`cost.${cls}.rows_written`, cost.rows_written] as const];
+      }),
+    ),
+  };
+};
 
 export const touchCounts = (touched: Touched): Attrs => {
   const count = (cls: string): number => touched.filter((t) => t.cls === cls && t.via === "direct").length;

@@ -117,19 +117,22 @@ bin/ship.sh            # every gate, then deploy, then smoke-test production
 | [`bin/smoke.ts`](../bin/smoke.ts) | End-to-end check of a deployment |
 | [`bin/trace.ts`](../bin/trace.ts) | Renders a production trace to a picture |
 | [`bin/q.ts`](../bin/q.ts) | Checks the invariants, the SLO and its burn-rate alerts against production traces |
+| [`bin/cost.ts`](../bin/cost.ts) | What each operation and each object method costs in Durable Objects, from production telemetry ("Cost", below) |
 | [`bin/audit.ts`](../bin/audit.ts), [`bin/repair.ts`](../bin/repair.ts) | Compare the index with the issues, and re-list anything missing |
 
 Telemetry is Workers Observability traces plus one wide event per write to a Cloudflare Pipeline. Neither carries tokens, titles or bodies.
 
-Every trouble path has a line, so a wrong answer can be traced to its cause:
+Every unit of work has one wide event (`gateway`, `object`, `entry`: "Cost", below, lists their fields), and every trouble path has a line, so a wrong answer can be traced to its cause:
 
 | Line (`span`) | Says |
 |---|---|
-| `gateway` | one per request: operation, status, outcome, touches, and `answer_ms`, the time until the response was returned (the span's duration also covers work behind the answer) |
+| `gateway` | one per request, its wide event: operation, status, outcome, build, touches, `answer_ms` (the time until the response was returned; the span's duration also covers work behind the answer) and where it went, and what the request cost in Durable Objects |
+| `object` | one per object method call or alarm, its wide event: class, method, outcome, build, `ran_ms`, time in calls it made and time busy behind its reply, and what it cost |
+| `entry` | one per run of a cached entrypoint (a cache miss), its wide event: which read, outcome, build, time, and what the objects it called cost |
 | `gate` | what a write believed about its namespace (`gate.namespace`), where that came from (`gate.source`: `memory`, `config`, `stale`, `default`) and how old it was (`gate.age_ms`) |
 | `revocations` | what a request checked its token against: source, age and count |
 | `rpc.call` | every call between a Worker and an object, one line each, keyed by `call_id`: `site`, `object`, `kind`, `outcome`, `took_ms`, `bound_ms`, both build ids; for a call on the RPC library also its attempts, which one answered, `skew`, and the object's own facts ([rpc.md](rpc.md)) |
-| `rpc.served` | a library-based object's side of a call: `kind`, `outcome`, both builds, `woke`, `sql_statements`, `rerun`, `fault.injected` (with `fault.kind`: a fault the library was told to inject, [rpc.md](rpc.md); exclude these from SLO queries) |
+| `rpc.served` | a library-based object's side of a call: `kind`, `outcome`, both builds, `woke`, `sql_statements`, `rows_read`, `rows_written`, `rerun`, `fault.injected` (with `fault.kind`: a fault the library was told to inject, [rpc.md](rpc.md); exclude these from SLO queries) |
 | `rpc.unanswered` | a call that failed or outlived its bound: `site`, `outcome` (`timeout` or `error`), `took_ms`, `bound_ms`, and for errors the runtime's `retryable` and `overloaded` flags |
 | `entity.wake` | an issue or namespace object loaded its state from SQL for this call |
 | `rpc.hedged` | a call that was late and was sent once more: `site`, `after_ms`, `outcome` (which send answered: `first`, `second`, `neither`) |
@@ -228,3 +231,162 @@ What this says about the service: at several hundred creates per second into one
 creates do not answer within 5 s. Which hop is slow in that case (object start-up, the shard put, or the
 gateway's own concurrency) was not measured. `rpc.hedged` and `rpc.unanswered` will show it on the next
 deliberate run.
+
+## Cost
+
+What the service costs in Durable Objects is measured where it is spent: every object counts what each invocation uses, in the dimensions Cloudflare bills, and reports it twice. Once on its own wide event, and once back to its caller, so the request that caused the work carries the total.
+
+### What is billed
+
+From [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/) (SQLite storage backend, Workers Paid; read 2026-12-06, page dated 2026-11-13) and the [SQLite storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/). List prices, after the included monthly amounts:
+
+| Dimension | Price | What counts |
+|---|---|---|
+| Requests | $0.15 per million (1 million a month included) | "Every RPC method call on a Durable Objects stub is its own RPC session and therefore a single billed request." Alarm invocations are requests too |
+| Duration | $12.50 per million GB-s (400,000 GB-s included) | Wall-clock time "while the Durable Object is actively running or is idle in memory but unable to hibernate", at 128 MB "regardless of actual usage". It is "shared across all requests active on an Object at once". "Pending I/O operations keep an object in memory for up to 15 minutes each" |
+| Rows read | $0.001 per million (25 billion included) | The statement's cursor counts them: `rowsRead` "may increase as you iterate the cursor. The final value is used for SQL billing" |
+| Rows written | $1.00 per million (50 million included) | `rowsWritten`, the same way. "When writing data, every row update of an index counts as an additional row." "Deletes are counted as rows written." "Each `setAlarm()` is billed as a single row written." Key-value methods "store and query data in a hidden SQLite table and are billed as rows read and rows written" |
+| Stored data | $0.20 per GB-month (5 GB included) | Until the data is removed. "All writes to a SQLite-backed Durable Object stores nominal amounts of metadata in internal tables in the Durable Object, which counts towards your billable storage" |
+
+An idle object that can hibernate is not billed for duration, "even during the brief window before the runtime hibernates it" (10 seconds, per the [lifecycle page](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)). One that cannot (a timer is set, a promise given to `waitUntil` is unfinished, an outbound connection is open) stays in memory and billed until it is evicted "after 70-140 seconds of inactivity". None of the objects here holds a WebSocket or a timer between requests, so what keeps one billed is the work of its invocations: the request itself and whatever it leaves running behind its reply.
+
+The pricing page still words SQLite storage billing as upcoming ("will be enabled in January 2026, with a target date of January 7, 2026 (no earlier)", also in the [changelog of 2025-12-12](https://developers.cloudflare.com/changelog/post/2025-12-12-durable-objects-sqlite-storage-billing/)). No page read says that it began.
+
+### One mechanism
+
+Every Durable Object class reaches its SQLite through one port, `metered` in [`src/do/sql.ts`](../src/do/sql.ts) (the RPC library's `counted`, [`src/rpc/sqlite.ts`](../src/rpc/sqlite.ts)). The port runs each statement **to its end** (`toArray`) before it reads the cursor's `rowsRead` and `rowsWritten`, whatever the caller does with the result. So no cursor is ever left part-read, and the number counted is the final one, which is the one billed. Every `exec` in the code is a single statement (for several in one string "the returned cursor is only for the last SQL statement", and the rest would go uncounted). No object uses the key-value API, and the only `setAlarm` and `deleteAlarm` are in [`src/do/invocation.ts`](../src/do/invocation.ts), which counts them.
+
+What is counted is charged to the invocation that ran it. Every public method and every alarm of every class runs inside `invoked` ([`src/do/invocation.ts`](../src/do/invocation.ts)), which opens a unit of work (`scoped`, [`src/telemetry.ts`](../src/telemetry.ts)); the unit follows the invocation through every `await` and into the work it leaves behind its reply (AsyncLocalStorage), so two invocations that interleave in one object do not mix their counts.
+
+[`test/ledger/cost.test.ts`](../test/ledger/cost.test.ts) checks the port against the documentation in the local runtime: an insert into a table with no index is 1 row written, with two indexes 3, nine such rows 27; a scan of ten rows reads 10, a seek by rowid 1, a seek through an index 2. Two things the documentation does not say, as measured there (local workerd, 2026-12-06): **schema statements count rows** (`CREATE TABLE` 2 rows written, 3 when its primary key is text, since that is an index; `CREATE INDEX` 1; a `CREATE … IF NOT EXISTS` that finds its table 0), and a delete counted the row but not its index entries. Whether production counts those the same way is not established.
+
+### One wide event per unit of work
+
+Three kinds of unit, each with exactly one wide event, written as a log line and never carrying a token, a body, a title, an operation id or free text. Each event starts with everything that was set on its span while the unit ran (the sums by call site, the namespace gate, the list's statistics), then states its own fields.
+
+**`gateway`**: one per request.
+
+| Field | Says |
+|---|---|
+| `op`, `account`, `namespace`, `token.id`, `jurisdiction` | who and what |
+| `outcome`, `status`, `build` | how it ended, and the build id of the code that ran |
+| `answer_ms` | until the response was returned |
+| `authentication_ms` | of that, until the token was checked (its signature, and the revocation record through the cache) |
+| `config_reads_ms`, `entity_ms`, `list_ms` | time waited on cached config reads, on calls to the issue or namespace object, on the list. Sums of calls: calls made at once overlap, so the parts can exceed the whole. Each is also there by site: `rpc.<site>.count`, `.total_ms`, `.max_ms`, `read.cache.<kind>.*` |
+| `touch.*` | the touch ledger's counts, as before |
+| `cost.do_requests` | billed requests to objects made for this request, as reported back: the gateway's own calls, the calls those objects made (the shard put), and the calls a cached entrypoint made when this request's read missed the cache |
+| `cost.statements`, `cost.rows_read`, `cost.rows_written` | SQL statements those calls ran, and the rows they read and wrote |
+| `cost.alarms_set` | `setAlarm()` calls: each is billed as one more row written |
+| `cost.<class>.requests`, `.rows_read`, `.rows_written` | the same by class (`issue`, `namespace`, `shard`, `config`), for the classes the request reached. A flag replica reports as `config`, as in the ledger |
+
+```json
+{"span":"gateway","revocations.source":"memory","revocations.age_ms":38,"revocations.count":0,"locate.namespace":"active","locate.source":"memory","locate.jurisdiction":"","locate.location_hint":"","gate.namespace":"active","gate.source":"memory","gate.age_ms":38,"rpc.entity.count":1,"rpc.entity.total_ms":7,"rpc.entity.max_ms":7,"op":"issue.create","account":"acme","jurisdiction":"","location_hint":"","token.id":"567cfa70-12e3-470a-829b-239016d6debc","namespace":"capture","flags.version":0,"flags.source":"defaults","flags.reason":"never_written","overrides.source":"defaults","overrides.reason":"never_written","flag.index_await_put":true,"authentication_ms":0,"pool.k":2,"pool.version":0,"indexed":true,"index_lag_ms":3,"outcome":"ok","status":201,"build":"91bd73e2-3e22-49c8-9f34-242a1c4b5bdf","answer_ms":7,"config_reads_ms":0,"entity_ms":7,"list_ms":0,"touch.issue":1,"touch.namespace":0,"touch.shard":1,"touch.config":0,"touch.entities":1,"touch.total":2,"config.miss":0,"cost.do_requests":2,"cost.statements":27,"cost.rows_read":33,"cost.rows_written":36,"cost.alarms_set":1,"cost.issue.requests":1,"cost.issue.rows_read":15,"cost.issue.rows_written":21,"cost.shard.requests":1,"cost.shard.rows_read":18,"cost.shard.rows_written":15}
+```
+
+**`object`**: one per object method call or alarm, of every class, written when the invocation is over: when the work it left behind its reply has ended too.
+
+| Field | Says |
+|---|---|
+| `object`, `method` | the class (`IssueDO`, `NamespaceDO`, `IndexShard`, `AccountConfigDO`, `FlagReplicaDO`) and the method, or `alarm`. A flag replica's one method is `rpc`; its message kind is `rpc.kind` |
+| `account`, `namespace` | for an issue or namespace object that exists |
+| `outcome`, `build`, `jurisdiction` | the reply's outcome (`threw` if it threw), the build that ran, where the object is |
+| `ran_ms` | until it replied |
+| `downstream.count`, `downstream_ms` | calls it made (the shard put, the config ask, the event stream send) and their time in all; by site in `rpc.<site>.*` |
+| `background_ms` | time it stayed busy after replying |
+| `cost.statements`, `cost.rows_read`, `cost.rows_written` | everything the invocation ran, work behind the reply included |
+| `cost.alarms_set`, `cost.alarms_deleted` | `setAlarm()` calls (one billed row written each) and `deleteAlarm()` calls (the documentation does not say whether they are billed) |
+| `cost.active_ms` | wall time from the call's arrival until its last piece of work ended: how long this invocation kept the object from hibernating. The proxy for billed duration |
+
+```json
+{"span":"object","entity.woke":true,"entity.wake_found":false,"jurisdiction":"","effects":"store,retry_cancel","revision":1,"indexed_revision":1,"rpc.shard.put.count":1,"rpc.shard.put.total_ms":3,"rpc.shard.put.max_ms":3,"cost.statements":14,"cost.rows_read":15,"cost.rows_written":21,"cost.alarms_set":1,"cost.alarms_deleted":1,"rpc.stream.send.count":1,"rpc.stream.send.total_ms":1,"rpc.stream.send.max_ms":1,"account":"acme","namespace":"capture","object":"IssueDO","method":"create","outcome":"ok","build":"91bd73e2-3e22-49c8-9f34-242a1c4b5bdf","ran_ms":5,"downstream.count":2,"downstream_ms":4,"background_ms":0,"cost.active_ms":5}
+```
+
+**`entry`**: one per run of a cached entrypoint (`ListEntry`, `ConfigEntry`), which is once per cache miss.
+
+| Field | Says |
+|---|---|
+| `entrypoint`, `read` | which one, and which read (`list`, `pool`, `namespace`, `revocations`, `flags`, `overrides`) |
+| `outcome`, `status`, `build`, `jurisdiction` | `ok` or the status; the build |
+| `took_ms`, `downstream.count`, `downstream_ms` | its whole run, and the calls it made (they run at once, so their sum can exceed the run) |
+| `pool.k`, `shards.read`, `rows.fetched`, `rows.returned`, `refills` | for a list |
+| `cost.*` | as on the gateway's event: what the objects it called reported back |
+
+```json
+{"span":"entry","rpc.shard.read.count":2,"rpc.shard.read.total_ms":5,"rpc.shard.read.max_ms":3,"pool.k":2,"shards.read":2,"rows.fetched":2,"rows.returned":2,"refills":0,"pool.refetched":0,"read.origin.list.count":1,"read.origin.list.total_ms":4,"read.origin.list.max_ms":4,"entrypoint":"ListEntry","read":"list","outcome":"ok","status":200,"build":"91bd73e2-3e22-49c8-9f34-242a1c4b5bdf","jurisdiction":"","took_ms":4,"downstream.count":2,"downstream_ms":5,"cost.do_requests":2,"cost.statements":2,"cost.rows_read":2,"cost.rows_written":0,"cost.alarms_set":0,"cost.shard.requests":2,"cost.shard.rows_read":2,"cost.shard.rows_written":0}
+```
+
+All three are from the local runtime (2026-12-06): the create of an issue with one label, whose row went to a shard that made its tables in that same put, then a list of the namespace. The lines that already existed are all still written: each call's `rpc.call`, the transition log, `rpc.served`, the trouble lines. The wide events do not repeat a call's own fields (its `call_id`, attempts, builds): they carry the sums.
+
+### How cost travels back
+
+An object's reply carries `touched`, and the first entry of it is the object itself. That entry now has a `cost`: `{ requests, statements, rows_read, rows_written, alarms_set }`, as of the moment it replied ([`src/core/cost.ts`](../src/core/cost.ts)). An object that called another (the issue's put to its shard, the config object's `setPool`) passes the other's entry on with the cost the other reported. `ListEntry` and `ConfigEntry` pass theirs in `X-Touched`, as before. A library-based object ([rpc.md](rpc.md)) reports through the library's facts (`rows_read`, `rows_written` beside `sql_statements`, also on `rpc.call` and `rpc.served`), and its caller counts one request per attempt.
+
+The gateway adds up the entries. It reads every entry through one tolerant function: an entry with no `cost` (an object still running the code from before this, for up to 300 s after the deploy) is one request that used nothing, and a field that is missing is zero. Nothing was added to any call or message, so this is one deploy, not two.
+
+### What is not captured
+
+- **Work after the reply cannot travel back.** It is on the object's own `object` event only: the index put when the write did not wait for it or stopped waiting, a put sent again by the retry alarm (its own `alarm` event), the issue's rewrite of its row when the shard confirms late, the event stream send.
+- **A comment's index put is never in `touched`** (the touch ledger's contract: `touch.shard` is 0 for `comment.add` and `comment.remove`), so the gateway's event has the issue's cost and not the shard's. The shard's `put` event has it.
+- **A call that was not answered, and the losing send of a hedged call.** Both are billed requests and may have run statements; neither has a reply to carry a cost. They are counted in `rpc.<site>.count` on the caller's event and each has its own `rpc.call` or `rpc.hedged` line; the object's own event has what it used. The runtime's own retries of a call (`retry.maxRetries`) are invisible to the caller.
+- **A cache hit costs nothing and says so**: `cost.*` is zero for a list or a config read served from Workers Cache. The run that filled the cache is its own `entry` event.
+- **Work behind the gateway's answer** (a flag record refreshed in `waitUntil`, a purge, a pool follow-up) is not on the request's event. Each such read is an `entry` event of its own.
+- **Duration is a proxy.** `cost.active_ms` is this invocation's own span of activity. Two invocations that overlap in one object are billed once ("shared across all requests active on an Object at once") and their `cost.active_ms` add up to more. It does not include time the object stays in memory after its last work ends. The runtime's clock only advances across I/O, so an invocation that does none reads 0 or 1.
+- **Stored data** is not measured per invocation. A shard reports its database size on every put (`db_bytes` on its event, `shard_bytes` in the event stream); issue and namespace objects do not.
+- **The platform's own metadata rows**, point-in-time recovery, and whether `deleteAlarm()` is billed: the documentation does not say, and nothing here can see them. `cost.alarms_deleted` is counted so that the answer can be applied when there is one.
+
+### What the main operations cost
+
+Measured in the local runtime; [`test/ledger/cost.test.ts`](../test/ledger/cost.test.ts) holds the create, read, patch, comment, list and revoke rows and fails when they change. Where two numbers are added, the first is the issue's object and the second its shard's. "Warm": the object has its state in memory and its tables made. Estimates are list prices with no included amount taken off, per million operations, without duration.
+
+| Operation | Requests | Statements | Rows read | Rows written (+ alarms set) | Estimate per million |
+|---|---|---|---|---|---|
+| Create an issue | 2 (issue, shard put) | 14 + 4 | 15 + 2 | 21 + 5 (+ 1) | $27.32 |
+| Read an issue, warm | 1 | 0 | 0 | 0 | $0.15 |
+| Patch the title (an issue with one label) | 2 | 6 + 6 | 7 + 5 | 4 + 6 (+ 1) | $11.31 |
+| Add a comment (the same issue) | 2 | 5 + 6 | 3 + 5 | 4 + 6 (+ 1) | $11.31 |
+| Read comments (one comment) | 1 | 2 | 6 | 0 | $0.15 |
+| List issues, cache miss, 2 shards | 2 | 2 | rows returned | 0 | $0.30 |
+| List issues, cache hit | 0 | 0 | 0 | 0 | $0 |
+| Revoke a token | 1 | 14 | 22 | 2 (12 the first time: 10 for the schema) | $2.17 |
+| Read the flags (operator) | 3 | 0 warm | 0 warm | 0 | $0.45 |
+| Replace the flags (operator) | 12 | 27 | 15 | 9 (21 the first time) | $10.82 |
+| Read an account's flag overrides | 1 | 2 | 6 | 0 | $0.15 |
+| Replace them | 1 | 10 | 13 | 1 | $1.16 |
+
+Rows written are nearly all of it: a create is $0.30 of requests and $27 of rows. A shard's first put also makes its tables (9 more rows written), once per shard.
+
+Duration comes on top and has to be read from production: at 128 MB, each millisecond an invocation keeps its object active is $0.0016 per million invocations, so a create whose object stays busy for one second behind its reply is $1.60 per million.
+
+`node bin/cost.ts [minutes]` prints both views from Workers Observability: by operation (count; median, p99 and maximum of requests, rows read and rows written per request; the mean active time of the object methods that serve it; the estimate by dimension) and by object method (statements, rows, active time, estimate).
+
+### Reconciling with the bill
+
+The dashboard's Durable Objects page is the one documented place to see SQLite storage usage (the changelog above: "To view your SQLite storage usage, go to the Durable Objects page").
+
+The GraphQL Analytics API has four Durable Objects datasets, per [Metrics and analytics](https://developers.cloudflare.com/durable-objects/observability/metrics-and-analytics/): `durableObjectsInvocationsAdaptiveGroups`, `durableObjectsPeriodicGroups`, `durableObjectsStorageGroups`, `durableObjectsSubrequestsAdaptiveGroups`. That page documents only these fields: `sum { requests responseBodySize }` on the first, `sum { cpuTime }` and the `memoryUsageBytes` quantiles on the second, `max { storedBytes }` on the third. **It documents no field for rows read, rows written or billed duration, and no dimensions**; it says to "use GraphQL Introspection to get information on the fields exposed by each datasets". Introspection needs the account's API token and was not run for this document, so whether a dataset has per-namespace rows and duration is **not established**. (`rowsRead` and `rowsWritten` are documented on `d1AnalyticsAdaptiveGroups`, which is D1's dataset, not this.)
+
+Until that is settled, reconcile by totals over the same UTC day:
+
+| Bill | Telemetry |
+|---|---|
+| Requests | the count of `object` events (each is one method call or alarm that ran) |
+| Rows read | the sum of `cost.rows_read` over `object` events |
+| Rows written | the sum of `cost.rows_written` plus the sum of `cost.alarms_set`, over `object` events |
+| Duration | at most the sum of `cost.active_ms` × 0.128 GB ÷ 1000, less where invocations overlapped |
+
+Use the `object` events for this, not the gateway's: only they have the work done behind replies. A gap that stays after that is one of the things under "What is not captured", and the size of it is the measurement of them.
+
+### Waste seen in the counts
+
+Not fixed here. Each is from the per-statement counts of the same operations in the local runtime, kept in [`evidence/cost-per-statement.txt`](../evidence/cost-per-statement.txt) (rows written per statement in brackets).
+
+1. **An issue's schema is 15 of the 21 rows its create writes.** Seven schema statements in the create transaction: `identity`, `issue`, `body`, `comment` [2 each], `comment_op` index [1], `op`, `gone` [3 each: a text primary key is an index]. Every issue is its own object, so every create pays it: $15 of the $27 per million. An issue that is never commented on or patched never uses `comment`, `comment_op`, `op` or `gone` (9 rows).
+2. **A create stores the issue twice.** The create transition returns `store` twice (`store_identity,store,store,call_shard,retry_at`), and each writes the `body` row and the `issue` row [1 each]: 2 rows written twice over.
+3. **Every listed write arms the retry alarm and then cancels it.** `setAlarm()` when the row leaves [1 billed row], `deleteAlarm()` when the shard confirms a few milliseconds later. That is 1 of the 11 rows of a patch, for a retry that almost never runs.
+4. **The issue row is rewritten when the shard confirms** [1], to record `indexed_revision`: every listed write writes the `issue` row twice.
+5. **A shard put rewrites labels that did not change.** A title patch or a comment on an issue with one label runs `DELETE FROM label` [1] and `INSERT OR REPLACE INTO label` [1] for the same label: 2 rows per label per put.
+6. **The patch log costs 2 rows per patch** (`op` has a text primary key and a rowid: the row and its index entry), and two pruning deletes that read 2 and 3 to 6 rows and delete nothing.
+7. **The shard's `meta` row is rewritten on every put** [1], and the put reads `max(seq)` again for its reply.
+8. **Reads that read more than they return.** `AccountConfigDO` probes the schema on every read: `getRevocations` is 5 statements and 13 rows read, of which two are `sqlite_master` probes reading 5 rows each (`IndexShard` remembers the answer; `AccountConfigDO` does not). A page of one comment reads 6 rows in 2 statements (the windowed subquery counts 5, and a second statement asks whether more follow). Rows read are a thousandth of the price of rows written, so this is statements more than dollars.
+9. **`FlagReplicaDO` runs its two `CREATE TABLE IF NOT EXISTS` on every change** (0 rows once the tables exist, 2 statements of the 3).
+10. **The event stream send keeps the issue's object active behind every write.** It has been seen to take 0.5 to 1.7 s after a create in production (not measured again here; it is `background_ms` and `rpc.stream.send.total_ms` on the `object` event); at $0.0016 per million per millisecond that is $0.80 to $2.70 per million creates in duration, and it is the reason an issue's `cost.active_ms` is far above its `ran_ms`.

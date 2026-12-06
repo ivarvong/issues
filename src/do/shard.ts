@@ -11,10 +11,13 @@ import { andThen, getOr, map, match, none, nullable, some } from "../core/option
 import { LIMITS } from "../core/pool.ts";
 import type { ShardQ } from "../core/query.ts";
 import * as S from "../core/shard.ts";
+import { ONE_CALL } from "../core/cost.ts";
 import type { Load, Outcome, Row, Touched } from "../core/types.ts";
 import { call, limitsOf, placeOf, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
-import { all, hasTable, one } from "./sql.ts";
+import type { Sql } from "../rpc/sqlite.ts";
+import { background, carried, invoked } from "./invocation.ts";
+import { all, hasTable, metered, one } from "./sql.ts";
 
 const DDL = [
   // `seq` is SQLite's rowid: assigned max+1 on insert and kept on update, so max(seq) is the number of rows
@@ -94,24 +97,32 @@ const topQuery = (q: ShardQ): Readonly<{ text: string; bindings: readonly SqlSto
 
 export class IndexShard extends DurableObject {
   private state: Option<S.Shard> = none;
+  // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
+  private readonly sql: Sql = metered(this.ctx.storage.sql).sql;
+  // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).
+  private served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R }>): Promise<R> {
+    return invoked({ ctx: this.ctx, object: "IndexShard", method, work, outcome: (reply) => reply.outcome, identity: () => ({}), carry: carried });
+  }
 
   // Whether the schema exists. Asked of SQLite until the answer is yes, then remembered.
   private made = false;
   private exists(): boolean {
-    this.made = this.made || hasTable(this.ctx.storage.sql, "meta");
+    this.made = this.made || hasTable(this.sql, "meta");
     return this.made;
   }
 
   // A shard that was never written answers from its initial state and stores nothing.
   private current(name: string): S.Shard {
-    const sql = this.ctx.storage.sql;
+    const sql = this.sql;
+    // The database's size is a property, not a statement: it reads no rows.
+    const bytes = (): number => this.ctx.storage.sql.databaseSize;
     return match(this.state, {
-      some: (s) => ({ ...s, bytes: sql.databaseSize }),
+      some: (s) => ({ ...s, bytes: bytes() }),
       none: () => {
         const n = getOr(map(names.parseShard(name), (ref) => ref.n), 0);
         const stored = this.exists() ? one({ sql, decoder: metaOf, query: "SELECT * FROM meta", bindings: [] }) : none;
         const s: S.Shard = match(stored, {
-          some: (m) => ({ ...S.initial(n), meta: { version: m.version, pool_version: m.pool_version, writable: m.writable === 1 }, bytes: sql.databaseSize }),
+          some: (m) => ({ ...S.initial(n), meta: { version: m.version, pool_version: m.pool_version, writable: m.writable === 1 }, bytes: bytes() }),
           none: () => S.initial(n),
         });
         this.state = some(s);
@@ -121,12 +132,12 @@ export class IndexShard extends DurableObject {
   }
 
   private row(id: string): Option<Row> {
-    return this.exists() ? one({ sql: this.ctx.storage.sql, decoder: rowOf, query: "SELECT * FROM row WHERE id = ?", bindings: [id] }) : none;
+    return this.exists() ? one({ sql: this.sql, decoder: rowOf, query: "SELECT * FROM row WHERE id = ?", bindings: [id] }) : none;
   }
 
   // Estimated rows: the highest seq. One index seek.
   private rows(): number {
-    const sql = this.ctx.storage.sql;
+    const sql = this.sql;
     return this.exists() ? getOr(andThen(one({ sql, decoder: estimateOf, query: "SELECT max(seq) AS n FROM row", bindings: [] }), (e) => e.n), 0) : 0;
   }
 
@@ -135,7 +146,7 @@ export class IndexShard extends DurableObject {
   }
 
   private apply(name: string, shard: S.Shard, effects: readonly S.ShardEffect[]): void {
-    const sql = this.ctx.storage.sql;
+    const sql = this.sql;
     const writes = effects.filter((e) => e.t !== "ask_grow" && e.t !== "ask_seal");
     this.ctx.storage.transactionSync(() => {
       (writes.length > 0 && !this.exists() ? DDL : []).forEach((ddl) => sql.exec(ddl));
@@ -169,7 +180,7 @@ export class IndexShard extends DurableObject {
     });
     this.state = some(shard);
     // Growth and sealing are requested from the control plane, never awaited by the write that noticed.
-    effects.forEach((e) => (e.t === "ask_grow" || e.t === "ask_seal" ? this.ctx.waitUntil(this.ask(name, e)) : none));
+    effects.forEach((e) => (e.t === "ask_grow" || e.t === "ask_seal" ? background({ ctx: this.ctx, work: this.ask(name, e) }) : none));
   }
 
   private async ask(name: string, e: Extract<S.ShardEffect, { t: "ask_grow" | "ask_seal" }>): Promise<void> {
@@ -193,10 +204,13 @@ export class IndexShard extends DurableObject {
   }
 
   private touched(name: string): Touched {
-    return [{ cls: "shard", name, via: "direct" }];
+    return [{ cls: "shard", name, via: "direct", cost: ONE_CALL }];
   }
 
-  put(i: Readonly<{ shard: string; row: Row }>): PutReply {
+  put(i: Readonly<{ shard: string; row: Row }>): Promise<PutReply> {
+    return this.served({ method: "put", work: () => this.putting(i) });
+  }
+  private putting(i: Readonly<{ shard: string; row: Row }>): PutReply {
     const limits = limitsOf(this.env);
     const st = S.put({ shard: this.current(i.shard), existing: this.row(i.row.id), row: i.row, env: { now: Date.now() }, limits });
     this.apply(i.shard, st.shard, st.effects);
@@ -214,21 +228,30 @@ export class IndexShard extends DurableObject {
     return { ...st.reply, rows, touched: this.touched(i.shard) };
   }
 
-  setPool(i: Readonly<{ shard: string; pool_version: number; writable: boolean }>): Readonly<{ outcome: Outcome; touched: Touched }> {
+  setPool(i: Readonly<{ shard: string; pool_version: number; writable: boolean }>): Promise<Readonly<{ outcome: Outcome; touched: Touched }>> {
+    return this.served({ method: "setPool", work: () => this.poolSet(i) });
+  }
+  private poolSet(i: Readonly<{ shard: string; pool_version: number; writable: boolean }>): Readonly<{ outcome: Outcome; touched: Touched }> {
     const st = S.setPool(this.current(i.shard), i, limitsOf(this.env));
     this.apply(i.shard, st.shard, st.effects);
     annotate("shard.setPool", { method: "setPool", outcome: st.reply.outcome, pool_version: i.pool_version, writable: i.writable });
     return { ...st.reply, touched: this.touched(i.shard) };
   }
 
-  top(i: Readonly<{ shard: string; q: ShardQ }>): TopReply {
+  top(i: Readonly<{ shard: string; q: ShardQ }>): Promise<TopReply> {
+    return this.served({ method: "top", work: () => this.topRows(i) });
+  }
+  private topRows(i: Readonly<{ shard: string; q: ShardQ }>): TopReply {
     const s = this.current(i.shard);
     const query = topQuery(i.q);
-    const rows = this.exists() ? all({ sql: this.ctx.storage.sql, decoder: rowOf, query: query.text, bindings: query.bindings }) : [];
+    const rows = this.exists() ? all({ sql: this.sql, decoder: rowOf, query: query.text, bindings: query.bindings }) : [];
     return { outcome: "ok", rows, version: s.meta.version, pool_version: s.meta.pool_version, counts: {}, touched: this.touched(i.shard) };
   }
 
-  summary(i: Readonly<{ shard: string }>): SummaryReply {
+  summary(i: Readonly<{ shard: string }>): Promise<SummaryReply> {
+    return this.served({ method: "summary", work: () => this.summarized(i) });
+  }
+  private summarized(i: Readonly<{ shard: string }>): SummaryReply {
     const s = this.current(i.shard);
     return {
       outcome: "ok",

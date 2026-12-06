@@ -31,7 +31,7 @@ The object's **server** decodes the envelope and the message. A kind it does not
 type Wire =
   | { t: "answered"; reply: unknown; facts: Facts }
   | { t: "unsupported"; reason: Unsupported; facts: Facts };
-type Facts = { server_build: string; ran_ms: number; woke: boolean; sql_statements: number; replayed: boolean; rerun: boolean };
+type Facts = { server_build: string; ran_ms: number; woke: boolean; sql_statements: number; rows_read: number; rows_written: number; replayed: boolean; rerun: boolean };
 ```
 
 The caller's **client** has one door, `send`. It takes the object's address, the message, and a policy, and answers one of four outcomes that the caller must match on:
@@ -141,7 +141,7 @@ The library reports every call itself, through a sink it is given (`({ line, fie
 | `attempts`, `answered_by`, `hedged`, `backoff_ms` | attempts made; which one answered (0: none); whether a hedge was sent; total backoff waited |
 | `attempt.N.outcome`, `attempt.N.ms` | each attempt: `answered`, `unsupported`, `timeout`, `transient`, `overloaded`, `fatal`, or `abandoned` (still out when the call ended) |
 | `caller_build`, `server_build`, `skew` | both build ids, and whether they differ |
-| `ran_ms`, `transit_ms`, `woke`, `sql_statements`, `replayed` | the object's facts, and the answering attempt's time less `ran_ms` |
+| `ran_ms`, `transit_ms`, `woke`, `sql_statements`, `rows_read`, `rows_written`, `replayed` | the object's facts, and the answering attempt's time less `ran_ms`. The rows are what the statements' cursors counted once run to their end, which is what the platform bills ([internals.md](internals.md), "Cost"); an object from before it counted them says nothing, which reads as 0 |
 
 ```json
 {"span":"rpc.call","call_id":"7e9a6f14-cb21-458c-9f1f-462ef6ec050c","site":"flags.replica.1","object":"FlagReplicaDO","kind":"prepare","outcome":"answered","ended":"answered","took_ms":162,"bound_ms":300,"attempt_ms":300,"attempts":1,"answered_by":1,"hedged":false,"backoff_ms":0,"attempt.1.outcome":"answered","attempt.1.ms":162,"caller_build":"aa1f525a-b7a9-4dc8-8c18-9c05769e5601","server_build":"aa1f525a-b7a9-4dc8-8c18-9c05769e5601","skew":false,"ran_ms":1,"transit_ms":161,"woke":true,"sql_statements":5,"replayed":false}
@@ -260,13 +260,13 @@ The object gives the server its storage and exposes the one method:
 
 ```ts
 export class CounterDO extends DurableObject {
-  private readonly database = counted(this.ctx.storage.sql);
+  private readonly database = metered(this.ctx.storage.sql); // src/do/sql.ts: the counted port, charged to the invocation
   private readonly server = serverOf({
     protocol: COUNTER, step: counterStep, observe: () => none, faults: injecting, build: buildId, sink: sinkServed, now: Date.now,
-    store: { transaction: (work) => this.ctx.storage.transactionSync(work), load: () => readCount(this.database.sql), save: ({ before, after }) => writeCount(this.database.sql, before, after), statements: this.database.statements },
+    store: { transaction: (work) => this.ctx.storage.transactionSync(work), load: () => readCount(this.database.sql), save: ({ before, after }) => writeCount(this.database.sql, before, after), spent: this.database.spent },
     replies: some(sqlReplies({ sql: this.database.sql, max_count: 1_000, max_age_ms: 600_000 })),
   });
-  rpc(call: unknown): Promise<Wire> { return this.server.handle(call); }
+  rpc(call: unknown): Promise<Wire> { return invoked({ ctx: this.ctx, object: "CounterDO", method: "rpc", work: () => this.server.handle(call), outcome: (wire) => wire.t, identity: () => ({}), carry: uncarried }); }
   static { retryable(this.prototype.rpc); }
 }
 ```

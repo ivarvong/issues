@@ -11,11 +11,12 @@ import type { Option } from "../core/option.ts";
 import { andThen, getOr, map, none, some } from "../core/option.ts";
 import type { Call, Facts, Faults, Protocol, Sink, Tagged, Unsupported, Wire } from "./protocol.ts";
 import { METHOD, injectedError, pause, receive } from "./protocol.ts";
+import type { Spent } from "./sqlite.ts";
 
 // Where the state lives. `transaction` runs its work atomically (Durable Objects: ctx.storage.transactionSync).
-// `save` is given both states and writes only what differs. `statements`: SQL statements run so far (sqlite.ts
-// counts them; a store that does not count answers 0).
-export type Store<S> = Readonly<{ transaction: <T>(work: () => T) => T; load: () => S; save: (change: Readonly<{ before: S; after: S }>) => void; statements: () => number }>;
+// `save` is given both states and writes only what differs. `spent`: SQL statements run so far and the rows they
+// read and wrote (sqlite.ts counts them; a store that does not count answers NOTHING_SPENT).
+export type Store<S> = Readonly<{ transaction: <T>(work: () => T) => T; load: () => S; save: (change: Readonly<{ before: S; after: S }>) => void; spent: () => Spent }>;
 
 // The reply memory: operation id -> the reply given, kept in the object's own storage and written in the step's
 // transaction. It makes a message that is not naturally idempotent effectively-once: the same operation again
@@ -101,7 +102,7 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
 
   const handle = async (raw: unknown): Promise<Wire> => {
     const began = now();
-    const [statements, loads] = [store.statements(), held.loads];
+    const [before, loads] = [store.spent(), held.loads];
     const received = receive({ protocol, call: raw });
     const from: Option<Call> = received.t === "message" ? some(received.call) : received.call;
     const key = getOr(map(from, (c) => `${c.operation_id}/${c.attempt}`), "");
@@ -114,7 +115,8 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
     await (asked.t === "some" && asked.value.t === "delay" ? pause(asked.value.ms) : Promise.resolve());
     const runs = received.t === "message" && !["transient", "overloaded", "fatal", "unsupported"].includes(fault);
     const ran = received.t === "message" && runs ? some(run({ message: received.message, memory: received.idempotency === "memory" ? replies : none, operation_id: received.call.operation_id })) : none;
-    const facts: Facts = { server_build: build(), ran_ms: now() - began, woke: held.loads > loads, sql_statements: store.statements() - statements, replayed: getOr(map(ran, (r) => r.replayed), false), rerun, fault };
+    const spent = store.spent();
+    const facts: Facts = { server_build: build(), ran_ms: now() - began, woke: held.loads > loads, sql_statements: spent.statements - before.statements, rows_read: spent.rows_read - before.rows_read, rows_written: spent.rows_written - before.rows_written, replayed: getOr(map(ran, (r) => r.replayed), false), rerun, fault };
     const refused: Unsupported = received.t === "unsupported" ? received.reason : "unknown_kind";
     const wire: Wire = ran.t === "some" ? { t: "answered", reply: ran.value.reply, facts } : { t: "unsupported", reason: refused, facts };
     // What an injected fault throws in place of the answer. `reply_lost` throws after the step was committed.
@@ -143,6 +145,8 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
         ran_ms: facts.ran_ms,
         woke: facts.woke,
         sql_statements: facts.sql_statements,
+        rows_read: facts.rows_read,
+        rows_written: facts.rows_written,
         replayed: facts.replayed,
         rerun,
         "fault.injected": fault !== "",
