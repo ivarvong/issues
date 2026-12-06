@@ -43,7 +43,7 @@ const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", bo
 const token = getOr(map(andThen(minted.body, object({ token: str })), (b) => b.token), "");
 const namespace = `/v1/namespaces/${run}`;
 
-// A namespace that is never created. Not `namespace`: a "missing" answer is remembered for up to 5 s per isolate
+// A namespace that is never created. Not `namespace`: a "missing" answer is remembered for up to 10 s (5 in the cache, 5 per isolate)
 // (the stated bound), so probing `namespace` before creating it makes the writes below fail from other isolates.
 const never = `/v1/namespaces/${run}-never`;
 await call({ token, method: "GET", path: `${never}/issues/nope`, body: none, headers: {}, want: 404 });
@@ -77,7 +77,7 @@ await call({ token, method: "GET", path: "/v1/namespaces", body: none, headers: 
 await call({ token, method: "PATCH", path: namespace, body: some({ list_max_age_seconds: 30 }), headers: {}, want: 400 });
 await call({ token, method: "PATCH", path: namespace, body: some({ archived: true }), headers: {}, want: 200 });
 // Not asserted here: a create right after the archive. Each gateway isolate remembers a namespace's status for
-// up to 60 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.
+// up to 10 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.
 await call({ token: "garbage", method: "GET", path: `${namespace}/issues/fix-login`, body: none, headers: {}, want: 401 });
 const narrow = await call({ token, method: "POST", path: "/v1/tokens", body: some({ scope: `${run}/fix-login`, actions: ["read"], ttl_seconds: 60 }), headers: {}, want: 201 });
 const narrowToken = getOr(map(andThen(narrow.body, object({ token: str })), (b) => b.token), "");

@@ -25,7 +25,8 @@ export type EntityReply = Readonly<{
   touched: Touched;
 }>;
 export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; replayed: boolean; indexed: boolean; touched: Touched }>;
-export type CommentsReply = Readonly<{ outcome: Outcome; comments: readonly E.Comment[]; touched: Touched }>;
+// `more`: comments follow the last one given. A page can end early (LIMITS.comment_page_bytes), so its length does not say.
+export type CommentsReply = Readonly<{ outcome: Outcome; comments: readonly E.Comment[]; more: boolean; touched: Touched }>;
 
 // What differs between an issue and a namespace: its table, its own name, and how its row is stored.
 export type Kind = Readonly<{
@@ -357,7 +358,8 @@ export abstract class EntityDO extends DurableObject {
   protected async commentRequest(m: E.Msg, archived: boolean): Promise<CommentReply> {
     const started = Date.now();
     // An add whose op already has a comment is a replay: the comment is returned, nothing is added.
-    const replayed = m.t === "comment_add" && m.replay.t === "some";
+    // A remove of a comment that was already removed is a replay too: answered as removed, nothing changes.
+    const replayed = (m.t === "comment_add" && m.replay.t === "some") || (m.t === "comment_remove" && E.removedBefore(this.current(), m));
     const reused = m.t === "comment_add" && m.replay.t === "some" && m.replay.value.hash !== m.hash;
     const gone = m.t === "comment_add" && !replayed && this.exists() && this.removedOp(m.op);
     (replayed || gone ? [m.t] : []).forEach((method) => annotate("idempotency.replay", { method, outcome: gone ? "removed" : reused ? "key_reused" : "replayed" }));

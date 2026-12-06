@@ -77,6 +77,10 @@ test("comments: add, edit, list, remove", async () => {
   const edited = await send(w.token, "PATCH", `${at}/comments/1`, { body: "first, edited" });
   expect([edited.status, read(edited, comment)]).toEqual([200, some({ seq: 1, body: "first, edited" })]);
   expect((await call(w.token, "DELETE", `${at}/comments/2`, none, {})).status).toBe(204);
+  // A remove sent again is a replay: 204, nothing changes. A seq that was never given is not found.
+  const again = await call(w.token, "DELETE", `${at}/comments/2`, none, {});
+  expect([again.status, (await call(w.token, "DELETE", `${at}/comments/3`, none, {})).status]).toEqual([204, 404]);
+  expect(map(read(await get(w.token, at), issue), (i) => [i.comment_count, i.revision])).toEqual(some([1, 4]));
   const listed = await get(w.token, `${at}/comments`);
   expect([listed.status, read(listed, object({ items: array(comment) }))]).toEqual([200, some({ items: [{ seq: 1, body: "first, edited" }] })]);
   expect(map(read(await get(w.token, at), issue), (i) => i.comment_count)).toEqual(some(1));
@@ -591,4 +595,26 @@ test("review round: a patch is not mistaken for a comment's replay; an archived 
   const replayed = await call(w.token, "PUT", w.namespace, none, idem("review-round"));
   const refused = await send(w.token, "POST", `${at}/comments`, { body: "late" });
   expect([replayed.status, refused.status, errorCode(refused)]).toEqual([200, 409, "archived"]);
+});
+
+test("audit refuses a parameter it does not know, like every other endpoint", async () => {
+  const w = await world("api-audit-strict");
+  const got = await Promise.all(["shard=0&limit=1", "shards=0", "shard=0&shard=1", "limit=0", "after=zz"].map((query) => get(w.token, `${w.namespace}/audit?${query}`)));
+  expect(got.map((g) => g.status)).toEqual([200, 400, 400, 400, 400]);
+  expect(got.map(message)[1]).toContain("unknown parameter `shards`. Known parameters: shard, limit, after");
+});
+
+test("a page of comments ends at 1 MiB of body text and Link gives the rest", async () => {
+  const w = await world("api-comment-bytes");
+  const at = `${w.namespace}/issues/long`;
+  await send(w.token, "PUT", at, { title: "Long" }, idem("a"));
+  // Five comments of 65,536 four-byte characters: 262,144 bytes each, so four fill a page exactly.
+  const body = "\u{1F600}".repeat(65_536);
+  const added = await [1, 2, 3, 4, 5].reduce<Promise<readonly number[]>>(async (sum, n) => [...(await sum), (await send(w.token, "POST", `${at}/comments`, { body }, idem(`c${n}`))).status], Promise.resolve([]));
+  expect(added).toEqual([201, 201, 201, 201, 201]);
+  const seqs = (got: Got): readonly number[] => getOr(map(read(got, object({ items: array(object({ seq: int })) })), (b) => b.items.map((i) => i.seq)), []);
+  const first = await get(w.token, `${at}/comments?per_page=100`);
+  const next = new URL(header(first, "link").replace(/^<([^>]+)>.*$/, "$1"));
+  const second = await get(w.token, `${next.pathname}${next.search}`);
+  expect([seqs(first), next.searchParams.get("after"), seqs(second), second.headers.has("link")]).toEqual([[1, 2, 3, 4], "4", [5], false]);
 });

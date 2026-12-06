@@ -120,7 +120,7 @@ export type Msg =
   | Readonly<{ t: "patch"; op: string; hash: string; seen: boolean; if_revision: Option<number>; change: Change; shards: readonly string[] }>
   | Readonly<{ t: "comment_add"; op: string; hash: string; author: string; body: string; replay: Option<Comment> }>
   | Readonly<{ t: "comment_edit"; op: string; body: string; existing: Option<Comment> }>
-  | Readonly<{ t: "comment_remove"; op: string; existing: Option<Comment> }>
+  | Readonly<{ t: "comment_remove"; op: string; seq: number; existing: Option<Comment> }>
   | Readonly<{ t: "shard_reply"; shard: string; revision: number; result: ShardResult }>;
 
 export type Effect =
@@ -407,6 +407,11 @@ const commentAdd = ({ state: s, live: l, data: d, message: m, env }: Readonly<{ 
   });
 
 type CommentRemove = Extract<Msg, { t: "comment_remove" }>;
+// A seq is given once, counting up, and only a remove deletes a comment. So a seq below the next one with no
+// comment under it was removed, and removing it again is a replay: answered as removed, nothing changes.
+// A seq that was never given is not found.
+export const removedBefore = (s: State, m: CommentRemove): boolean =>
+  s.entity.t === "live" && s.entity.data.t === "issue" && m.existing.t === "none" && m.seq >= 1 && m.seq < s.entity.data.next_comment_seq;
 const commentRemove = ({ state: s, live: l, data: d, message: m, env }: Readonly<{ state: State; live: Live; data: IssueData; message: CommentRemove; env: Env }>): Step =>
   match(m.existing, {
     some: (c) => {
@@ -415,7 +420,7 @@ const commentRemove = ({ state: s, live: l, data: d, message: m, env }: Readonly
         t: "removed",
       });
     },
-    none: () => (l.last_op === m.op ? replying(drive(s, [], env), { t: "removed" }) : failing(s, "not_found", env)),
+    none: () => (removedBefore({ ...s, entity: l }, m) ? replying(drive(s, [], env), { t: "removed" }) : failing(s, "not_found", env)),
   });
 
 // Requests to a live issue. Comments belong to issues only.

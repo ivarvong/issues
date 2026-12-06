@@ -212,13 +212,14 @@ Checks to add to the phases:
 
 - A namespace is created explicitly and must exist before issues can be created in it.
 - The gateway learns that a namespace exists, and whether it is archived, from a cached read of its record. It never calls `NamespaceDO` on an issue request.
-- The cached namespace record uses `max-age=60, stale-while-revalidate=300, stale-if-error=3600`. A not-found answer is cached for 5 seconds.
-- **Stated bound:** archiving a namespace stops issue writes within about 60 seconds.
+- The cached namespace record uses `max-age=2, stale-while-revalidate=3, stale-if-error=3600` (`CACHE_NAMESPACE` in `src/settings.ts`), and each isolate keeps what it read for 5 seconds (`MEMO_MS`). A not-found answer is cached for 5 seconds (`max-age=5`) and kept by an isolate for 5 more.
+- **Stated bound:** archiving a namespace stops issue writes within about 10 seconds (5 + 2 + 3), and a new namespace is usable everywhere within about 10 seconds (5 + 5).
+- **When the record cannot be read:** `stale-if-error=3600` serves the last copy for an hour, and an isolate uses its own last copy for up to an hour after that. An archive that had not spread when the outage began is not in force for up to 2 hours.
 - `NamespaceDO` and the account's namespace pool follow the same entity-first, index-second pattern as issues.
 
 ## Auth tokens
 
-Tokens are stateless signed bearer tokens. Verifying one on a warm isolate performs no I/O. Revocation is the only stale part, and it takes effect within about 60 seconds.
+Tokens are stateless signed bearer tokens. Verifying one on a warm isolate performs no I/O. Revocation is the only stale part, and it takes effect within about 10 seconds while its record can be read (up to 2 hours when it cannot: see below).
 
 ### Format
 
@@ -268,7 +269,7 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 
 - `POST /v1/tokens/revoke` with `{token_id}` or `{before}`. Requires `admin` with scope `*`.
 - `AccountConfigDO` stores `revoked_before` and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes.
-- The gateway reads the record through a cached entrypoint with `max-age=30, stale-while-revalidate=30, stale-if-error=3600`, and also keeps it in isolate memory for 30 seconds.
+- The gateway reads the record through a cached entrypoint with `max-age=2, stale-while-revalidate=3, stale-if-error=3600` (`CACHE_REVOCATIONS` in `src/settings.ts`), and also keeps it in isolate memory for 5 seconds (`MEMO_MS`): 10 seconds in all. When the record cannot be read, `stale-if-error` serves the last copy for an hour and an isolate uses its own last copy for up to an hour after that, so a revocation that had not spread can stay out of force for up to 2 hours.
 - After a revoke, purge the record's cache tag, best effort.
 
 ### When the revocation record cannot be read
@@ -597,8 +598,9 @@ Base64url of `[sort value, id]` for the last row returned. Shards continue stric
 | List, `k > 8` | `max-age=5, stale-while-revalidate=5, stale-if-error=60` | At most 20 seconds behind: 10 to compute, 10 in the cache |
 | Pool record, current | `max-age=3600, stale-while-revalidate=86400, stale-if-error=604800` | Corrected by version echo |
 | Pool record, by version | `max-age=31536000, immutable` | Never changes |
-| Namespace record | `max-age=60, stale-while-revalidate=300, stale-if-error=3600` | About 60 seconds |
-| Revocation record | `max-age=30, stale-while-revalidate=30, stale-if-error=3600` | About 60 seconds |
+| Namespace record | `max-age=2, stale-while-revalidate=3, stale-if-error=3600` | About 10 seconds with the 5-second isolate memo; up to 2 hours while the record cannot be read |
+| Namespace record, not found | `max-age=5` | About 10 seconds with the 5-second isolate memo |
+| Revocation record | `max-age=2, stale-while-revalidate=3, stale-if-error=3600` | About 10 seconds with the 5-second isolate memo; up to 2 hours while the record cannot be read |
 
 - Use `max-age`, never `s-maxage`, `must-revalidate` or `proxy-revalidate`.
 - A list's `ETag` is a hash of every shard's `version` plus the pool version. On a conditional request, `ListEntry` calls `summary` on each shard and returns `304` when the hash matches.
@@ -866,7 +868,7 @@ Write `do/account-config.ts`, placement, growth, sealing and re-homing. Add revo
 - [ ] With `AccountConfigDO` made unavailable, creates, edits, reads and lists still pass on cached and default records.
 - [ ] A shard at its row cap seals, and new issues land elsewhere.
 - [ ] An edit whose home shard fails re-homes, and `pending_remove` clears once the old shard returns.
-- [ ] A revoked token is rejected within 60 seconds. With the revocation record unreachable and nothing cached, requests return `503`.
+- [ ] A revoked token is rejected within 10 seconds. With the revocation record unreachable and nothing cached, requests return `503`.
 
 ### Phase 5: verification in production
 
@@ -902,7 +904,7 @@ These check platform behavior the design assumes. Report the results. Do not cha
 - [ ] **Revocation failure policy:** serve on a cached record up to 1 hour old, then `503`. With nothing cached, `503`.
 - [ ] **Token lifetime:** 90 days at most.
 - [ ] **Tokens are not recorded.** They cannot be listed, only revoked by `token_id` or by issue time.
-- [ ] **Namespace archive lag:** issue writes may be accepted for about 60 seconds after archiving.
+- [ ] **Namespace archive lag:** issue writes may be accepted for about 10 seconds after archiving.
 - [ ] **Comments are nested** under their issue in the URL, which differs from GitHub's flat comment path.
 - [ ] **The five limits** in the Control plane section are placeholders until the shard write budget is measured.
 
