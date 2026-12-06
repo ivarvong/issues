@@ -67,7 +67,8 @@ const claimsOf = async ({ env, token, hash, now }: Readonly<{ env: Cloudflare.En
   return held.t === "some" ? held : good;
 };
 
-export const authenticate = async ({ ctx, env, header, now }: Readonly<{ ctx: ExecutionContext; env: Cloudflare.Env; header: Option<string>; now: number }>): Promise<Authn> => {
+// `known`: told the account as soon as the token's MAC is good, before anything is read for it.
+export const authenticate = async ({ ctx, env, header, now, known }: Readonly<{ ctx: ExecutionContext; env: Cloudflare.Env; header: Option<string>; now: number; known: (account: names.Account) => void }>): Promise<Authn> => {
   // RFC 6750: the credential arrives in the Authorization header with the Bearer scheme, and nowhere else
   // (no query parameter, no body field, no cookie, no custom header). The scheme name is case-insensitive.
   const token = andThen(header, (h) => (/^bearer /i.test(h) ? some(h.slice(7).trim()) : none));
@@ -76,6 +77,7 @@ export const authenticate = async ({ ctx, env, header, now }: Readonly<{ ctx: Ex
   const claims = token.t === "some" && !magic ? await claimsOf({ env, token: token.value, hash, now }) : none;
   const account = andThen(claims, (c) => names.account(c.account));
   const home = getOr(map(claims, (c): T.Place => ({ jurisdiction: c.jurisdiction, location_hint: c.location_hint })), T.ANYWHERE);
+  map(account, known);
   // The token's MAC is good, so its account is known: the flag records are asked for now, alongside the
   // revocations, and awaited only where a flag is used.
   const flags = map(account, async (a): Promise<FlagRecords> => {

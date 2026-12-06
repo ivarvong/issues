@@ -7,6 +7,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { touchedOf } from "../core/cost.ts";
 import { anything, array, bool, canonical, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
+import * as C from "../core/faults.ts";
 import * as F from "../core/flags.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
 import { cursorOf } from "../core/query.ts";
@@ -22,14 +23,17 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { bounded, buildId, cachedFetch, call, hedged, named, stubOf } from "../rpc.ts";
+import { arming, bounded, buildId, cachedFetch, call, carried, hedged, named, stubOf } from "../rpc.ts";
+import { faultInjection } from "../settings.ts";
 import type { Attrs } from "../telemetry.ts";
-import { annotate, costAttrs, noted, scoped, summed, touchCounts } from "../telemetry.ts";
+import { annotate, armedHere, costAttrs, noted, scoped, summed, touchCounts } from "../telemetry.ts";
 import type { Authn, FlagRecords, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
-import { FLAGS_TAG, followPool, forget, locateNamespace, namespaceTag, noteNamespace, noteOverrides, noteRevocations, noteRuleset, overridesTag, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
-import { flagsChange, readRuleset, writeRuleset } from "./flags.ts";
+import type { LoadedRuleset } from "./config.ts";
+import { FLAGS_TAG, followPool, forget, heldFaults, loadRuleset, locateNamespace, namespaceTag, noteNamespace, noteOverrides, noteRevocations, noteRuleset, overridesTag, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
+import type { Write } from "./flags.ts";
+import { faultsChange, flagsChange, killFaults, readRuleset, writeRuleset } from "./flags.ts";
 import { commentJson, errorJson, iso, issueJson, namespaceJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
@@ -430,6 +434,7 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
             shards: placed.shards,
             archived: gated.archived,
             await_index: flags.index_await_put,
+            faults: carried(),
           }),
         );
         return showEntity(c, answer, { noun: "issue", created_status: 201, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
@@ -465,7 +470,7 @@ const patchIssue = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
         const change: IssueChange = { t: "issue", ...body };
         const placed = await place(c, names.issuePool(c.account, namespace));
         const flags = (await c.flags).decisions;
-        const answer = await writeEntity(() => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived, await_index: flags.index_await_put }));
+        const answer = await writeEntity(() => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived, await_index: flags.index_await_put, faults: carried() }));
         return showEntity(c, answer, { noun: "issue", created_status: 200, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
 };
@@ -482,7 +487,7 @@ const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
       : (async () => {
         const body = input.value[1];
         const flags = (await c.flags).decisions;
-        const answer = await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived, await_index: flags.index_await_put })));
+        const answer = await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived, await_index: flags.index_await_put, faults: carried() })));
         // A replay returns the comment that already exists: 200, not 201.
         const replayed = getOr(map(answer, (a) => a.replayed), false);
         return showComment({ answer, status: replayed ? 200 : 201, touched: gated.touched, listed: !replayed });
@@ -511,7 +516,7 @@ const removeComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: 
   const await_index = gated.t === "open" && (await c.flags).decisions.index_await_put;
   return gated.t === "shut"
     ? gated.answer
-    : showComment({ answer: await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived, await_index }))), status: 204, touched: gated.touched, listed: true });
+    : showComment({ answer: await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived, await_index, faults: carried() }))), status: 204, touched: gated.touched, listed: true });
 };
 
 // Comments page by sequence number. The issue cuts the page (by count, and by bytes of body text: see
@@ -910,8 +915,10 @@ const challenge = (a: Answer, value: string): Answer => ({ ...a, headers: { ...a
 const insufficient = (message: string): Answer => challenge(refuse({ status: 403, code: "forbidden", message, touched: [] }), `${REALM}, error="insufficient_scope"`);
 
 type Known = Exclude<Route, { t: "invalid_name" | "invalid_seq" | "unknown" | "wrong_method" }>;
-type OperatorRoute = Extract<Route, { t: "flags_get" | "flags_put" | "overrides_get" | "overrides_put" }>;
-const isOperatorRoute = (r: Known): r is OperatorRoute => r.t === "flags_get" || r.t === "flags_put" || r.t === "overrides_get" || r.t === "overrides_put";
+type FaultRoute = Extract<Route, { t: "faults_get" | "faults_put" | "faults_kill" }>;
+type OperatorRoute = Extract<Route, { t: "flags_get" | "flags_put" | "overrides_get" | "overrides_put" }> | FaultRoute;
+const isFaultRoute = (r: Known): r is FaultRoute => r.t === "faults_get" || r.t === "faults_put" || r.t === "faults_kill";
+const isOperatorRoute = (r: Known): r is OperatorRoute => r.t === "flags_get" || r.t === "flags_put" || r.t === "overrides_get" || r.t === "overrides_put" || isFaultRoute(r);
 
 // ---- feature flags (core/flags.ts, docs/flags.md) ---------------------------------------------------------
 
@@ -933,6 +940,9 @@ const flagsUsed = (r: Known): readonly F.FlagName[] => {
     case "flags_put":
     case "overrides_get":
     case "overrides_put":
+    case "faults_get":
+    case "faults_put":
+    case "faults_kill":
     case "namespace_list":
     case "namespace_create":
     case "namespace_get":
@@ -1001,7 +1011,7 @@ const placeQuery = params({
 });
 const stale = (noun: string, touched: Touched): Answer => refuse({ status: 412, code: "precondition_failed", message: `If-Match is not the current version of ${noun}: read them again, then retry`, touched });
 // One line per flag write: which record, the version it left, and what became of it.
-const wrote = (record: "ruleset" | "overrides", version: number, outcome: string): void => annotate("flags.write", { "flags.record": record, "flags.version": version, outcome });
+const wrote = (record: "ruleset" | "faults" | "overrides", version: number, outcome: string): void => annotate("flags.write", { "flags.record": record, "flags.version": version, outcome });
 const shownFlags = ({ version, flags, touched }: Readonly<{ version: number; flags: unknown; touched: Touched }>): Answer =>
   jsonOk({ status: 200, body: { version, flags, registry: F.registryJson() }, headers: { etag: quoted(version) }, outcome: "ok", touched, attrs: { "flags.version": version } });
 
@@ -1020,24 +1030,99 @@ const putFlags = async ({ ctx, request, url, now, sent }: Readonly<{ ctx: Ctx; r
     ? invalid(input.error)
     : rules.t === "err"
       ? invalid(rules.error)
-      : (async (): Promise<Answer> => {
-          const { written, touched } = await writeRuleset({ ctx, if_version: input.value[1], change: flagsChange({ flags: rules.value, now }), change_id: crypto.randomUUID() });
-          wrote("ruleset", written.t === "written" ? written.ruleset.version : written.t === "unavailable" || written.t === "contended" ? -1 : written.current.version, written.t);
-          switch (written.t) {
-            case "written":
-              noteRuleset(written.ruleset, now);
-              await forget(ctx, FLAGS_TAG);
-              return shownFlags({ version: written.ruleset.version, flags: F.knownRules(written.ruleset.flags), touched });
-            case "stale":
-              return stale("the flags", touched);
-            case "lost":
-              return refuse({ status: 409, code: "conflict", message: "another change to the flags was written at the same time and is the one that stands: read them again", touched });
-            case "contended":
-              return refuse({ status: 409, code: "conflict", message: "another change to the flags was being written at the same time, and this one was not written: read them again", touched });
-            case "unavailable":
-              return refuse({ status: 503, code: "unavailable", message: "fewer than two of the three flag replicas confirmed: whether the change was made is not known. Send the same request again", touched });
-          }
-        })();
+      : settled({ ctx, now, record: "ruleset", write: await writeRuleset({ ctx, if_version: some(input.value[1]), change: flagsChange({ flags: rules.value, now }), change_id: crypto.randomUUID() }), shown: (ruleset, touched) => shownFlags({ version: ruleset.version, flags: F.knownRules(ruleset.flags), touched }) });
+};
+// How a write of the ruleset is answered, whichever section it replaced (the flags, or the fault rules).
+type Settling = Readonly<{ ctx: Ctx; now: number; record: "ruleset" | "faults"; write: Write; shown: (ruleset: F.Ruleset, touched: Touched) => Answer }>;
+const settled = async ({ ctx, now, record, write: { written, touched }, shown }: Settling): Promise<Answer> => {
+  wrote(record, written.t === "written" ? written.ruleset.version : written.t === "unavailable" || written.t === "contended" ? -1 : written.current.version, written.t);
+  switch (written.t) {
+    case "written":
+      noteRuleset(written.ruleset, now);
+      await forget(ctx, FLAGS_TAG);
+      return shown(written.ruleset, touched);
+    case "stale":
+      return stale("the flags", touched);
+    case "lost":
+      return refuse({ status: 409, code: "conflict", message: "another change to the flags was written at the same time and is the one that stands: read them again", touched });
+    case "contended":
+      return refuse({ status: 409, code: "conflict", message: "another change to the flags was being written at the same time, and this one was not written: read them again", touched });
+    case "unavailable":
+      return refuse({ status: 503, code: "unavailable", message: "fewer than two of the three flag replicas confirmed: whether the change was made is not known. Send the same request again", touched });
+  }
+};
+
+// ---- fault injection (core/faults.ts, docs/chaos.md) ------------------------------------------------------
+// What a request is about, for aiming a fault rule at it: the account, and the namespace and issue its route
+// names. Known the moment the token is (a POST create's key is derived later, and is not part of it).
+const aimOf = (account: Account, r: Known): F.Context => {
+  const resource = need(r).resource;
+  switch (resource.t) {
+    case "account":
+      return { account, namespace: none, issue_key: none };
+    case "namespace":
+      return { account, namespace: some(resource.namespace), issue_key: none };
+    case "issue":
+      return { account, namespace: some(resource.namespace), issue_key: some(resource.key) };
+  }
+};
+// The rules in force for this request are decided once, as soon as its account is known and before anything
+// is read for it, from the rules this isolate holds (`heldFaults`: no read, no wait, and none when the record
+// is not recent). What is armed then follows the request through every call it makes.
+const ambient = ({ account, route: r, now }: Readonly<{ account: Account; route: Known; now: number }>): void => arming(C.armedFor({ rules: heldFaults(now), now, context: some(aimOf(account, r)) }));
+// `X-Fault: <rule id>` attaches one stored rule to this one request, whatever the rule's target says. Only
+// an operator token and a token of an internal account may: from anyone else the header is ignored, with no
+// sign that it was read. The rule must be in the ruleset as this request loaded it, readable and unexpired;
+// one that is not arms nothing, which the missing `X-Fault-Armed` on the answer shows.
+const FAULT_HEADER = "x-fault";
+const namedFault = async ({ request, now, loading }: Readonly<{ request: Request; now: number; loading: () => Promise<LoadedRuleset> }>): Promise<void> => {
+  const id = option(request.headers.get(FAULT_HEADER));
+  const held = id.t === "some" ? some(await loading()) : none;
+  const rules = getOr(map(held, (h) => (h.loaded.t === "ruleset" && h.loaded.source !== "stale" ? C.rulesIn(getOr(map(h.ruleset, (ruleset) => ruleset.faults), [])) : [])), []);
+  return arming(getOr(map(id, (name) => C.armedByName({ rules, now, id: name })), []));
+};
+const armedRules = (): string => [...new Set(armedHere().map((armed) => armed.rule))].join(",");
+// On the wide event of every request a rule was armed for: `fault.armed`, the rules. (`fault.count` and
+// `fault.rules` say what was then injected into this request's own calls.)
+const armedAttrs = (): Attrs => (armedRules() === "" ? {} : { "fault.armed": armedRules() });
+// And on the answer, for a caller that may ask for faults: which rules were armed for this request.
+const marked = (answer: Answer): Answer => (armedRules() === "" ? answer : { ...answer, headers: { ...answer.headers, "x-fault-armed": armedRules() } });
+
+// ---- the operator's fault endpoints ----------------------------------------------------------------------
+//   GET    /v1/faults    the fault rules, and whether this deploy injects at all
+//   PUT    /v1/faults    replace them (If-Match: the ruleset version it replaces, the same one /v1/flags shows)
+//   DELETE /v1/faults    the kill switch: clear every rule, on top of whatever is current
+// None of the three is ever faulted: the X-Fault header is not read here, and an operator token has no
+// account for a rule to be aimed at.
+const faultsBody = fields({ faults: required(anything, "must be a list of fault rules") });
+const shownFaults = (ruleset: F.Ruleset, touched: Touched): Answer =>
+  jsonOk({ status: 200, body: { version: ruleset.version, faults: ruleset.faults, injection: faultInjection() }, headers: { etag: quoted(ruleset.version) }, outcome: "ok", touched, attrs: { "flags.version": ruleset.version, "faults.rules": ruleset.faults.length } });
+const getFaults = async (ctx: Ctx, url: URL): Promise<Answer> => {
+  const bare = noQuery(url.searchParams);
+  const current = bare.t === "ok" ? await readRuleset(ctx) : { ruleset: none, touched: [] };
+  return bare.t === "err" ? invalid(bare.error) : match(current.ruleset, { none: () => unavailable(current.touched), some: (ruleset) => shownFaults(ruleset, current.touched) });
+};
+const putFaults = async ({ ctx, request, url, now, sent }: Readonly<{ ctx: Ctx; request: Request; url: URL; now: number; sent: Sent }>): Promise<Answer> => {
+  const input = both(both(noQuery(url.searchParams), faultsBody(sent.json)), ifVersion(request));
+  const rules = input.t === "ok" ? C.faultsFrom({ given: input.value[0][1].faults, now }) : err<Refusal>({ reason: "", message: "" });
+  return input.t === "err"
+    ? invalid(input.error)
+    : rules.t === "err"
+      ? invalid(rules.error)
+      : settled({ ctx, now, record: "faults", write: await writeRuleset({ ctx, if_version: some(input.value[1]), change: faultsChange(rules.value), change_id: crypto.randomUUID() }), shown: shownFaults });
+};
+// Nothing about the request is checked: no query, no header and no body can make the kill switch refuse.
+const killSwitch = async ({ ctx, now }: Readonly<{ ctx: Ctx; now: number }>): Promise<Answer> => {
+  const killed = await killFaults(ctx);
+  annotate("faults.kill", { outcome: killed.ruleset.t === "some" ? "clear" : "unavailable", "kill.tries": killed.tries, "flags.version": getOr(map(killed.ruleset, (ruleset) => ruleset.version), -1) });
+  return match(killed.ruleset, {
+    some: async (ruleset): Promise<Answer> => {
+      noteRuleset(ruleset, now);
+      await forget(ctx, FLAGS_TAG);
+      return shownFaults(ruleset, killed.touched);
+    },
+    none: () => Promise.resolve(refuse({ status: 503, code: "unavailable", message: "fewer than two of the three flag replicas confirmed, so the rules may still stand: send the same request again. Every rule also ends at its own expires_at, and a deploy with FAULT_INJECTION=off injects nothing", touched: killed.touched })),
+  });
 };
 
 type OverridesAsked = Readonly<{ ctx: Ctx; request: Request; url: URL; now: number; sent: Sent; account: string; write: boolean }>;
@@ -1070,18 +1155,29 @@ const accountFlags = async ({ ctx, request, url, now, sent, account: raw, write 
             })();
 };
 
-const operate = ({ ctx, request, route: r, now, sent }: Readonly<{ ctx: Ctx; request: Request; route: OperatorRoute; now: number; sent: Sent }>): Promise<Answer> => {
+const operate = async ({ ctx, request, route: r, now, sent }: Readonly<{ ctx: Ctx; request: Request; route: OperatorRoute; now: number; sent: Sent }>): Promise<Answer> => {
   const url = new URL(request.url);
-  switch (r.t) {
-    case "flags_get":
-      return getFlags(ctx, url);
-    case "flags_put":
-      return putFlags({ ctx, request, url, now, sent });
-    case "overrides_get":
-      return accountFlags({ ctx, request, url, now, sent, account: r.account, write: false });
-    case "overrides_put":
-      return accountFlags({ ctx, request, url, now, sent, account: r.account, write: true });
-  }
+  // An operator's own request to a flag endpoint may carry a fault by name (an experiment on the replicas).
+  await (isFaultRoute(r) ? Promise.resolve() : namedFault({ request, now, loading: () => loadRuleset(ctx, now) }));
+  const routed = (): Promise<Answer> => {
+    switch (r.t) {
+      case "flags_get":
+        return getFlags(ctx, url);
+      case "flags_put":
+        return putFlags({ ctx, request, url, now, sent });
+      case "overrides_get":
+        return accountFlags({ ctx, request, url, now, sent, account: r.account, write: false });
+      case "overrides_put":
+        return accountFlags({ ctx, request, url, now, sent, account: r.account, write: true });
+      case "faults_get":
+        return getFaults(ctx, url);
+      case "faults_put":
+        return putFaults({ ctx, request, url, now, sent });
+      case "faults_kill":
+        return killSwitch({ ctx, now });
+    }
+  };
+  return marked(await routed());
 };
 
 // ---- what a request may carry besides its fields --------------------------------------------------------
@@ -1109,11 +1205,16 @@ const refusedHeaders = (r: Known): readonly string[] => {
     case "token_revoke":
     case "flags_get":
     case "overrides_get":
+    case "faults_get":
       return ["If-Match", "If-None-Match", "Idempotency-Key"];
     // A flag write is conditional on the version it replaces, and that is also what makes it safe to retry.
     case "flags_put":
     case "overrides_put":
+    case "faults_put":
       return ["If-None-Match", "Idempotency-Key"];
+    // The kill switch refuses nothing.
+    case "faults_kill":
+      return [];
     case "comment_add":
       return ["If-Match", "If-None-Match"];
     case "comment_edit":
@@ -1165,12 +1266,14 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
       return r.t === "token_mint"
         ? { answer: await admitted(request, r, (sent) => mintToken({ env, request, principal, now, sent })), attrs: base }
         : isOperatorRoute(r)
-          ? { answer: await admitted(request, r, (sent) => operate({ ctx, request, route: r, now, sent })), attrs: { ...base, ...(r.t === "flags_get" || r.t === "flags_put" ? {} : { account: r.account.slice(0, names.MAX_ACCOUNT).replaceAll(/[^A-Za-z0-9._-]/g, "?") }) } }
+          ? { answer: await admitted(request, r, (sent) => operate({ ctx, request, route: r, now, sent })), attrs: { ...base, ...(r.t === "overrides_get" || r.t === "overrides_put" ? { account: r.account.slice(0, names.MAX_ACCOUNT).replaceAll(/[^A-Za-z0-9._-]/g, "?") } : {}), ...armedAttrs() } }
           : { answer: insufficient("an operator token only mints tokens and sets feature flags"), attrs: base };
     case "token": {
       const attrs: Attrs = { ...base, account: principal.account, jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint, "token.id": principal.claims.token_id, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
       const flags = flagged({ records: principal.flags, context: contextOf(principal.account, r, request), used: flagsUsed(r) });
       const c: Omit<Call, "sent"> = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), touched: authn.touched, flags };
+      // A token of an internal account may attach a fault rule to its own request by name.
+      await (C.internal(principal.account) ? namedFault({ request, now, loading: async () => (await principal.flags).ruleset }) : Promise.resolve());
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace.
       const answer = r.t === "token_mint"
@@ -1183,14 +1286,15 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
       // What the flag records were and where they came from goes on every request's wide event; what
       // reading them touched (a cache miss, never a direct call) goes with the request's other touches.
       const said = await flags;
-      return { answer: r.t === "token_mint" || isOperatorRoute(r) ? answer : { ...answer, touched: [...answer.touched, ...said.touched] }, attrs: { ...attrs, ...said.attrs } };
+      const told = C.internal(principal.account) ? marked(answer) : answer;
+      return { answer: r.t === "token_mint" || isOperatorRoute(r) ? told : { ...told, touched: [...told.touched, ...said.touched] }, attrs: { ...attrs, ...said.attrs, ...armedAttrs() } };
     }
   }
 };
 
 const authenticated = async (arrived: Arrived): Promise<Handled> => {
   const { ctx, env, request, route: r, now } = arrived;
-  const authn = await authenticate({ ctx, env, header: option(request.headers.get("authorization")), now });
+  const authn = await authenticate({ ctx, env, header: option(request.headers.get("authorization")), now, known: (account) => ambient({ account, route: r, now }) });
   // How long the request waited to know who is asking: the token's check and the revocation record's read.
   const authentication_ms = Date.now() - now;
   switch (authn.t) {

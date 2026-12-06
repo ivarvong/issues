@@ -5,7 +5,7 @@
 //
 // The clock: an isolate trusts its copy of a flag record for LIMITS.trust_ms (25 s). `later()` moves this file's clock past
 // that, so the next request reads again. The clock only ever moves forward.
-import { env, exports } from "cloudflare:workers";
+import { exports } from "cloudflare:workers";
 import { afterEach, expect, test, vi } from "vitest";
 import type { Decoder } from "../../src/core/decode.ts";
 import { anything, int, json, object, record, str } from "../../src/core/decode.ts";
@@ -120,21 +120,6 @@ test("a read of either record that never answers costs the request its bound and
   expect(lines().some((l) => l.includes('"rpc.unanswered"') && l.includes('"site":"flags"') && l.includes('"outcome":"timeout"'))).toBe(false); // not yet: the read is still going, behind the answer
   await settle(1_100);
   expect(lines().filter((l) => l.includes('"rpc.unanswered"') && l.includes('"outcome":"timeout"') && (l.includes('"site":"flags"') || l.includes('"site":"overrides"'))).length).toBe(2);
-});
-
-test("FLAGS_STALL stalls the reads of the replicas it names, and nothing else", async () => {
-  const token = await mint("flag-faults-setting");
-  await call(token, "PUT", "/v1/namespaces/main", none, idem("main"));
-  const version = await setFlags({ index_await_put: { percentage: 0 } });
-  Reflect.set(env, "FLAGS_STALL", "1");
-  later();
-  const lines = logged();
-  expect(await create(token, "main", "stalled")).toEqual([201, "false"]);
-  await settle(450);
-  expect(last(lines(), "flags.replicas", { "replica.0.outcome": str, "replica.1.outcome": str, "replica.2.outcome": str, "flags.version": int })).toEqual({ "replica.0.outcome": "answered", "replica.1.outcome": "timeout", "replica.2.outcome": "answered", "flags.version": version });
-  // the operator's own reads and writes are not stalled
-  expect(await setFlags({})).toBe(version + 1);
-  Reflect.set(env, "FLAGS_STALL", "");
 });
 
 test("hedge_entity_reads off for an account: a slow read of its issue is sent once, another account's is sent twice", async () => {

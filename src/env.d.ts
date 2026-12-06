@@ -18,7 +18,7 @@ declare namespace Cloudflare {
     CACHE_LIST: string;
     CACHE_FLAGS: string;
     CACHE_OVERRIDES: string;
-    FLAGS_STALL: string; // measurement only: replica indices whose reads never answer (settings.ts)
+    FAULT_INJECTION: string; // "off" injects no fault whatever the fault rules say (settings.ts, docs/chaos.md)
     MEMO_MS: string;
     CACHE_FORGET: string;
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only

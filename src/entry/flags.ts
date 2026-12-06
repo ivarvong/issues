@@ -19,7 +19,7 @@ import type { Location } from "../core/token.ts";
 import { costIn, sum } from "../core/cost.ts";
 import type { Touched } from "../core/types.ts";
 import type { Asked, ReplicaSite } from "../rpc.ts";
-import { addressOf, ask, send } from "../rpc.ts";
+import { addressOf, send } from "../rpc.ts";
 import { policy } from "../rpc/policy.ts";
 import type { Attrs } from "../telemetry.ts";
 
@@ -66,17 +66,15 @@ const answered = (asked: readonly Asked<Told>[]): readonly Told[] => asked.flatM
 // One replica's answer to a read. `ruleset`: what it holds, when it answered. `promised`: the greatest ballot
 // it has promised for the next version.
 export type ReplicaAnswer = Readonly<{ index: number; outcome: "answered" | "timeout" | "error"; took_ms: number; ruleset: Option<F.Ruleset>; promised: Option<F.Ballot>; touched: Touched }>;
-const never = (): Promise<Told> => new Promise<Told>(() => none);
-// Ask all three at once. `stalled`: replica indices whose read is never sent and never answers (the
-// FLAGS_STALL measurement setting), so each runs into its bound exactly as a stalled replica would.
-export const asking = (ctx: Ctx, stalled: readonly number[]): readonly Promise<ReplicaAnswer>[] =>
+// Ask all three at once.
+export const asking = (ctx: Ctx): readonly Promise<ReplicaAnswer>[] =>
   REPLICAS.map(async (replica): Promise<ReplicaAnswer> => {
     const started = Date.now();
-    const asked = await (stalled.includes(replica.index) ? ask(replica.site, never, LIMITS.rpc_flag_replica_ms) : tell({ ctx, replica, site: replica.site, message: { t: "read" } }));
+    const asked = await tell({ ctx, replica, site: replica.site, message: { t: "read" } });
     const told = asked.t === "answered" ? some(asked.value) : none;
     return { index: replica.index, outcome: asked.t, took_ms: Date.now() - started, ruleset: map(told, (t) => t.reply.ruleset), promised: map(told, (t) => t.reply.promised), touched: getOr(map(told, (t) => t.touched), []) };
   });
-export const askReplicas = (ctx: Ctx, stalled: readonly number[]): Promise<readonly ReplicaAnswer[]> => Promise.all(asking(ctx, stalled));
+export const askReplicas = (ctx: Ctx): Promise<readonly ReplicaAnswer[]> => Promise.all(asking(ctx));
 // The answers so far, as soon as `enough` replicas have answered or every ask has ended. A write is confirmed
 // on two of three, so any two answers include every confirmed write: there is nothing to gain by waiting for
 // the third, which is the farthest away (measured 2026-12-06: about 85 ms for the nearest two, 280 ms for the third).
@@ -126,7 +124,7 @@ const distinct = (touched: Touched): Touched =>
 // The current ruleset: the greatest among at least two replicas. none: fewer than two answered.
 export type Current = Readonly<{ ruleset: Option<F.Ruleset>; touched: Touched }>;
 export const readRuleset = async (ctx: Ctx): Promise<Current> => {
-  const answers = await askReplicas(ctx, []);
+  const answers = await askReplicas(ctx);
   return { ruleset: heldBy(answers).length >= MAJORITY ? chosenOf(answers) : none, touched: distinct(answers.flatMap((a) => a.touched)) };
 };
 
@@ -223,10 +221,15 @@ const agree = async ({ ctx, round, mine }: Readonly<{ ctx: Ctx; round: number; m
 // A replace of one section on top of the version the operator read. `change_id` is fresh for every request.
 // A retry of a write that happened finds its own document current, one version on, and settles that one
 // again instead of writing a second time.
-export const writeRuleset = async ({ ctx, if_version, change, change_id }: Readonly<{ ctx: Ctx; if_version: number; change: Change; change_id: string }>): Promise<Write> => {
-  const before = await askReplicas(ctx, []);
+// `if_version` none: on top of whatever is current (the kill switch, which has no version to name). Then a
+// ruleset that already is what the change asks for is answered as written, and nothing is sent.
+export const writeRuleset = async ({ ctx, if_version, change, change_id }: Readonly<{ ctx: Ctx; if_version: Option<number>; change: Change; change_id: string }>): Promise<Write> => {
+  const before = await askReplicas(ctx);
   const current = heldBy(before).length >= MAJORITY ? chosenOf(before) : none;
-  const found = map(current, (held) => ({ held, precondition: F.precondition({ if_version, held_version: held.version, same: change.same(held) }) }));
+  const found = map(current, (held) => {
+    const same = change.same(held);
+    return { held, precondition: getOr<F.Precondition | "held">(map(if_version, (version) => F.precondition({ if_version: version, held_version: held.version, same })), same ? "held" : "apply") };
+  });
   const apply = async (held: F.Ruleset): Promise<Write> => {
     // A replica that is behind takes no part in the agreement on the next version: bring it up first.
     await Promise.all(lagging(before, held).map((replica) => storeTo(ctx, replica, held)));
@@ -238,8 +241,24 @@ export const writeRuleset = async ({ ctx, if_version, change, change_id }: Reado
       ? { written: { t: "unavailable" }, touched: [] }
       : found.value.precondition === "stale"
         ? { written: { t: "stale", current: found.value.held }, touched: [] }
-        : found.value.precondition === "replay"
-          ? await settle(ctx, found.value.held)
-          : await apply(found.value.held);
+        : found.value.precondition === "held"
+          ? { written: { t: "written", ruleset: found.value.held }, touched: [] }
+          : found.value.precondition === "replay"
+            ? await settle(ctx, found.value.held)
+            : await apply(found.value.held);
   return { written: settled.written, touched: distinct([...before.flatMap((a) => a.touched), ...settled.touched]) };
 };
+
+// ---- the kill switch (docs/chaos.md) ---------------------------------------------------------------------
+// Clear every fault rule: one agreed write of the ruleset with an empty section, on top of whatever is current,
+// so it needs no version from the caller and two of the three replicas are enough. Safe to send again: once
+// the section is empty there is nothing to write. A write that lost to another writer is tried again on top
+// of that writer's ruleset, a bounded number of times; none: it could not be done now, send it again.
+const KILL_TRIES = 3;
+export type Killed = Readonly<{ ruleset: Option<F.Ruleset>; tries: number; touched: Touched }>;
+const killing = async ({ ctx, tries, touched }: Readonly<{ ctx: Ctx; tries: number; touched: Touched }>): Promise<Killed> => {
+  const write = await writeRuleset({ ctx, if_version: none, change: faultsChange([]), change_id: crypto.randomUUID() });
+  const spent = distinct([...touched, ...write.touched]);
+  return write.written.t === "written" ? { ruleset: some(write.written.ruleset), tries, touched: spent } : tries >= KILL_TRIES ? { ruleset: none, tries, touched: spent } : killing({ ctx, tries: tries + 1, touched: spent });
+};
+export const killFaults = (ctx: Ctx): Promise<Killed> => killing({ ctx, tries: 1, touched: [] });

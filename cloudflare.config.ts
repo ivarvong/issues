@@ -25,8 +25,8 @@ export default defineConfig({
       CACHE_LIST: bindings.text(setting("CACHE_LIST")),
       CACHE_FLAGS: bindings.text(setting("CACHE_FLAGS")),
       CACHE_OVERRIDES: bindings.text(setting("CACHE_OVERRIDES")),
-      // Measurement only (src/settings.ts): replica indices whose reads never answer, e.g. FLAGS_STALL=0,2.
-      FLAGS_STALL: bindings.text(setting("FLAGS_STALL")),
+      // The hard switch for fault injection (src/settings.ts, docs/chaos.md): FAULT_INJECTION=off injects nothing.
+      FAULT_INJECTION: bindings.text(setting("FAULT_INJECTION")),
       MEMO_MS: bindings.text(setting("MEMO_MS")),
       CACHE_FORGET: bindings.text(setting("CACHE_FORGET")),
       // Stream issues_events -> sink issues_events_sink -> Basin table issues.events in R2 bucket issues-events.
