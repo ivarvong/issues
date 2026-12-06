@@ -1,5 +1,5 @@
 // The api and ledger suites: the real Worker in workerd, through @cloudflare/vitest-plugin.
-//   npm run test:workers
+//   pnpm run test:workers
 // The Worker comes from cloudflare.config.ts. Its text and secret bindings are replaced here with test
 // values, and envDir is off so that .env and .dev.vars are never read.
 import { cloudflareTest } from "@cloudflare/vitest-plugin";

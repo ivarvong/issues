@@ -88,7 +88,7 @@ Four ways, from the gentlest:
 1. **The end time.** Every rule has one, an hour ahead at most, checked at every decision.
 2. **An ordinary write** without the rule (`PUT /v1/faults`).
 3. **The kill switch**, `DELETE /v1/faults` or `node --env-file=.env bin/chaos.ts --kill`. One agreed write of an empty section on top of whatever is current: it needs no version, two replicas of three are enough, and it is safe to send again (once the section is empty it writes nothing). If it loses to a concurrent writer it tries again on top of that writer's ruleset, three times in all. The isolate that took it injects nothing from that moment, the cache is purged, and every other isolate follows as it next reads the record: **25 s at the most**, the time an isolate trusts its copy.
-4. **The deploy's own setting**, `FAULT_INJECTION=off npx cf deploy`. Read at the point of injection and at arming: with it, nothing is injected anywhere, whatever the rules say and whatever a request carries. Rules can still be read, written and cleared. It needs no replica and no record, and takes effect as isolates and objects pick up the deploy (up to 5 minutes for an object).
+4. **The deploy's own setting**, `FAULT_INJECTION=off pnpm exec cf deploy`. Read at the point of injection and at arming: with it, nothing is injected anywhere, whatever the rules say and whatever a request carries. Rules can still be read, written and cleared. It needs no replica and no record, and takes effect as isolates and objects pick up the deploy (up to 5 minutes for an object).
 
 ## Self-healing: a rule cannot keep itself in force
 

@@ -127,5 +127,5 @@ index `max-age=0, stale-if-error=60`. Issue writes never touch the cache.
 CACHE_REVOCATIONS='max-age=60, stale-while-revalidate=60, stale-if-error=86400' MEMO_MS=0 \
   LOAD=yes REQUESTS=100000 CONCURRENCY=32 bin/sweep.sh     # deploys with the setting, then loads
 node bin/reads.ts 30                                        # percentiles by setting, layer and cache status
-npx cf deploy                                               # put the defaults back
+pnpm exec cf deploy                                               # put the defaults back
 ```

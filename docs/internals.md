@@ -104,10 +104,10 @@ In short: a write that answered `X-Indexed: true` is in every list sent 10 secon
 TypeScript in a deliberately strict style: algebraic data types, exhaustive matches, `Option` in place of `null`, no early returns, enforced by `tsc` and type-aware `oxlint` rules.
 
 ```sh
-npm install
-npm run check          # typecheck, lint, core tests (state machines and model checker)
-npm run test:workers   # API tests against a local runtime
-npm run dev            # serve locally on :8787
+pnpm install
+pnpm run check          # typecheck, lint, core tests (state machines and model checker)
+pnpm run test:workers   # API tests against a local runtime
+pnpm run dev            # serve locally on :8787
 bin/ship.sh            # every gate, then deploy, then smoke-test production
 ```
 

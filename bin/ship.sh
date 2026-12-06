@@ -6,14 +6,14 @@ started=$(date +%s)
 node bin/schema.ts
 # Callers may only use what the objects out there already have (expand in one deploy, use in the next).
 node bin/rpc-lock.ts
-npx tsc --noEmit
-npx oxlint --type-aware --deny-warnings
-if [ "${FULL:-}" = 1 ]; then npx vitest run; else npx vitest run test/core; fi
-npx vitest run --config vitest.workers.config.ts
+pnpm exec tsc --noEmit
+pnpm exec oxlint --type-aware --deny-warnings
+if [ "${FULL:-}" = 1 ]; then pnpm exec vitest run; else pnpm exec vitest run test/core; fi
+pnpm exec vitest run --config vitest.workers.config.ts
 secrets=$(mktemp)
 trap 'rm -f "$secrets"' EXIT
 grep -E "^(TOKEN_KEY_[A-Za-z0-9]+|MAGIC_TOKEN_HASHES)=" .env >"$secrets"
-deployed=$(npx cf deploy --secrets-file "$secrets" --message "${1:-$(git log -1 --format=%s)} ($(git rev-parse --short HEAD))")
+deployed=$(pnpm exec cf deploy --secrets-file "$secrets" --message "${1:-$(git log -1 --format=%s)} ($(git rev-parse --short HEAD))")
 echo "$deployed" | grep -E "Version ID|Uploaded|error" || true
 # The deploy is out: record its wire surface and when. Commit rpc.lock; the next deploy is checked against it.
 node bin/rpc-lock.ts --write

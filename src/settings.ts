@@ -1,5 +1,5 @@
 // Cache settings an operator can change without touching code, so a lifetime can be swept and measured:
-//   CACHE_NAMESPACE=… CACHE_REVOCATIONS=… CACHE_LIST=… CACHE_FLAGS=… CACHE_OVERRIDES=… MEMO_MS=… npx cf deploy      (see bin/sweep.sh)
+//   CACHE_NAMESPACE=… CACHE_REVOCATIONS=… CACHE_LIST=… CACHE_FLAGS=… CACHE_OVERRIDES=… MEMO_MS=… pnpm exec cf deploy      (see bin/sweep.sh)
 // Each is a Cache-Control value of exactly this shape; anything else, or nothing, is the default below.
 //   max-age=N[, stale-while-revalidate=N][, stale-if-error=N]
 // stale-while-revalidate: past max-age the cache still answers at once and refreshes behind the answer, so
@@ -42,7 +42,7 @@ export const memoMs = (): number => {
   const value = getOr(given("MEMO_MS"), "");
   return /^\d{1,6}$/.test(value) ? Number(value) : 5_000;
 };
-// The hard switch for fault injection (docs/chaos.md): FAULT_INJECTION=off npx cf deploy. With it, no fault is
+// The hard switch for fault injection (docs/chaos.md): FAULT_INJECTION=off pnpm exec cf deploy. With it, no fault is
 // injected anywhere in this deploy, whatever the fault rules say and whatever a request carries; the rules can
 // still be read, written and cleared. Anything else, or nothing, leaves injection to the rules.
 export const faultInjection = (): "off" | "by_rule" => (getOr(given("FAULT_INJECTION"), "") === "off" ? "off" : "by_rule");

@@ -1,0 +1,5 @@
+# pnpm runs a dependency's install scripts only for the packages named here.
+onlyBuiltDependencies:
+  - "mpl@https://codeload.github.com/ivarvong/mpl/tar.gz/8befb5cddc461d9d3a29b4b8270efe2d559f9d00"
+  - esbuild
+  - workerd
