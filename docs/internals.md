@@ -298,7 +298,7 @@ Three kinds of unit, each with exactly one wide event, written as a log line and
 | `cost.active_ms` | wall time from the call's arrival until its last piece of work ended: how long this invocation kept the object from hibernating. The proxy for billed duration |
 
 ```json
-{"span":"object","entity.woke":true,"entity.wake_found":false,"jurisdiction":"","effects":"store,retry_cancel","revision":1,"indexed_revision":1,"rpc.shard.put.count":1,"rpc.shard.put.total_ms":3,"rpc.shard.put.max_ms":3,"cost.statements":14,"cost.rows_read":15,"cost.rows_written":21,"cost.alarms_set":1,"cost.alarms_deleted":1,"rpc.stream.send.count":1,"rpc.stream.send.total_ms":1,"rpc.stream.send.max_ms":1,"account":"acme","namespace":"capture","object":"IssueDO","method":"create","outcome":"ok","build":"91bd73e2-3e22-49c8-9f34-242a1c4b5bdf","ran_ms":5,"downstream.count":2,"downstream_ms":4,"background_ms":0,"cost.active_ms":5}
+{"span":"object","entity.woke":true,"entity.wake_found":false,"jurisdiction":"","effects":"store,retry_cancel","revision":1,"indexed_revision":1,"rpc.shard.put.count":1,"rpc.shard.put.total_ms":3,"rpc.shard.put.max_ms":3,"cost.statements":4,"cost.rows_read":4,"cost.rows_written":4,"cost.alarms_set":1,"cost.alarms_deleted":1,"account":"acme","namespace":"capture","object":"IssueDO","method":"create","outcome":"ok","build":"db00a8fb-ec8b-4f1f-b6bf-3bb77077bf81","ran_ms":3,"downstream.count":1,"downstream_ms":3,"background_ms":0,"cost.active_ms":3}
 ```
 
 **`entry`**: one per run of a cached entrypoint (`ListEntry`, `ConfigEntry`), which is once per cache miss.
@@ -325,7 +325,7 @@ The gateway adds up the entries. It reads every entry through one tolerant funct
 
 ### What is not captured
 
-- **Work after the reply cannot travel back.** It is on the object's own `object` event only: the index put when the write did not wait for it or stopped waiting, a put sent again by the retry alarm (its own `alarm` event), the issue's rewrite of its row when the shard confirms late, the event stream send.
+- **Work after the reply cannot travel back.** It is on the object's own `object` event only: the index put when the write did not wait for it or stopped waiting, a put sent again by the retry alarm (its own `alarm` event), the issue's rewrite of its row when the shard confirms late, and the event stream send when no request was left to carry the row (otherwise the gateway sends it, and says so on a `stream.send` line with `sender: "gateway"`).
 - **A comment's index put is never in `touched`** (the touch ledger's contract: `touch.shard` is 0 for `comment.add` and `comment.remove`), so the gateway's event has the issue's cost and not the shard's. The shard's `put` event has it.
 - **A call that was not answered, and the losing send of a hedged call.** Both are billed requests and may have run statements; neither has a reply to carry a cost. They are counted in `rpc.<site>.count` on the caller's event and each has its own `rpc.call` or `rpc.hedged` line; the object's own event has what it used. The runtime's own retries of a call (`retry.maxRetries`) are invisible to the caller.
 - **A cache hit costs nothing and says so**: `cost.*` is zero for a list or a config read served from Workers Cache. The run that filled the cache is its own `entry` event.
@@ -338,22 +338,30 @@ The gateway adds up the entries. It reads every entry through one tolerant funct
 
 Measured in the local runtime; [`test/ledger/cost.test.ts`](../test/ledger/cost.test.ts) holds the create, read, patch, comment, list and revoke rows and fails when they change. Where two numbers are added, the first is the issue's object and the second its shard's. "Warm": the object has its state in memory and its tables made. Estimates are list prices with no included amount taken off, per million operations, without duration.
 
-| Operation | Requests | Statements | Rows read | Rows written (+ alarms set) | Estimate per million |
-|---|---|---|---|---|---|
-| Create an issue | 2 (issue, shard put) | 14 + 4 | 15 + 2 | 21 + 5 (+ 1) | $27.32 |
-| Read an issue, warm | 1 | 0 | 0 | 0 | $0.15 |
-| Patch the title (an issue with one label) | 2 | 6 + 6 | 7 + 5 | 4 + 6 (+ 1) | $11.31 |
-| Add a comment (the same issue) | 2 | 5 + 6 | 3 + 5 | 4 + 6 (+ 1) | $11.31 |
-| Read comments (one comment) | 1 | 2 | 6 | 0 | $0.15 |
-| List issues, cache miss, 2 shards | 2 | 2 | rows returned | 0 | $0.30 |
-| List issues, cache hit | 0 | 0 | 0 | 0 | $0 |
-| Revoke a token | 1 | 14 | 22 | 2 (12 the first time: 10 for the schema) | $2.17 |
-| Read the flags (operator) | 3 | 0 warm | 0 warm | 0 | $0.45 |
-| Replace the flags (operator) | 12 | 27 | 15 | 9 (21 the first time) | $10.82 |
-| Read an account's flag overrides | 1 | 2 | 6 | 0 | $0.15 |
-| Replace them | 1 | 10 | 13 | 1 | $1.16 |
+| Operation | Requests | Statements | Rows read | Rows written (+ alarms set) | Estimate per million | Until 2026-12-06 |
+|---|---|---|---|---|---|---|
+| Create an issue | 2 (issue, shard put) | 4 + 2 | 4 + 0 | 4 + 4 (+ 1) | $9.30 | 14 + 4, 15 + 2, 21 + 5 (+ 1): $27.32 |
+| Create a namespace | 2 (namespace, shard put) | 4 + 2 | 4 + 0 | 4 + 4 (+ 1) | $9.30 | 9, 9, 14 (+ 1) in its object: $20.31 |
+| Read an issue, warm | 1 | 0 | 0 | 0 | $0.15 | the same |
+| Patch the title (an issue with one label) | 2 | 4 + 2 | 4 + 2 | 3 + 2 (+ 1) | $6.31 | 6 + 6, 7 + 5, 4 + 6 (+ 1): $11.31 |
+| Add a comment (the same issue) | 2 | 4 + 2 | 3 + 2 | 4 + 2 (+ 1) | $7.31 | 5 + 6, 3 + 5, 4 + 6 (+ 1): $11.31 |
+| Read comments (two comments) | 1 | 1 | 2 | 0 | $0.15 | 2 statements, 10 rows read |
+| List issues, cache miss, 2 shards | 2 | 2 | rows returned | 0 | $0.30 | the same |
+| List issues, cache hit | 0 | 0 | 0 | 0 | $0 | the same |
+| Revoke a token | 1 | 7 | 7 | 2 (12 the first time: 10 for the schema) | $2.16 | 14, 22 (17 after the first), 2: $2.17 |
+| Read the flags (operator) | 3 | 0 warm | 0 warm | 0 | $0.45 | the same |
+| Replace the flags (operator) | 12 | 9 (15 the first time) | 9 (15) | 9 (21 the first time) | $10.81 | 27 statements |
+| Read an account's flag overrides | 1 | 1 | 1 | 0 | $0.15 | 2 statements, 6 rows read |
+| Replace them | 1 | 3 | 3 | 1 | $1.15 | 10 statements, 13 rows read |
 
-Rows written are nearly all of it: a create is $0.30 of requests and $27 of rows. A shard's first put also makes its tables (9 more rows written), once per shard.
+Rows written are nearly all of it: a create is $0.30 of requests and $9 of rows. What a create's 9 rows are: the `issue` table [2] and its row [1], the row again when the shard confirms [1], the alarm [1], and the shard's `row` with its three index entries [4].
+
+Costs that come once, on top of the table:
+
+- **A shard's first put** makes its tables: 10 more rows written, once per shard.
+- **A shard's first put after it wakes** reads its `meta` row and its row estimate and stores a new version lease: 4 statements, 9 rows read and 1 row written more than the table says. A shard that sleeps between puts pays it on every put; a busy shard pays it once per wake and once every 1,024 puts.
+- **An issue's first patch** makes its `op` table (2 rows written), **its first comment** `comment` and its index (3 rows written), its first long body (over 4,096 characters) `body` (2), its first removed comment `gone` (2). An issue that is created and never changed has one table.
+- **Every eighth patch** of an issue runs one more statement, which tidies its patch log.
 
 Duration comes on top and has to be read from production: at 128 MB, each millisecond an invocation keeps its object active is $0.0016 per million invocations, so a create whose object stays busy for one second behind its reply is $1.60 per million.
 
@@ -376,17 +384,17 @@ Until that is settled, reconcile by totals over the same UTC day:
 
 Use the `object` events for this, not the gateway's: only they have the work done behind replies. A gap that stays after that is one of the things under "What is not captured", and the size of it is the measurement of them.
 
-### Waste seen in the counts
+### Waste seen in the counts, and what became of it
 
-Not fixed here. Each is from the per-statement counts of the same operations in the local runtime, kept in [`evidence/cost-per-statement.txt`](../evidence/cost-per-statement.txt) (rows written per statement in brackets).
+Ten things were read off the per-statement counts of these operations on 2026-12-06 and eight were removed the same day (commits "Cost (1)" to "Cost (10)"). The counts as they are now, statement by statement, are in [`evidence/cost-per-statement.txt`](../evidence/cost-per-statement.txt) (rows written per statement in brackets below); the counts before are in that file's history.
 
-1. **An issue's schema is 15 of the 21 rows its create writes.** Seven schema statements in the create transaction: `identity`, `issue`, `body`, `comment` [2 each], `comment_op` index [1], `op`, `gone` [3 each: a text primary key is an index]. Every issue is its own object, so every create pays it: $15 of the $27 per million. An issue that is never commented on or patched never uses `comment`, `comment_op`, `op` or `gone` (9 rows).
-2. **A create stores the issue twice.** The create transition returns `store` twice (`store_identity,store,store,call_shard,retry_at`), and each writes the `body` row and the `issue` row [1 each]: 2 rows written twice over.
-3. **Every listed write arms the retry alarm and then cancels it.** `setAlarm()` when the row leaves [1 billed row], `deleteAlarm()` when the shard confirms a few milliseconds later. That is 1 of the 11 rows of a patch, for a retry that almost never runs.
-4. **The issue row is rewritten when the shard confirms** [1], to record `indexed_revision`: every listed write writes the `issue` row twice.
-5. **A shard put rewrites labels that did not change.** A title patch or a comment on an issue with one label runs `DELETE FROM label` [1] and `INSERT OR REPLACE INTO label` [1] for the same label: 2 rows per label per put.
-6. **The patch log costs 2 rows per patch** (`op` has a text primary key and a rowid: the row and its index entry), and two pruning deletes that read 2 and 3 to 6 rows and delete nothing.
-7. **The shard's `meta` row is rewritten on every put** [1], and the put reads `max(seq)` again for its reply.
-8. **Reads that read more than they return.** `AccountConfigDO` probes the schema on every read: `getRevocations` is 5 statements and 13 rows read, of which two are `sqlite_master` probes reading 5 rows each (`IndexShard` remembers the answer; `AccountConfigDO` does not). A page of one comment reads 6 rows in 2 statements (the windowed subquery counts 5, and a second statement asks whether more follow). Rows read are a thousandth of the price of rows written, so this is statements more than dollars.
-9. **`FlagReplicaDO` runs its two `CREATE TABLE IF NOT EXISTS` on every change** (0 rows once the tables exist, 2 statements of the 3).
-10. **The event stream send keeps the issue's object active behind every write.** It has been seen to take 0.5 to 1.7 s after a create in production (not measured again here; it is `background_ms` and `rpc.stream.send.total_ms` on the `object` event); at $0.0016 per million per millisecond that is $0.80 to $2.70 per million creates in duration, and it is the reason an issue's `cost.active_ms` is far above its `ran_ms`.
+1. **An issue's schema was 15 of the 21 rows its create wrote.** Seven schema statements in every create. Now one table: the identity is columns of the `issue` row, a body lives in the row unless it is long, and `op`, `comment`, `gone` and `body` are made by the first write that needs them. Fixed (epoch 9).
+2. **A create stored the issue twice** (the transition returned `store` twice). Fixed: one store per step.
+3. **Every listed write arms the retry alarm and then cancels it.** `setAlarm()` when the row leaves [1 billed row], `deleteAlarm()` when the shard confirms a few milliseconds later. **Not changed.** The alarm is set in the transaction that commits the write, and that is the whole guarantee: there is no moment at which a committed write has an unconfirmed row and nothing that will wake the object to send it again, whatever dies and whenever. The only way to not pay for it is to arm it later (when the wait for the shard ends without a confirmation), and then an object that dies after its commit and before it arms has a committed row that nothing retries until something touches the issue. That is the guarantee, weakened; it is 1 of a create's 9 rows.
+4. **The issue row is rewritten when the shard confirms** [1], to record `indexed_revision`. **Not changed.** It is the only durable record that the row was confirmed. Without it an object that wakes cannot tell a confirmed row from one that was never taken, and has to ask its shard (a read touches no shard today) or send the row again (a put, 2 rows, on every wake).
+5. **A shard put rewrote labels that did not change** [2 per label per put]. Fixed: only the labels a row lost or gained are touched.
+6. **The patch log cost 2 rows per patch** and two pruning deletes on every patch. Fixed: `op` is keyed by its sequence number [1], and one statement tidies it every eighth patch.
+7. **The shard's `meta` row was rewritten on every put** [1], `max(seq)` was read again for every reply, and the upsert rewrote the `by_created` index entry of a row it held [1]. Fixed: the version is stored as a lease (see `VERSION_LEASE` in [`src/core/shard.ts`](../src/core/shard.ts)), the estimate is read once per wake, and `created_at` is not in the upsert's SET.
+8. **Reads that read more than they returned.** `AccountConfigDO` probed the schema on every read (10 of the 13 rows a revocations read counted), and a page of one comment read 6 rows in 2 statements. Fixed: one probe per wake, and one statement per page.
+9. **`FlagReplicaDO` ran its two `CREATE TABLE IF NOT EXISTS` on every change.** Fixed: a table is made when it is missing.
+10. **The event stream send kept the issue's object active behind every write**: 0.5 to 1.7 s after a create in production, at $0.0016 per million per millisecond $0.80 to $2.70 per million creates in duration, and the reason an issue's `cost.active_ms` was far above its `ran_ms`. Fixed: the row rides the write's reply and the gateway sends it ("the event" in [`src/do/entity.ts`](../src/do/entity.ts)). The object sends a row itself only when no request is left to carry it. What production's `cost.active_ms` says after this is not measured yet.
