@@ -289,3 +289,12 @@ the mechanism, the client percentiles are indicative only.
 Eight reads sent 8 s apart (an idle isolate), default settings: every request decided by its isolate's flag
 copy (`flags.source: fresh` on all of them), while the revocation read, still trusted for 5 s, waited on the
 cache on 7 of 19 requests. A flag change is now in force everywhere within 30 s, not 10.
+
+### Writes by agreement (2026-12-06)
+
+- **One write:** `200` in 1.07 to 1.10 s (5 writes), against 0.77 to 0.82 s under the old protocol: one more round.
+- **Two writers at once, same `If-Match`, 3 rounds:** exactly one `200` and one `409` each time, and the
+  ruleset read back is the `200` writer's.
+- **Right after the deploy that added `prepare` and `accept`:** four writes answered `503` for one to two
+  minutes; every replica answered with a TypeError in 68 to 89 ms, which reads as the objects still running
+  the previous code. Nothing was written. Reads were unaffected.
