@@ -22,7 +22,7 @@ import type { Protocol } from "../rpc/protocol.ts";
 export type Unit = "account" | "namespace" | "issue";
 type Entry = Readonly<{ unit: Unit; default: boolean }>;
 export const REGISTRY = {
-  // false: the gateway's read of an issue object is sent once, not hedged.
+  // false: the gateway's read of an issue object is not hedged (a retryable failure is still sent once more).
   hedge_entity_reads: { unit: "account", default: true },
   // false: an issue write does not wait for its index put to be acknowledged before it answers.
   index_await_put: { unit: "issue", default: true },

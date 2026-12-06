@@ -52,7 +52,7 @@ export type Side = (typeof SIDES)[number];
 // `side`: where the fault is injected, the caller or the object. `site`, `object`, `message_kind`, `attempt`:
 // each narrows the calls it applies to, and one that is not given narrows nothing. At least one of `site` and
 // `object` is given. `message_kind` is a library message's kind, or a config read's kind (`namespace`,
-// `revocations`, ...). `attempt`: 1 is the first send; a hedge or a retry is 2.
+// `revocations`, ...). `attempt`: 1 is the first send; a hedge or a retry is 2, and a retry after a hedge 3.
 export type Where = Readonly<{ side: Side; site: Option<Site>; object: Option<string>; message_kind: Option<string>; attempt: Option<number> }>;
 // Whose requests. An empty list narrows nothing; `accounts` empty is every account, and with every list empty
 // the rule also applies to calls made for no request at all (the ruleset's own cached route). `percentage` of

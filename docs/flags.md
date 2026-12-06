@@ -17,7 +17,7 @@ Code is the source of truth for which flags exist. A flag has a name, a rollout 
 
 | Flag | Unit | Default | When `false` |
 |---|---|---|---|
-| `hedge_entity_reads` | account | `true` | The gateway's read of an issue object (`GET` of an issue, or of its comments) is sent once: `call`, not `hedged` |
+| `hedge_entity_reads` | account | `true` | The gateway's read of an issue object (`GET` of an issue, or of its comments) is not sent a second time for being late (no hedge). A send that fails with a retryable error is still sent once more |
 | `index_await_put` | issue | `true` | An issue write (create, patch, comment add or remove) does not wait for its index put to be acknowledged. It answers at once, as if the awaited put had not answered in time: `X-Indexed: false`, unless the row was already confirmed (a replay). The put has still left, and is confirmed or retried by the issue's timer exactly as before |
 
 Adding a flag: add it to `REGISTRY`, `FLAG_NAMES`, `decideAll` and `DEFAULT_DECISIONS` in `src/core/flags.ts` (the compiler and a core test insist on all four), then name the endpoints that act on it in `flagsUsed` in the gateway.

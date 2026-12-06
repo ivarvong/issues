@@ -72,7 +72,7 @@ const EXPERIMENTS: readonly Experiment[] = [
     abort_failures: 8,
     duration_seconds: 120,
     settle: { t: "nothing" },
-    needs: "a retry of a failed entity read on a fresh stub. There is none today (src/rpc.ts `hedged` answers a fast failure with no second send), so this is expected to be REFUTED with 503s and to end by its abort condition: it is the standing test of the abort path, and of that retry the day it exists.",
+    needs: "the retry of a failed entity send (src/rpc.ts `attempted`: one more send, on a fresh stub, after a backoff of 0 to 100 ms, inside the read's 1 s bound). Passes when every armed read is a 200 and their p99 is under 1.5 s. Before the retry existed (2026-12-06) this ended ABORTED with 8 of 8 armed reads 503; a run that ends that way again means the retry is gone or the deploy predates it.",
   },
   {
     name: "shard-put-stall",

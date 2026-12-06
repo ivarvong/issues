@@ -31,8 +31,10 @@ export type EntityReply = Readonly<{
   pool_version: number; // the newest pool version a shard echoed during this request (0: none heard)
   touched: Touched;
   events: readonly EventRow[];
+  own_replay: boolean; // `created` is true because this send found its own request's create already made (see "whose write it was")
 }>;
-export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; replayed: boolean; indexed: boolean; touched: Touched; events: readonly EventRow[] }>;
+// `own_replay`: `replayed` is false because this send found its own request's comment already added.
+export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Comment>; replayed: boolean; indexed: boolean; touched: Touched; events: readonly EventRow[]; own_replay: boolean }>;
 // `more`: comments follow the last one given. A page can end early (LIMITS.comment_page_bytes), so its length does not say.
 export type CommentsReply = Readonly<{ outcome: Outcome; comments: readonly E.Comment[]; more: boolean; touched: Touched }>;
 
@@ -149,6 +151,28 @@ const opOf = (m: E.Msg): Option<string> => {
 // Version skew: a gateway running older code sends no such field, and that means wait, as before.
 export const awaitIndexOf = (i: unknown): boolean => getOr(andThen(object({ await_index: maybe(bool) })(i), (given) => given.await_index), true);
 
+// ---- whose write it was (issue #32) ------------------------------------------------------------------------
+// The gateway may send one request's write more than once: a hedge when the first send is late, a retry when
+// it failed with a retryable error (rpc.ts `attempted`). A later send can find the write already made by an
+// earlier one, and, answered as a replay, would tell a client that sent ONE request "200, this already
+// existed" when its request created the thing. So every send of one gateway request carries that request's
+// own id (`request_id`, random, made by the gateway), the object remembers which request made each create and
+// each comment, and a replay carrying the same id is answered as the write it is: `created`, not `replayed`.
+// A client's own retry is another gateway request with another id, and is still a replay.
+//
+// The memory is this object's, IN MEMORY ONLY: nothing is stored, so a write costs the rows it did before. An
+// object that lost its memory between two sends of one request (evicted, restarted by a deploy) answers the
+// later one as a replay, 200: the rare case falls back to what every case did before, and the write itself
+// is exactly as safe either way.
+// Version skew: a gateway from before the field sends none, and none never matches; an object from before it
+// ignores the field. Either way the answer is the one from before, so the field needs no deploy order.
+export const requestOf = (i: unknown): Option<string> => andThen(andThen(object({ request_id: maybe(str) })(i), (given) => given.request_id), (id) => (id === "" ? none : some(id)));
+// A reply as the gateway reads it: an object from before the field says nothing, and that is false.
+export const ownReplayOf = (reply: unknown): boolean => getOr(andThen(object({ own_replay: maybe(bool) })(reply), (given) => given.own_replay), false);
+// How many writes' requests an object remembers: far more than are in flight at once (a request is over in
+// rpc_entity_ms), and small. The oldest is forgotten first.
+const OWN_MEMORY = 64;
+
 export abstract class EntityDO extends DurableObject {
   protected abstract kind(): Kind;
   protected abstract isSelf(name: string): boolean;
@@ -157,6 +181,8 @@ export abstract class EntityDO extends DurableObject {
   private changed = Promise.withResolvers<boolean>();
   private readonly watches = new Set<Watch>();
   private sent = 0;
+  // The gateway request that made each recent write, by the write's operation id ("whose write it was").
+  private readonly makers = new Map<string, string>();
   // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
   protected readonly sql: Sql = metered(this.ctx.storage.sql).sql;
   protected readonly tables: Tables = tablesOf(this.sql);
@@ -389,17 +415,37 @@ export abstract class EntityDO extends DurableObject {
     };
   }
 
+  // This write (`op`) was made just now by this request.
+  private made({ op, request_id }: Readonly<{ op: string; request_id: Option<string> }>): void {
+    map(request_id, (id) => {
+      this.makers.set(op, id);
+      [...this.makers.keys()].slice(0, Math.max(0, this.makers.size - OWN_MEMORY)).forEach((old) => this.makers.delete(old));
+    });
+  }
+  // This send found the write (`op`) already made, by an earlier send of its own request. Reported: it is the
+  // count of answers that would have been a 200 for a client that sent one request.
+  private own({ op, request_id }: Readonly<{ op: string; request_id: Option<string> }>): boolean {
+    const own = request_id.t === "some" && is(option(this.makers.get(op)), request_id.value);
+    (own ? [own] : []).forEach((seen) => mark({ "write.own_replay": seen }));
+    return own;
+  }
+
   protected self(): Touch {
     return { cls: this.kind().cls, name: getOr(option(this.ctx.id.name), ""), via: "direct", cost: ONE_CALL };
   }
 
   // `await_index` false: the write answers at once, as if the awaited put had not answered in time. The put
   // has still left, and is confirmed or retried exactly as when it is waited for.
-  protected async request(m: E.Msg, await_index: boolean): Promise<EntityReply> {
+  // `request_id`: the gateway request a create belongs to (none: not a create, or an older gateway).
+  protected async request({ message: m, await_index, request_id }: Readonly<{ message: E.Msg; await_index: boolean; request_id: Option<string> }>): Promise<EntityReply> {
     const watch: Watch = { since: this.sent, op: opOf(m), touched: [this.self()], pool_version: 0, events: [] };
     this.watches.add(watch);
     const started = Date.now();
     const reply = this.dispatch(m);
+    // Before anything is awaited: the next send of the same request may be the very next thing this object runs.
+    const creating = m.t === "create" && reply.t === "entity" ? some({ op: m.identity.create_token, request_id }) : none;
+    const own_replay = creating.t === "some" && reply.t === "entity" && !reply.created && this.own(creating.value);
+    (creating.t === "some" && reply.t === "entity" && reply.created ? [creating.value] : []).forEach((maker) => this.made(maker));
     const wait = reply.t === "entity" ? reply.wait : none;
     const indexed = await match(wait, {
       some: (revision) => this.indexedWithin(revision, started + (!await_index ? 0 : m.t === "create" ? LIMITS.awaited_create_ms : LIMITS.awaited_put_ms)),
@@ -408,7 +454,7 @@ export abstract class EntityDO extends DurableObject {
     this.watches.delete(watch);
     const fresh = this.current().entity;
     const base = { pool_version: watch.pool_version, touched: watch.touched, events: watch.events };
-    const failed = (outcome: Fail): EntityReply => ({ ...base, outcome, entity: none, created: false, indexed: false, index_lag_ms: none });
+    const failed = (outcome: Fail): EntityReply => ({ ...base, outcome, entity: none, created: false, indexed: false, index_lag_ms: none, own_replay: false });
     switch (reply.t) {
       case "entity":
         return {
@@ -416,7 +462,8 @@ export abstract class EntityDO extends DurableObject {
           outcome: "ok",
           // The reply's own revision, with sync progress as of now.
           entity: some(fresh.t === "live" ? { ...reply.live, sync: { ...fresh.sync, revision: reply.live.sync.revision } } : reply.live),
-          created: reply.created,
+          created: reply.created || own_replay,
+          own_replay,
           indexed,
           index_lag_ms: indexed && wait.t === "some" ? some(Date.now() - started) : none,
         };
@@ -431,7 +478,7 @@ export abstract class EntityDO extends DurableObject {
 
   // A write refused before it reaches the machine (an archived namespace).
   protected refused(outcome: Fail): EntityReply {
-    return { outcome, entity: none, created: false, indexed: false, index_lag_ms: none, pool_version: 0, touched: [this.self()], events: [] };
+    return { outcome, entity: none, created: false, indexed: false, index_lag_ms: none, pool_version: 0, touched: [this.self()], events: [], own_replay: false };
   }
 
   // What stops a write before it reaches the machine. A key seen with another request is refused; a new
@@ -452,7 +499,8 @@ export abstract class EntityDO extends DurableObject {
   }
 
   // `archived`: the namespace takes no new writes. A replay is still answered: it changes nothing.
-  protected async commentRequest(m: E.Msg, { archived, await_index }: Readonly<{ archived: boolean; await_index: boolean }>): Promise<CommentReply> {
+  // `request_id`: the gateway request an add belongs to (none: not an add, or an older gateway).
+  protected async commentRequest(m: E.Msg, { archived, await_index, request_id }: Readonly<{ archived: boolean; await_index: boolean; request_id: Option<string> }>): Promise<CommentReply> {
     const started = Date.now();
     // An add whose op already has a comment is a replay: the comment is returned, nothing is added.
     // A remove of a comment that was already removed is a replay too: answered as removed, nothing changes.
@@ -463,13 +511,17 @@ export abstract class EntityDO extends DurableObject {
     // The comment's put is not in the reply's `touched` (the ledger's contract); the watch is here to carry its event.
     const watch: Watch = { since: this.sent, op: opOf(m), touched: [], pool_version: 0, events: [] };
     this.watches.add(watch);
-    const base = { replayed, touched: [this.self()], events: watch.events };
+    // An add that finds its comment there, put there by an earlier send of the same request, is that add.
+    const own_replay = m.t === "comment_add" && replayed && !reused && this.own({ op: m.op, request_id });
+    const base = { replayed: replayed && !own_replay, own_replay, touched: [this.self()], events: watch.events };
     const refusal: Option<Fail> = reused ? some("key_reused") : gone ? some("conflict") : archived && !replayed ? some("archived") : none;
     const reply: E.Reply = refusal.t === "some" ? { t: "fail", outcome: refusal.value } : this.dispatch(m);
+    const added = reply.t === "comment" && m.t === "comment_add" && !replayed;
+    (added ? [{ op: m.op, request_id }] : []).forEach((maker) => this.made(maker));
     // Adding or removing a comment changes the issue's row: wait for the index like any listed write.
     const entity = this.current().entity;
     const revision = entity.t === "live" ? entity.sync.revision : 0;
-    const listed = (reply.t === "comment" && m.t === "comment_add" && !replayed) || reply.t === "removed";
+    const listed = added || (reply.t === "comment" && own_replay) || reply.t === "removed";
     const indexed = listed ? await this.indexedWithin(revision, started + (await_index ? LIMITS.awaited_put_ms : 0)) : this.indexedNow(revision);
     this.watches.delete(watch);
     switch (reply.t) {

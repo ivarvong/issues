@@ -10,6 +10,8 @@ import type { Client, Namespace, Sent, Wired } from "../../src/rpc/client.ts";
 import { send } from "../../src/rpc/client.ts";
 import type { Policy } from "../../src/rpc/policy.ts";
 import { attemptBound, backoffCeiling, policy, problemsOf, runtimeRetry, schedule, worstCase } from "../../src/rpc/policy.ts";
+import type { Action, Event as SendEvent, Landing, Plan } from "../../src/rpc/sends.ts";
+import { begun, maxSends, step as sendStep } from "../../src/rpc/sends.ts";
 import type { Call, Fault, Faults, Fields, Protocol, Wire } from "../../src/rpc/protocol.ts";
 import { factsOf, noFaults } from "../../src/rpc/protocol.ts";
 import type { Replies, Server } from "../../src/rpc/server.ts";
@@ -278,4 +280,50 @@ test("an object from before costs were counted is read as one call that used not
   expect(costIn({ cls: "issue", name: "n", via: "direct" })).toEqual(ONE_CALL);
   expect(costIn({ cls: "issue", name: "n", via: "direct", cost: { rows_written: 3 } })).toEqual({ ...ONE_CALL, rows_written: 3 });
   expect(map(factsOf({ server_build: "b", ran_ms: 1, woke: false, sql_statements: 2, replayed: false, rerun: false }), (facts) => [facts.rows_read, facts.rows_written])).toEqual(some([0, 0]));
+});
+
+// ---- the sends of a plain-method call (src/rpc/sends.ts) ----------------------------------------------------
+test("a plain-method call is at most three sends: one hedge for a late first send, one retry for a transient failure, none after an overloaded one, nothing begun past the bound", () => {
+  const plan: Plan = { total_ms: 1_000, hedge: some({ after_ms: 250 }), retry: some({ base_ms: 50, max_ms: 250, jitter: "full" }) };
+  const landed = ({ attempt, landing, elapsed_ms }: Readonly<{ attempt: number; landing: Landing; elapsed_ms: number }>): SendEvent => ({ t: "landed", attempt, landing, elapsed_ms, random: 0.5 });
+  // What the machine does, in order, for a history of events.
+  const told = (action: Action): string => (action.t === "send" ? `send ${action.attempt}` : action.t === "wait" ? `wait ${action.ms}` : `finish ${action.answered_by}`);
+  const run = ({ plan: given, events }: Readonly<{ plan: Plan; events: readonly SendEvent[] }>): readonly string[] =>
+    events.reduce(
+      (at, event) => {
+        const next = sendStep({ plan: given, state: at.state, event });
+        return { state: next.state, did: [...at.did, ...next.actions.map(told)] };
+      },
+      { state: begun.state, did: begun.actions.map(told) },
+    ).did;
+  const HEDGE: SendEvent = { t: "hedge_due" };
+  const RETRY: SendEvent = { t: "retry_due" };
+  expect([
+    // a transient failure: a backoff (half of min(250, 2 * 50)), one retry; no hedge joins it; a second transient failure is the end
+    run({ plan, events: [landed({ attempt: 1, landing: "transient", elapsed_ms: 5 }), RETRY, HEDGE, landed({ attempt: 2, landing: "transient", elapsed_ms: 80 })] }),
+    // a late first send: the hedge; one transient failure is retried, the next is not, and the third send's answer is the call's
+    run({ plan, events: [HEDGE, landed({ attempt: 2, landing: "transient", elapsed_ms: 300 }), RETRY, landed({ attempt: 1, landing: "transient", elapsed_ms: 400 }), landed({ attempt: 3, landing: "answered", elapsed_ms: 500 })] }),
+    // overloaded: never sent again, not by a hedge that comes due, not by a retry that was waiting
+    run({ plan, events: [landed({ attempt: 1, landing: "overloaded", elapsed_ms: 5 }), HEDGE, RETRY] }),
+    run({ plan, events: [HEDGE, landed({ attempt: 1, landing: "transient", elapsed_ms: 300 }), landed({ attempt: 2, landing: "overloaded", elapsed_ms: 310 }), RETRY] }),
+    // any other failure is not sent again, and a send still out is waited for
+    run({ plan, events: [landed({ attempt: 1, landing: "fatal", elapsed_ms: 5 }), HEDGE] }),
+    run({ plan, events: [HEDGE, landed({ attempt: 1, landing: "fatal", elapsed_ms: 300 }), landed({ attempt: 2, landing: "answered", elapsed_ms: 400 })] }),
+    // a backoff that would end at or past the bound is not begun
+    run({ plan, events: [landed({ attempt: 1, landing: "transient", elapsed_ms: 950 })] }),
+    // a plan with no retry (a shard read), and one with no hedge
+    run({ plan: { ...plan, retry: none }, events: [landed({ attempt: 1, landing: "transient", elapsed_ms: 5 })] }),
+    run({ plan: { ...plan, hedge: none }, events: [HEDGE, landed({ attempt: 1, landing: "transient", elapsed_ms: 300 }), RETRY] }),
+  ]).toEqual([
+    ["send 1", "wait 50", "send 2", "finish 0"],
+    ["send 1", "send 2", "wait 50", "send 3", "finish 3"],
+    ["send 1", "finish 0"],
+    ["send 1", "send 2", "wait 50", "finish 0"],
+    ["send 1", "finish 0"],
+    ["send 1", "send 2", "finish 2"],
+    ["send 1", "finish 0"],
+    ["send 1", "finish 0"],
+    ["send 1", "wait 50", "send 2"],
+  ]);
+  expect([maxSends(plan), maxSends({ ...plan, retry: none }), maxSends({ ...plan, hedge: none })]).toEqual([3, 2, 2]);
 });

@@ -14,9 +14,11 @@ import type { Limits } from "./core/pool.ts";
 import type { Place } from "./core/token.ts";
 import { env as bindings, waitUntil } from "cloudflare:workers";
 import { faultInjection, memoMs } from "./settings.ts";
-import type { Address, Namespace, Sending, Sent } from "./rpc/client.ts";
-import { faulted, send as sendWith } from "./rpc/client.ts";
-import type { Faults, Sink, Tagged } from "./rpc/protocol.ts";
+import type { Address, ErrorClass, Namespace, Sending, Sent } from "./rpc/client.ts";
+import { classOf, faulted, send as sendWith } from "./rpc/client.ts";
+import type { Landing, Plan, Event as SendEvent, Sends } from "./rpc/sends.ts";
+import { begun, step } from "./rpc/sends.ts";
+import type { Faults, Fields, Sink, Tagged } from "./rpc/protocol.ts";
 import { noFaults } from "./rpc/protocol.ts";
 import { touchedOf } from "./core/cost.ts";
 import { arm, armedHere, costAttrs, injectedHere, line, mark, noted, scoped, summed, tally } from "./telemetry.ts";
@@ -72,16 +74,18 @@ const planned = (call: FaultedCall): Option<Injection> => {
 // A call that is not answered is always reported: which call, whether it failed or outlived its bound, how
 // long it took, and what the runtime said about the failure (Durable Object errors say whether they are
 // retryable and whether the object is overloaded). No message text: it is free text.
-type Ran<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "threw"; name: string; retryable: boolean; overloaded: boolean }>;
+type Ran<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "threw"; name: string; class: ErrorClass; retryable: boolean; overloaded: boolean }>;
 const flag = (e: unknown, k: string): boolean => e instanceof Error && Reflect.get(e, k) === true;
-// What became of a call, for a caller that reports on each one.
-export type Asked<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "timeout" }> | Readonly<{ t: "error" }>;
+// What became of a call, for a caller that reports on each one. `class`: the thrown error by the platform's
+// marks (client.ts `classOf`): transient (`.retryable`), overloaded (`.overloaded`), or fatal.
+export type Asked<T> = Readonly<{ t: "answered"; value: T }> | Readonly<{ t: "timeout" }> | Readonly<{ t: "error"; class: ErrorClass }>;
 // Every call, answered or not, is one `rpc.call` line of its own (never an attribute that the next call to the
 // same site would overwrite), and is summed on the span it was made from: `rpc.<site>.count`, `.total_ms`,
 // `.max_ms`. Bounds are set from the lines: a bound belongs near the call's own p99.9 to p99.99 (bin/bounds.ts).
 // `kind`: what was asked, where the caller can say ("" otherwise): a config read's kind.
-// `attempt`: 1, or 2 for the second send of a hedged call. A fault rule can tell them apart.
-const asking = async <T>({ site, kind, work, bound_ms, attempt }: Readonly<{ site: Site; kind: string; work: () => T | Promise<T>; bound_ms: number; attempt: number }>): Promise<Asked<T>> => {
+// `attempt`: 1, or the number of a later send of the same call (a hedge or a retry: `attempted`, below). A fault
+// rule can tell them apart. `backoff_ms`: what was waited before this send (a retry's backoff; 0 otherwise).
+const asking = async <T>({ site, kind, work, bound_ms, attempt, backoff_ms }: Readonly<{ site: Site; kind: string; work: () => T | Promise<T>; bound_ms: number; attempt: number; backoff_ms: number }>): Promise<Asked<T>> => {
   const started = Date.now();
   // An injected fault takes the place of the send, inside the door, and from there on is a real one: a
   // thrown error with the platform's marks, a send that never answers, or the send itself, late.
@@ -90,46 +94,111 @@ const asking = async <T>({ site, kind, work, bound_ms, attempt }: Readonly<{ sit
   const ran = await bounded(
     door.pass(site, injection.t === "some" ? () => faulted({ fault: injection.value.fault, deliver: sending }) : sending).then(
       (value): Ran<T> => ({ t: "answered", value }),
-      (e: unknown): Ran<T> => ({ t: "threw", name: e instanceof Error ? e.name : "unknown", retryable: flag(e, "retryable"), overloaded: flag(e, "overloaded") }),
+      (e: unknown): Ran<T> => ({ t: "threw", name: e instanceof Error ? e.name : "unknown", class: classOf(e), retryable: flag(e, "retryable"), overloaded: flag(e, "overloaded") }),
     ),
     bound_ms,
   );
   const took_ms = Date.now() - started;
-  const answer: Asked<T> = ran.t === "none" ? { t: "timeout" } : ran.value.t === "answered" ? { t: "answered", value: ran.value.value } : { t: "error" };
-  const trouble = ran.t === "some" && ran.value.t === "threw" ? { "error.name": ran.value.name, "error.retryable": ran.value.retryable, "error.overloaded": ran.value.overloaded } : {};
+  const answer: Asked<T> = ran.t === "none" ? { t: "timeout" } : ran.value.t === "answered" ? { t: "answered", value: ran.value.value } : { t: "error", class: ran.value.class };
+  const trouble = ran.t === "some" && ran.value.t === "threw" ? { class: ran.value.class, "error.name": ran.value.name, "error.retryable": ran.value.retryable, "error.overloaded": ran.value.overloaded } : {};
   // The same fields as a library call's line, as far as a call that predates the library has them (bin/bounds.ts groups by them).
   const fault = injection.t === "some" ? { "fault.kind": injection.value.fault.t, "fault.side": "client", "fault.rule": injection.value.rule } : {};
-  line("rpc.call", { call_id: crypto.randomUUID(), site, object: "", kind, outcome: answer.t, took_ms, bound_ms, caller_build: buildId(), server_build: "", ...trouble, "fault.injected": injection.t === "some", ...fault });
+  line("rpc.call", { call_id: crypto.randomUUID(), site, object: "", kind, outcome: answer.t, took_ms, bound_ms, attempt, backoff_ms, caller_build: buildId(), server_build: "", ...trouble, "fault.injected": injection.t === "some", ...fault });
   tally({ key: `rpc.${site}`, took_ms });
   (answer.t === "answered" ? [] : [answer.t]).forEach((outcome) => line("rpc.unanswered", { site, bound_ms, took_ms, outcome, ...trouble }));
   return answer;
 };
-export const ask = <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Asked<T>> => asking({ site, kind: "", work, bound_ms: ms, attempt: 1 });
+export const ask = <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Asked<T>> => asking({ site, kind: "", work, bound_ms: ms, attempt: 1, backoff_ms: 0 });
 export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Option<T>> => {
   const asked = await ask(site, work, ms);
   return asked.t === "answered" ? some(asked.value) : none;
 };
 
-// A call that is slow to answer is sent once more, and whichever answers first is the answer. Safe only
-// because every method is idempotent and `work` builds the same request each time it runs. It costs a second
-// call only when the first is already late (`hedge_ms`, near the call's p99.9), and both sends end within
-// `bound_ms` of the first being sent. It is reported: a `rpc.hedged` line says which send answered, so a
-// stalling object shows up as a count.
-export const hedged = async <T>({ site, work, bound_ms, hedge_ms }: Readonly<{ site: Site; work: () => T | Promise<T>; bound_ms: number; hedge_ms: number }>): Promise<Option<T>> => {
-  const sent = async ({ attempt, ms }: Readonly<{ attempt: number; ms: number }>): Promise<Option<T>> => {
-    const asked = await asking({ site, kind: "", work, bound_ms: ms, attempt });
-    return asked.t === "answered" ? some(asked.value) : none;
+// A call to an object through one of its plain methods, sent up to three times (rpc/sends.ts is the machine,
+// and says exactly when): once; once more if the first send is late (`plan.hedge`), and the first answer wins;
+// and once more if a send fails with an error the platform marks retryable (`plan.retry`), after a backoff with
+// full jitter. An overloaded object is never sent to again, and neither is a call that failed any other way.
+// Safe only because every method called this way is idempotent and `work` builds the same request, ON A NEW
+// STUB, each time it runs: a stub that threw may be broken for good, so no send inherits one.
+// Every send is given what is left of `plan.total_ms`, so the call ends within it whatever happens.
+// Reported: each send is its own `rpc.call` line (`attempt`, and for a retry its `backoff_ms`); a call that was
+// hedged writes `rpc.hedged` and one that was retried `rpc.retried`, both in the library's words (`attempts`,
+// `answered_by`, `backoff_ms`, `attempt.N.outcome`, `attempt.N.ms`: docs/rpc.md); and a retry is summed on the
+// span, so on the unit's wide event, as `retry.<site>.count` and `.total_ms` (the backoff waited).
+const landingOf = <T>(asked: Asked<T>): Landing => (asked.t === "error" ? asked.class : asked.t);
+const ORDINAL = ["neither", "first", "second", "third"];
+export const attempted = async <T>({ site, work, plan }: Readonly<{ site: Site; work: () => T | Promise<T>; plan: Plan }>): Promise<Option<T>> => {
+  const started = Date.now();
+  const elapsed = (): number => Date.now() - started;
+  const run: { state: Sends; backoff_ms: number } = { state: begun.state, backoff_ms: 0 };
+  const answers = new Map<number, Option<T>>();
+  // Send n's start and how it landed, at n. A send still out when the call ends is "abandoned".
+  const starts = new Map<number, number>();
+  const tried = new Map<number, Readonly<{ outcome: string; ms: number }>>();
+  const ended = Promise.withResolvers<Option<T>>();
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const launch = (attempt: number): void => {
+    const began = Date.now();
+    starts.set(attempt, began);
+    // The retry is the only send that follows a backoff.
+    const backoff_ms = run.state.t === "sending" && run.state.retry === "sent" && attempt === run.state.made ? run.backoff_ms : 0;
+    void asking({ site, kind: "", work, bound_ms: Math.max(1, plan.total_ms - elapsed()), attempt, backoff_ms }).then((asked) => {
+      const landing = landingOf(asked);
+      (run.state.t === "sending" ? [landing] : []).forEach((outcome) => tried.set(attempt, { outcome, ms: Date.now() - began }));
+      answers.set(attempt, asked.t === "answered" ? some(asked.value) : none);
+      return act({ t: "landed", attempt, landing, elapsed_ms: elapsed(), random: Math.random() });
+    });
   };
-  const first = sent({ attempt: 1, ms: bound_ms });
-  const early = await bounded(first, Math.min(bound_ms, hedge_ms));
-  const answered = (p: Promise<Option<T>>): Promise<Option<T>> => p.then((a) => (a.t === "some" ? a : Promise.reject(new Error("unanswered"))));
-  const late = async (): Promise<Option<T>> => {
-    const second = sent({ attempt: 2, ms: Math.max(1, bound_ms - hedge_ms) });
-    const winner = await Promise.any([answered(first).then((a) => ({ a, by: "first" })), answered(second).then((a) => ({ a, by: "second" }))]).catch(() => ({ a: none, by: "neither" }));
-    line("rpc.hedged", { site, after_ms: hedge_ms, outcome: winner.by });
-    return winner.a;
+  const act = (event: SendEvent): void => {
+    const next = step({ plan, state: run.state, event });
+    run.state = next.state;
+    next.actions.forEach((action) => {
+      switch (action.t) {
+        case "send":
+          launch(action.attempt);
+          break;
+        case "wait":
+          run.backoff_ms += action.ms;
+          timers.push(setTimeout(() => act({ t: "retry_due" }), action.ms));
+          break;
+        case "finish":
+          ended.resolve(getOr(option(answers.get(action.answered_by)), none));
+          break;
+      }
+    });
   };
-  return early.t === "some" ? early.value : late();
+  map(plan.hedge, (hedge) => timers.push(setTimeout(() => act({ t: "hedge_due" }), hedge.after_ms)));
+  begun.actions.forEach((action) => (action.t === "send" ? launch(action.attempt) : none));
+  const answer = await ended.promise;
+  timers.forEach((timer) => clearTimeout(timer));
+  const state = run.state;
+  const [hedged, retried, answered_by] = state.t === "ended" ? [state.hedged, state.retried, state.answered_by] : [false, false, 0];
+  const sends: Fields = Object.fromEntries(
+    [...starts].flatMap(([attempt, began]): readonly (readonly [string, string | number])[] => {
+      const landed = getOr(option(tried.get(attempt)), { outcome: "abandoned", ms: Date.now() - began });
+      return [
+        [`attempt.${attempt}.outcome`, landed.outcome],
+        [`attempt.${attempt}.ms`, landed.ms],
+      ];
+    }),
+  );
+  const told: Fields = {
+    site,
+    attempts: state.made,
+    answered_by,
+    hedged,
+    retried,
+    backoff_ms: run.backoff_ms,
+    took_ms: elapsed(),
+    bound_ms: plan.total_ms,
+    ...sends,
+  };
+  (hedged ? [plan.hedge] : []).forEach((hedge) => line("rpc.hedged", { ...told, after_ms: getOr(map(hedge, (h) => h.after_ms), 0), outcome: getOr(option(ORDINAL[answered_by]), "neither") }));
+  (retried ? [run.backoff_ms] : []).forEach((took_ms) => {
+    line("rpc.retried", { ...told, outcome: answered_by === 0 ? "unanswered" : "answered" });
+    tally({ key: `retry.${site}`, took_ms });
+  });
+  return answer;
 };
 
 // ---- reads through a cache -------------------------------------------------------------------------------
@@ -174,6 +243,7 @@ export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonl
     },
     bound_ms,
     attempt: 1,
+    backoff_ms: 0,
   });
   const got = asked.t === "answered" ? some(asked.value) : none;
   noteRead({

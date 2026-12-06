@@ -15,7 +15,7 @@ const file = readdirSync(DIR).find((name) => name.endsWith(".sqlite") && name !=
 const db = new DatabaseSync(`${DIR}/${getOr(option(file), "missing.sqlite")}`, { readOnly: true });
 const rows = <T>(sql: string, decoder: Decoder<T>, bindings: readonly (string | number)[]): readonly T[] => getOr(array(decoder)(db.prepare(sql).all(...bindings)), []);
 
-const TROUBLE = ["rpc.unanswered", "rpc.hedged", "storage.undecodable", "index.behind", "index.retry", "list.bad_path", "config.bad_path"];
+const TROUBLE = ["rpc.unanswered", "rpc.hedged", "rpc.retried", "storage.undecodable", "index.behind", "index.retry", "list.bad_path", "config.bad_path"];
 const tracing = process.argv[2] === "--trace";
 const minutes = Number(getOr(option(tracing ? "10" : process.argv[2]), "10"));
 const since = Date.now() - minutes * 60_000;

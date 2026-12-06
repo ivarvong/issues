@@ -15,6 +15,7 @@ import type { Option } from "../../src/core/option.ts";
 import { andThen, getOr, map, match, none } from "../../src/core/option.ts";
 import type { Site } from "../../src/rpc.ts";
 import { door } from "../../src/rpc.ts";
+import { injectedError } from "../../src/rpc/protocol.ts";
 import { errorCode, get, header, idem, mint, read, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 
@@ -244,10 +245,64 @@ test("an issue that is slow to answer is asked once more: the write happens once
   const hedges = quiet().filter((l) => l.includes('"rpc.hedged"'));
   heal();
   const comments = await get(w.token, `${w.namespace}/issues/a/comments`);
-  // 200, not 201: the second call found the write already made (by the first), which is what a replay is.
-  expect([created.status, lines.length, made.status, comment.status, count.n]).toEqual([404, 1, 201, 200, 4]);
+  // 201: the second call found the write already made, by the first send of its own request (the next test).
+  expect([created.status, lines.length, made.status, comment.status, count.n]).toEqual([404, 1, 201, 201, 4]);
   expect(hedges.some((l) => l.includes('"outcome":"second"') && l.includes('"site":"entity"'))).toBe(true);
   expect(getOr(map(read(comments, object({ items: array(object({ body: str })) })), (b) => b.items.length), -1)).toBe(1);
+});
+
+// The nth call to an issue or namespace object from now on meets `fate` instead of being answered; every other
+// call goes through. What it returns counts those calls, and `stop` ends it (and leaves the log's spy alone).
+const nth = (n: number, fate: (work: () => Promise<unknown>) => Promise<never>): { n: number; stop: () => void } => {
+  const count = { n: 0, stop: (): void => void 0 };
+  const spy = vi.spyOn(door, "pass").mockImplementation((at, work) => {
+    count.n += at === "entity" ? 1 : 0;
+    return at === "entity" && count.n === n ? fate(work) : pass(at, work);
+  });
+  count.stop = (): void => spy.mockRestore();
+  return count;
+};
+const never = (): Promise<never> => new Promise<never>(() => none);
+
+test("a create or a comment answered by its own second send says 201, the client's own retry of it says 200, and the own replay is counted (issue #32)", async () => {
+  const w = await world("f-own-replay");
+  const quiet = logged();
+  // the first send does its work and never answers: the second finds the work done, by its own request
+  const first = nth(1, (work) => work().then(never));
+  const created = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  first.stop();
+  const again = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  const second = nth(1, (work) => work().then(never));
+  const comment = await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "once" }, idem("c"));
+  second.stop();
+  const repeated = await send(w.token, "POST", `${w.namespace}/issues/a/comments`, { body: "once" }, idem("c"));
+  expect([created.status, header(created, "x-indexed"), again.status, comment.status, header(comment, "x-indexed"), repeated.status]).toEqual([201, "true", 200, 201, "true", 200]);
+  const counted = (span: string): number => quiet().filter((l) => l.includes(`"span":"${span}"`) && l.includes('"write.own_replay":true')).length;
+  expect([counted("gateway"), counted("object")]).toEqual([2, 2]);
+});
+
+test("a send that fails with a retryable error is sent once more after a backoff, for a read and for a create whose reply was lost; an overloaded object is not sent to again (issue #33)", async () => {
+  const w = await world("f-retry");
+  await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  const quiet = logged();
+  const transient = (): Promise<never> => Promise.reject(injectedError({ retryable: true, overloaded: false }));
+  const reading = nth(1, transient);
+  const got = await get(w.token, `${w.namespace}/issues/a`);
+  reading.stop();
+  // the create is made by the first send, whose reply is lost: the retry finds it made, and it is still this request's create
+  const write = nth(1, (work) => work().then(transient));
+  const made = await send(w.token, "PUT", `${w.namespace}/issues/b`, { title: "b" }, idem("b"));
+  write.stop();
+  const overloaded = nth(1, () => Promise.reject(injectedError({ retryable: true, overloaded: true })));
+  const refused = await get(w.token, `${w.namespace}/issues/a`);
+  overloaded.stop();
+  const retried = quiet().filter((l) => l.includes('"span":"rpc.retried"'));
+  expect([got.status, reading.n, made.status, write.n, refused.status, overloaded.n]).toEqual([200, 2, 201, 2, 503, 1]);
+  const SAID = ['"site":"entity"', '"attempts":2', '"answered_by":2', '"attempt.1.outcome":"transient"', '"attempt.2.outcome":"answered"', '"outcome":"answered"'];
+  expect(retried.map((l) => SAID.every((field) => l.includes(field)))).toEqual([true, true]);
+  // on the request's wide event: the two that were retried, and not the one that met an overloaded object
+  expect(quiet().filter((l) => l.includes('"span":"gateway"') && l.includes('"retry.entity.count":1')).length).toBe(2);
+  expect(await listed(w)).toEqual(["b", "a"]); // made once, listed once
 });
 
 test("a shard that is slow to answer a read is asked once more: the list is whole, and the hedge is reported", async () => {

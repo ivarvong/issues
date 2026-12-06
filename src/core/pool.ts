@@ -33,13 +33,17 @@ export const LIMITS = {
   // near the call's own measured p99.9 to maximum (docs/internals.md "RPC bounds" has the figures and what
   // happens when each is hit), and a bound a caller waits on is longer than the bounds of the calls made
   // inside it, so the inner call gives up first and the outer one hears why.
-  // A write to an issue or namespace object, both sends together. It may wait awaited_create_ms for the index.
+  // A write to an issue or namespace object, every send together. It may wait awaited_create_ms for the index.
   rpc_entity_ms: 2_000,
   // A write not answered within this is sent once more, and the first answer wins. Past awaited_create_ms: a
   // create that is only waiting for its index is not sent twice. 1,000, not 600: a create whose index put
   // stalls takes the object's start (80 to 130 ms) + the 500 ms wait + its commit, 780 to 850 ms at p99 in the
   // shard-put-stall experiment, so at 600 every such create was sent twice for nothing.
   rpc_hedge_ms: 1_000,
+  // A send to an issue or namespace object that fails with an error the platform marks retryable is sent once
+  // more, on a new stub, after a random wait under min(max, 2 * base): 0 to 100 ms. Inside the same bound.
+  rpc_entity_backoff_ms: 50,
+  rpc_entity_backoff_max_ms: 250,
   // A read of an issue or namespace object, both sends together, and when the second is sent.
   rpc_entity_read_ms: 1_000,
   // 250: past a read of an object in another region (92 to 117 ms from EWR to the EU, measured), which a

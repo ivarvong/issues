@@ -54,11 +54,11 @@ const tell = async ({ ctx, replica, site, message }: Telling): Promise<Asked<Tol
       // What the call cost: every attempt is a billed request, and the replica counted its own statements and rows.
       return { t: "answered", value: { reply: sent.reply, touched: [{ cls: "config", name: replica.name, via: "direct", cost: { requests: sent.attempts, statements: sent.facts.sql_statements, rows_read: sent.facts.rows_read, rows_written: sent.facts.rows_written, alarms_set: 0 } }] } };
     case "unsupported":
-      return { t: "error" };
+      return { t: "error", class: "fatal" };
     case "timeout":
       return { t: "timeout" };
     case "error":
-      return { t: "error" };
+      return { t: "error", class: sent.class };
   }
 };
 const answered = (asked: readonly Asked<Told>[]): readonly Told[] => asked.flatMap((a) => (a.t === "answered" ? [a.value] : []));

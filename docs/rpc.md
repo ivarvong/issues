@@ -13,7 +13,7 @@ The surface between a Worker and a Durable Object is a public API with version s
 
 The library imports nothing from this service except the generic `Option` and decoder helpers in `src/core`. Everything about the service (which objects, which bounds, where telemetry goes, the fault-injection door) is handed to it as named fields; [`src/rpc.ts`](../src/rpc.ts) does that wiring. No function in it takes two positional arguments.
 
-`FlagReplicaDO` is the first object on it. The other four classes still use plain RPC methods through `call`, `ask` and `hedged` in `src/rpc.ts`, and move later.
+`FlagReplicaDO` is the first object on it. The other four classes still use plain RPC methods through `call`, `ask` and `attempted` in `src/rpc.ts`, and move later. `attempted` (the gateway's calls to an issue or namespace object, and a list's shard reads) borrows three things from the library without being on it: the error classes (`classOf`), the backoff (`backoffCeiling`, full jitter) and the words its telemetry uses (`attempts`, `answered_by`, `backoff_ms`, `attempt.N.outcome`, `attempt.N.ms`). Its rules are a machine of their own, [`src/rpc/sends.ts`](../src/rpc/sends.ts), described in [internals.md](internals.md#sends-to-an-issue-or-namespace-object): at most three sends, one of them a retry.
 
 ## The model
 

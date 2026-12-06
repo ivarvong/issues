@@ -136,7 +136,8 @@ Every unit of work has one wide event (`gateway`, `object`, `entry`: "Cost", bel
 | `rpc.served` | a library-based object's side of a call: `kind`, `outcome`, both builds, `woke`, `sql_statements`, `rows_read`, `rows_written`, `rerun`, `fault.injected` (with `fault.kind`: a fault the library was told to inject, [rpc.md](rpc.md); exclude these from SLO queries) |
 | `rpc.unanswered` | a call that failed or outlived its bound: `site`, `outcome` (`timeout` or `error`), `took_ms`, `bound_ms`, and for errors the runtime's `retryable` and `overloaded` flags |
 | `entity.wake` | an issue or namespace object loaded its state from SQL for this call |
-| `rpc.hedged` | a call that was late and was sent once more: `site`, `after_ms`, `outcome` (which send answered: `first`, `second`, `neither`) |
+| `rpc.hedged` | a call that was late and was sent once more: `site`, `after_ms`, `outcome` (which send answered: `first`, `second`, `third`, `neither`), and the sends in the library's words: `attempts`, `answered_by`, `retried`, `backoff_ms`, `attempt.N.outcome`, `attempt.N.ms` |
+| `rpc.retried` | a call one of whose sends failed with a retryable error and was sent once more: `site`, `outcome` (`answered`, `unanswered`), and the same fields as `rpc.hedged`. Counted on the unit's wide event as `retry.<site>.count`, with the backoff waited in `retry.<site>.total_ms` |
 | `index.behind`, `index.retry` | an index write was not confirmed; the retry timer fired |
 | `idempotency.replay` | a write was answered as a replay, or refused as a re-used key |
 | `storage.undecodable` | a stored row did not decode: table and count |
@@ -148,7 +149,7 @@ Every span carries the code version that ran it. Storage is documented in [sql.m
 
 ## RPC bounds
 
-Every call that leaves a Worker or an object races a timer: `send` in the RPC library for an object that is on it ([rpc.md](rpc.md); today `FlagReplicaDO`), and `call`, `ask` and `hedged` in [`src/rpc.ts`](../src/rpc.ts) for the rest. The bounds are `LIMITS.rpc_*` in [`src/core/pool.ts`](../src/core/pool.ts). Three rules set them:
+Every call that leaves a Worker or an object races a timer: `send` in the RPC library for an object that is on it ([rpc.md](rpc.md); today `FlagReplicaDO`), and `call`, `ask` and `attempted` in [`src/rpc.ts`](../src/rpc.ts) for the rest. The bounds are `LIMITS.rpc_*` in [`src/core/pool.ts`](../src/core/pool.ts). Three rules set them:
 
 - **A bound sits near the call's own p99.9 to maximum**, with headroom for an object that has to wake. Each call writes one `rpc.call` line with its `took_ms` and `bound_ms` (and is summed on its span as `rpc.<site>.count`, `.total_ms`, `.max_ms`), and [`bin/bounds.ts`](../bin/bounds.ts) prints one against the other by site, object and message kind, with the count of calls answered by another build than the caller's. Until 2026-12-06 a call set `rpc.<site>.ms` on its span, and the last call to a site overwrote the others.
 - **Every bound has a named fallback**, so a tighter bound is not more `503`s: a second send, a stale copy, the retry alarm, or as the last resort a `503` with `Retry-After: 1`.
@@ -158,8 +159,8 @@ Measured in production over the 12 hours to 2026-12-06 15:48 UTC (`node bin/boun
 
 | Site | Call | Calls | p99.9 | Max | Was | Now | When the bound is hit |
 |---|---|---|---|---|---|---|---|
-| `entity` (read) | gateway to an issue or namespace object: `GET` of an issue, its comments, a namespace, an audit verdict | 200,892 (`issue.get`) | 68 | 224 | 5,000, second send at 1,500 | 1,000, second send at 250 | Sent once more at 250 ms, first answer wins (`rpc.hedged`, `rpc.entity.hedged`). Neither answers in 1,000: `503` + `Retry-After`. With `hedge_entity_reads` off: one send, 1,000 |
-| `entity` (write) | gateway to an issue or namespace object: create, patch, comment add, edit, remove | 29,692 (`issue.create`) | 376 | 1,455 | 5,000, second send at 1,500 | 2,000, second send at 1,000 | Sent once more at 600 ms with the same operation id, so the work is done once. Neither answers in 2,000: `503` + `Retry-After`, outcome unknown, and the same `Idempotency-Key` gives the exact answer |
+| `entity` (read) | gateway to an issue or namespace object: `GET` of an issue, its comments, a namespace, an audit verdict | 200,892 (`issue.get`) | 68 | 224 | 5,000, second send at 1,500 | 1,000, second send at 250 | Sent once more at 250 ms, first answer wins (`rpc.hedged`). A send that fails with a retryable error is sent once more after 0 to 100 ms (`rpc.retried`). No answer in 1,000: `503` + `Retry-After`. With `hedge_entity_reads` off: no second send for lateness, 1,000 |
+| `entity` (write) | gateway to an issue or namespace object: create, patch, comment add, edit, remove | 29,692 (`issue.create`) | 376 | 1,455 | 5,000, second send at 1,500 | 2,000, second send at 1,000 | Sent once more at 1,000 ms with the same operation id, so the work is done once. A send that fails with a retryable error is sent once more after 0 to 100 ms, the same way. No answer in 2,000: `503` + `Retry-After`, outcome unknown, and the same `Idempotency-Key` gives the exact answer |
 | `config` | gateway through the cache to `ConfigEntry`: a namespace record or a revocation record, by a request whose isolate holds no copy recent enough | 201,823 | 174 | 636 | 5,000, then 5,000 more for the body | 1,250, body included | The isolate's last copy, up to an hour old (`gate.source: stale`, `revocations.source: stale`). No copy at all: `503` + `Retry-After` (`unavailable`, `revocations_unavailable`), fail closed |
 | `config.source` | `ConfigEntry` (behind the cache) to a namespace object or the account's config object; the gateway's `revoke` and the operator's override calls | 1,894 | 636 | 664 | 5,000 | 1,000 | `ConfigEntry` answers `503 no-store`, and the cache serves the copy it holds for up to an hour (`stale-if-error=3600`). `revoke` and the override calls: `503` + `Retry-After`; both are safe to send again |
 | `config.purge` | gateway to `ConfigEntry.forget`, after an archive, a revocation or a flag change | 59 | 93 | 93 | 5,000 | 500 | The write stands. The change shows when the cached copy runs out, which is the staleness bound already stated for that record; a purge only hurries it. One `config.purge` line says so |
@@ -205,17 +206,71 @@ The sum of the bounds on its path. A request waits on `config` only when its iso
 
 Before, each read through the cache could also wait its bound a second time for the response body (5 s per config read, 10 s for a list); the body is now read inside the one bound.
 
-## Hedged calls to an issue or namespace object
+## Sends to an issue or namespace object
 
-The gateway's call to an issue or namespace object is sent once more if it has not answered in time, and the
-first answer wins: a read after 250 ms (`rpc_read_hedge_ms`) inside a 1 s bound, a write after 1,000 ms
-(`rpc_hedge_ms`) inside a 2 s bound. `ListEntry`'s read of a shard is hedged the same way (900 ms inside 2 s).
-Total time stays inside the bound: the second send gets what is left of it. This is safe because every
-method is idempotent and both sends carry the same operation id (`Call.op`: the `Idempotency-Key`, or one id
-made up once per request; a create carries its `Idempotency-Key` as `create_token`). Each hedge is one
-`rpc.hedged` line: `site`, `after_ms`, `outcome` (`first`, `second`, `neither`). A create or comment whose first send did the work and whose second
-send answered is a `200`, not a `201`. A write that is only waiting for its index is not late: a replayed
-create waits for the index like the first send, so it does not answer ahead of it.
+The gateway's call to an issue or namespace object is **at most three sends**: the first, at most one hedge, at
+most one retry. `attempted` in [`src/rpc.ts`](../src/rpc.ts) drives them and
+[`src/rpc/sends.ts`](../src/rpc/sends.ts) is the machine that decides, as a pure function with a test of its own.
+
+| What happened to a send | What is done |
+|---|---|
+| The first send has not answered after `rpc_read_hedge_ms` (250, a read) or `rpc_hedge_ms` (1,000, a write), and has not failed | **The hedge:** one more send, and the first answer wins |
+| It threw an error marked `.retryable` and not `.overloaded` (`transient`) | **The retry:** one more send after a random wait under `min(rpc_entity_backoff_max_ms, 2 * rpc_entity_backoff_ms)` = 100 ms (exponential backoff with full jitter; there is one retry, so one step of it). Once per call, whichever send failed |
+| It threw an error marked `.overloaded` | Nothing more is ever sent for this call: no retry, no hedge, and a retry already waiting is given up. A send that is already out is still waited for |
+| It threw any other error (`fatal`), or outlived the bound | It is not sent again. A send that is already out is still waited for |
+
+The classes are the RPC library's (`classOf`, from Cloudflare's rules for Durable Object errors). How the
+hedge and the retry meet: the hedge is only for a first send that is still out, so once a retry is waiting or
+sent no hedge joins it (two sends, never three, when the first send fails fast); after a hedge, a transient
+failure of either send is still retried (three sends). Never more than one retry, never more than one hedge.
+
+**Bounds.** Everything happens inside the one bound there was before: 1,000 ms for a read, 2,000 ms for a
+write (`rpc_entity_read_ms`, `rpc_entity_ms`). Each send has its own timeout, which is what is left of that
+bound when it is sent, and a backoff that would end at or past the bound is not begun. The worst-case time of
+a request is unchanged. Each of our sends may also be up to three of the runtime's own (the stub's
+`retry.maxRetries: 2`, for a send that did not reach the object), as before: 3 sends of ours is at most 9 of its.
+
+**A new stub for every send.** The `work` each call site passes makes its stub itself (`issueStub`,
+`namespaceStub`), so the hedge and the retry each get their own: a stub that threw may be broken for good.
+
+**Why sending a write again is safe.** Every write the gateway sends this way does its work once however
+often it arrives, and every send of one request is the same argument:
+
+| Write | What makes a second arrival harmless |
+|---|---|
+| Create an issue or a namespace | The `Idempotency-Key` is the `create_token` stored with the entity: the same token and body is a replay, answered with the entity |
+| Patch an issue or a namespace | `Call.op` (the `Idempotency-Key`, or an id made up once per request) is in the patch log (`op` table): a key seen with the same body is answered and not applied |
+| Add a comment | `Call.op` is stored on the comment: an add whose op has a comment returns that comment |
+| Edit a comment | It sets the body: setting it twice leaves it as set (the second arrival moves no revision; `updated_at` only moves when the body changes) |
+| Remove a comment | A remove of a sequence number that was already removed is answered as removed |
+
+Reads (`get`, `listComments`, `audit`) change nothing. A shard read through the same function has a hedge and
+no retry: `ListEntry` was not part of this change.
+
+**`201` whichever send answers** (GitHub #32). A create or a comment add whose first send did the work could
+be answered by a later send that found the work done, as a replay: `200` to a client that sent one request and
+whose request made the thing. The production canary saw it 3 times in 40 runs. Now every send of one gateway
+request carries that request's own random id (`request_id` in the argument), the object remembers which
+request made each create and each comment, and a replay with the same id is answered as the write it is:
+`created: true`, `replayed: false`, so `201`. A client's own retry is another gateway request with another
+id: still `200`. The memory is the object's, in memory only, the last 64 writes: nothing is stored, so no
+write costs a row more (the cost pins did not move). If the object lost its memory between the two sends
+(evicted, or restarted by a deploy), the later send answers `200` as before. Each such answer is counted:
+`write.own_replay: true` on the object's wide event and on the gateway's. Version skew: the field is additive
+both ways (an older object ignores it, an older gateway sends none and none never matches), so it needs no
+deploy order, and both sends of one request always come from one gateway.
+
+**Telemetry.** Each send is its own `rpc.call` line with `attempt` (1, 2, 3) and `backoff_ms` (what was
+waited before it), and a failed one has `class` (`transient`, `overloaded`, `fatal`). A hedged call is one
+`rpc.hedged` line and a retried call one `rpc.retried` line, both with `attempts`, `answered_by`,
+`backoff_ms` and each send's `attempt.N.outcome` and `attempt.N.ms`. The gateway's wide event has
+`retry.entity.count` (and `.total_ms`, the backoff) when a call of the request was retried, beside
+`rpc.entity.count`, which counts every send.
+
+**Hedges.** A read is sent once more after 250 ms (`rpc_read_hedge_ms`) inside a 1 s bound, a write after
+1,000 ms (`rpc_hedge_ms`) inside a 2 s bound. `ListEntry`'s read of a shard is hedged the same way (900 ms
+inside 2 s). A write that is only waiting for its index is not late: a replayed create waits for the index
+like the first send.
 
 Until 2026-12-06 the second send was made at 1.5 s inside a 5 s bound, which is what the account below
 describes.

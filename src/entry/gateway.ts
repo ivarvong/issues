@@ -23,8 +23,9 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { eventsOf } from "../do/entity.ts";
-import { arming, bounded, buildId, cachedFetch, call, carried, hedged, named, sendEvents, stubOf } from "../rpc.ts";
+import { eventsOf, ownReplayOf } from "../do/entity.ts";
+import { arming, attempted, bounded, buildId, cachedFetch, call, carried, named, sendEvents, stubOf } from "../rpc.ts";
+import type { Backoff } from "../rpc/policy.ts";
 import { faultInjection } from "../settings.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, armedHere, costAttrs, mark, noted, scoped, summed, touchCounts } from "../telemetry.ts";
@@ -63,6 +64,10 @@ type Call = Readonly<{
   token_id: string;
   // The id of this request's write: its Idempotency-Key, or one made up once. The same for every attempt.
   op: string;
+  // This request's own id, made up here: every send of its write carries it, and a client's retry (another
+  // request, with the same Idempotency-Key) has another. It is how an object tells its own second send from a
+  // replay (do/entity.ts "whose write it was"). Never in telemetry.
+  request_id: string;
   touched: Touched; // what authentication touched
   sent: Sent; // the request's body, read once before the handler runs (see `admitted`)
   // Every feature flag, decided once for this request (see `flagged`). Always resolves, within
@@ -166,19 +171,30 @@ const issueStub = (c: Call, namespace: Namespace, key: Key) =>
   stubOf({ namespace: c.ctx.exports.IssueDO, place: c.where, name: names.issueName(c.account, namespace, key), bound_ms: P.LIMITS.rpc_entity_ms });
 const namespaceStub = (c: Call, namespace: Namespace) => stubOf({ namespace: c.ctx.exports.NamespaceDO, place: c.home, name: names.namespaceName(c.account, namespace), bound_ms: P.LIMITS.rpc_entity_ms });
 
-// Every call to an issue or namespace object is sent once more when it is late, and the first answer wins.
-// A write: within rpc_entity_ms in all, the second send after rpc_hedge_ms. Both sends carry the same
-// operation id (`Call.op`, or the create's Idempotency-Key), so the object does the work once.
+// Every call to an issue or namespace object is at most three sends (rpc.ts `attempted`, rpc/sends.ts): the
+// first; one more when it is late, and the first answer wins; and one more, after a backoff, when a send fails
+// with an error the platform marks retryable. Never after an overloaded or any other error. Each `work` below
+// makes its own stub, so every send is on a new one.
+// A write: within rpc_entity_ms in all, the second send after rpc_hedge_ms. Every send carries the same
+// operation id (`Call.op`, or the create's Idempotency-Key), so the object does the work once: that is what
+// makes sending a write again safe, and it holds for every write sent through here (create and patch of an
+// issue or a namespace, a comment's add, edit and remove: docs/internals.md "Sends to an issue or namespace
+// object" says how each is idempotent). A create and a comment add also carry `Call.request_id`, so the send
+// that answers says 201 whichever one it is.
 // The answer that is used carries the event rows of the write, and they are sent from here, behind the answer.
+const BACKOFF: Backoff = { base_ms: P.LIMITS.rpc_entity_backoff_ms, max_ms: P.LIMITS.rpc_entity_backoff_max_ms, jitter: "full" };
 const writeEntity = async <R>(work: () => R | Promise<R>): Promise<Option<R>> => {
-  const answer = await hedged({ site: "entity", work, bound_ms: P.LIMITS.rpc_entity_ms, hedge_ms: P.LIMITS.rpc_hedge_ms });
+  const answer = await attempted({ site: "entity", work, plan: { total_ms: P.LIMITS.rpc_entity_ms, hedge: some({ after_ms: P.LIMITS.rpc_hedge_ms }), retry: some(BACKOFF) } });
   sendEvents(getOr(map(answer, eventsOf), []));
+  // The answer came from a later send that found this request's own write already made (issue #32): counted.
+  (getOr(map(answer, ownReplayOf), false) ? [true] : []).forEach((own) => mark({ "write.own_replay": own }));
   return answer;
 };
 // A read waits for no index and is normally answered in a few milliseconds: a shorter bound, an earlier second send.
-const readEntity = <R>(work: () => R | Promise<R>): Promise<Option<R>> => hedged({ site: "entity", work, bound_ms: P.LIMITS.rpc_entity_read_ms, hedge_ms: P.LIMITS.rpc_read_hedge_ms });
-// A read of an issue object: hedged unless the hedge_entity_reads flag says otherwise for this request.
-const readIssue = <R>(hedge: boolean, work: () => R | Promise<R>): Promise<Option<R>> => (hedge ? readEntity(work) : call("entity", work, P.LIMITS.rpc_entity_read_ms));
+// `hedge` false (the hedge_entity_reads flag, for an issue): never sent early, and still sent again after a retryable error.
+const readIssue = <R>(hedge: boolean, work: () => R | Promise<R>): Promise<Option<R>> =>
+  attempted({ site: "entity", work, plan: { total_ms: P.LIMITS.rpc_entity_read_ms, hedge: hedge ? some({ after_ms: P.LIMITS.rpc_read_hedge_ms }) : none, retry: some(BACKOFF) } });
+const readEntity = <R>(work: () => R | Promise<R>): Promise<Option<R>> => readIssue(true, work);
 
 type Shown = Readonly<{ noun: Noun; created_status: number; write: "read" | "write"; touched: Touched; attrs: Attrs }>;
 
@@ -431,6 +447,7 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
             key: target.value.key,
             display_key: target.value.display_key,
             create_token: idem.value,
+            request_id: c.request_id,
             hash: sent.hash,
             creator: getOr(body.value.creator, c.token_id),
             title: body.value.title,
@@ -493,8 +510,8 @@ const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
       : (async () => {
         const body = input.value[1];
         const flags = (await c.flags).decisions;
-        const answer = await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived, await_index: flags.index_await_put, faults: carried() })));
-        // A replay returns the comment that already exists: 200, not 201.
+        const answer = await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), request_id: c.request_id, hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived, await_index: flags.index_await_put, faults: carried() })));
+        // A replay returns the comment that already exists: 200, not 201. (This request's own second send is not one.)
         const replayed = getOr(map(answer, (a) => a.replayed), false);
         return showComment({ answer, status: replayed ? 200 : 201, touched: gated.touched, listed: !replayed });
       })();
@@ -665,7 +682,7 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
     ? invalid(input.t === "err" ? input.error : { reason: "Idempotency-Key missing", message: "a create needs an Idempotency-Key header (1 to 128 characters)" })
     : (async () => {
         const placed = await place(c, names.namespacePool(c.account));
-        const answer = await writeEntity(() => namespaceStub(c, namespace).create({ account: c.account, namespace, display_name, create_token: idem.value, hash: sent.hash, creator: c.token_id, place: chosen, shards: placed.shards }));
+        const answer = await writeEntity(() => namespaceStub(c, namespace).create({ account: c.account, namespace, display_name, create_token: idem.value, request_id: c.request_id, hash: sent.hash, creator: c.token_id, place: chosen, shards: placed.shards }));
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
         // A replayed create answers with the namespace as it is now, which may be archived: note what it says.
         map(
@@ -1280,7 +1297,7 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
     case "token": {
       const attrs: Attrs = { ...base, account: principal.account, jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint, "token.id": principal.claims.token_id, ...(n.resource.t === "account" ? {} : { namespace: n.resource.namespace }) };
       const flags = flagged({ records: principal.flags, context: contextOf(principal.account, r, request), used: flagsUsed(r) });
-      const c: Omit<Call, "sent"> = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), touched: authn.touched, flags };
+      const c: Omit<Call, "sent"> = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), request_id: crypto.randomUUID(), touched: authn.touched, flags };
       // A token of an internal account may attach a fault rule to its own request by name.
       await (C.internal(principal.account) ? namedFault({ request, now, loading: async () => (await principal.flags).ruleset }) : Promise.resolve());
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to

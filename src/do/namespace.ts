@@ -6,9 +6,9 @@ import type { Place } from "../core/token.ts";
 import { jurisdictionOf, locationOf } from "../core/token.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, map, match, nullable } from "../core/option.ts";
+import { andThen, map, match, none, nullable } from "../core/option.ts";
 import type { EntityReply, Kind } from "./entity.ts";
-import { EntityDO } from "./entity.ts";
+import { EntityDO, requestOf } from "./entity.ts";
 import { placeOf, spaceOf } from "../rpc.ts";
 import { one } from "./sql.ts";
 
@@ -80,6 +80,7 @@ export type CreateNamespace = Readonly<{
   namespace: string;
   display_name: string;
   create_token: string;
+  request_id: string; // the gateway request this send belongs to (entity.ts `requestOf`: absent means none)
   hash: string;
   creator: string;
   place: Place; // where this namespace's issues and shards will live
@@ -107,17 +108,17 @@ export class NamespaceDO extends EntityDO {
   private creating(i: CreateNamespace): Promise<EntityReply> {
     const identity = { account: i.account, namespace: i.namespace, id: i.namespace, display: i.display_name, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
     const refusal = this.gate(this.createdWith(i.create_token, i.hash), false);
-    return refusal.t === "some" ? Promise.resolve(this.refused(refusal.value)) : this.request({
+    return refusal.t === "some" ? Promise.resolve(this.refused(refusal.value)) : this.request({ message: {
       t: "create",
       address_ok: match(kind.selfName(identity), { some: (name) => this.isSelf(name), none: () => false }),
       identity,
       data: { t: "namespace", archived: false, place: i.place },
       shards: i.shards,
-    }, true);
+    }, request_id: requestOf(i), await_index: true });
   }
 
   get(): Promise<EntityReply> {
-    return this.served({ method: "get", work: () => this.request({ t: "get" }, true) });
+    return this.served({ method: "get", work: () => this.request({ message: { t: "get" }, request_id: none, await_index: true }) });
   }
 
   patch(i: PatchNamespace): Promise<EntityReply> {
@@ -127,7 +128,7 @@ export class NamespaceDO extends EntityDO {
     const seen = this.seen(i.op, i.hash);
     return seen === "different"
       ? Promise.resolve(this.refused("key_reused"))
-      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: { t: "namespace", archived: i.archived }, shards: i.shards }, true);
+      : this.request({ message: { t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: { t: "namespace", archived: i.archived }, shards: i.shards }, request_id: none, await_index: true });
   }
 
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.

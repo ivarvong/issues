@@ -24,7 +24,7 @@ The pure part is [`src/core/faults.ts`](../src/core/faults.ts) (the rule, its va
 | `where.side` | `client`: in place of the send, at the caller. `server`: at the object, which only a library-based object (`FlagReplicaDO`) can do; a `stall` there is refused, because a stall is the caller's fault to have. |
 | `where.site` | The door name of the call: `entity`, `shard.put`, `shard.read`, `shard.pool`, `config`, `config.source`, `config.ask`, `config.purge`, `list`, `stream.send`, `flags`, `overrides`, `flags.replica.0` to `.2`, `flags.store`. |
 | `where.object`, `where.message_kind` | For library calls: the object's class and the message kind (`read`, `prepare`, `accept`, `store`). At least one of `site` and `object` is required. For a door call, `message_kind` is the kind of a config read (`namespace`, `revocations`, ...) where there is one. |
-| `where.attempt` | Optional. Only this attempt: 1 is the first send, 2 the hedge or the first retry. Without it, every attempt. |
+| `where.attempt` | Optional. Only this attempt: 1 is the first send, 2 the hedge or the first retry (3: an entity call's retry after its hedge). Without it, every attempt. |
 | `target.accounts`, `.namespaces`, `.issues` | Lists of exact names, 16 at most each; an empty list does not narrow. A request matches when it matches every list that is not empty. |
 | `target.percentage` | 0 to 100, up to two decimals. The draw is by (rule id, the request's issue, else namespace, else account), the flag hash: the same requests are hit for as long as the rule stands, on every isolate, every attempt alike. `target.per_attempt: true` draws each attempt independently instead. |
 | `widened` | Optional, default false. Without it every name in `target.accounts` must begin `internal-`, and the list must not be empty. With `widened: true` the rule may name customer accounts, or nobody (everyone). |
@@ -140,7 +140,7 @@ A run sends at most 300 requests, counted where they are sent. Only requests who
 | Experiment | Rule | Hypothesis | Passes when |
 |---|---|---|---|
 | `entity-read-stall` | `stall`, `entity`, attempt 1 | The hedge answers the read | Every armed read is `200`, p99 under 1.5 s |
-| `entity-transient` | `transient`, `entity`, attempt 1 | The read is retried on a fresh stub | Every armed read is `200`. **There is no such retry today** (`hedged` answers a fast failure with no second send), so this is expected to end `ABORTED` by its own abort condition: it tests the abort path, and the retry the day it is built |
+| `entity-transient` | `transient`, `entity`, attempt 1 | The read is retried on a fresh stub | Every armed read is `200`, p99 under 1.5 s: the failed send is sent once more after a backoff of 0 to 100 ms ([internals.md](internals.md#sends-to-an-issue-or-namespace-object)). Until that retry was built (2026-12-06) this ended `ABORTED`, 8 of 8 armed reads `503`. Not yet run against a deploy that has the retry |
 | `shard-put-stall` | `stall`, `shard.put` | The create is still `201`, `X-Indexed: false`, and listed after the retry | Every armed create is `201`/`false` under 2.5 s, and all are listed within 90 s of the rule's removal |
 | `config-read-failure` | `fatal`, `config` | A warm isolate answers from the copy it holds | Every armed read is `200` over 15 s of failing config reads |
 | `flags-all-replicas-stalled` | `stall`, `FlagReplicaDO` `read`, names nobody (**widened**) | Requests are answered from stale flags or defaults | All 100 reads are `200` over 35 s, and the rule is removed by an ordinary write |

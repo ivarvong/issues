@@ -16,7 +16,7 @@ import { LIMITS } from "../core/pool.ts";
 import { ONE_CALL, costIn } from "../core/cost.ts";
 import type { Touch, Touched } from "../core/types.ts";
 import type { Place } from "../core/token.ts";
-import { bounded, hedged, origin, placeFrom, stubOf } from "../rpc.ts";
+import { attempted, bounded, origin, placeFrom, stubOf } from "../rpc.ts";
 import { cachePolicy } from "../settings.ts";
 import { annotate } from "../telemetry.ts";
 import { readPool, readPoolVersion } from "./config.ts";
@@ -28,7 +28,7 @@ type Answered = Readonly<{ msg: M.ListMsg; touched: Touched }>;
 type Target = Readonly<{ ctx: Ctx; place: Place; pool: string }>;
 
 // One shard's read: sent once more when it is late (a read changes nothing), and the first answer wins.
-const read = <R>(work: () => R | Promise<R>): Promise<Option<R>> => hedged({ site: "shard.read", work, bound_ms: LIMITS.rpc_shard_read_ms, hedge_ms: LIMITS.rpc_shard_hedge_ms });
+const read = <R>(work: () => R | Promise<R>): Promise<Option<R>> => attempted({ site: "shard.read", work, plan: { total_ms: LIMITS.rpc_shard_read_ms, hedge: some({ after_ms: LIMITS.rpc_shard_hedge_ms }), retry: none } });
 
 const perform = async ({ ctx, place, pool, effect: e }: Target & Readonly<{ effect: M.ListEffect }>): Promise<Answered> => {
   const shard = (name: string) => stubOf({ namespace: ctx.exports.IndexShard, place, name, bound_ms: LIMITS.rpc_shard_read_ms });

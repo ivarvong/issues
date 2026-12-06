@@ -97,7 +97,7 @@ Editing or removing a comment is idempotent as it is: an edit sets the body, so 
 - A key belongs to the thing it was sent to. The same key on two issues is two writes.
 - A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request. That includes a patch sent with the key the issue was created with. Comments have their own keys: a comment add may reuse a create or patch key. Bodies are compared as JSON values, so key order and spacing do not matter; `{"labels":["a","b"]}` and `{"labels":["b","a"]}` are different bodies.
 - A patch that changes nothing still uses up its key.
-- A write that the service had to send twice internally can answer `200` where you expected `201`. The write happened once, and the body is the thing as it is.
+- A create or a comment that the service had to send twice internally still answers `201`: the second send knows the first was its own. The one exception is rare: if the issue's object was restarted between the two sends, the answer is `200`. Either way the write happened once, and the body is the thing as it is.
 - A retry of a write that succeeded is answered the same way after the namespace is archived.
 - A replayed patch changes nothing even when other writes landed in between:
 

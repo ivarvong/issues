@@ -9,7 +9,7 @@ import type { Option } from "../core/option.ts";
 import { andThen, getOr, is, map, match, none, nullable, orElse, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { CommentReply, CommentsReply, EntityReply, Kind } from "./entity.ts";
-import { EntityDO, awaitIndexOf } from "./entity.ts";
+import { EntityDO, awaitIndexOf, requestOf } from "./entity.ts";
 import { armedIn } from "../core/faults.ts";
 import { arming, carrying, placeOf, spaceOf } from "../rpc.ts";
 import { one } from "./sql.ts";
@@ -120,6 +120,7 @@ export type CreateIssue = Readonly<{
   key: string;
   display_key: string;
   create_token: string;
+  request_id: string; // the gateway request this send belongs to (entity.ts `requestOf`: absent means none)
   hash: string; // of the request: the same key with another request is refused
   creator: string;
   title: string;
@@ -153,18 +154,18 @@ export class IssueDO extends EntityDO {
     const refusal = this.gate(this.createdWith(i.create_token, i.hash), i.archived);
     return refusal.t === "some"
       ? Promise.resolve(this.refused(refusal.value))
-      : this.request({
+      : this.request({ message: {
       t: "create",
       // The object recomputes its own name from the fields it is asked to store, and refuses a mismatch.
       address_ok: match(kind.selfName(identity), { some: (name) => this.isSelf(name), none: () => false }),
       identity,
       data: { t: "issue", title: i.title, body: i.body, state: "open", labels: i.labels, assignee: i.assignee, comment_count: 0, next_comment_seq: 1 },
       shards: i.shards,
-    }, awaitIndexOf(i));
+    }, request_id: requestOf(i), await_index: awaitIndexOf(i) });
   }
 
   get(): Promise<EntityReply> {
-    return this.served({ method: "get", work: () => this.request({ t: "get" }, true) });
+    return this.served({ method: "get", work: () => this.request({ message: { t: "get" }, request_id: none, await_index: true }) });
   }
 
   patch(i: PatchIssue): Promise<EntityReply> {
@@ -175,26 +176,26 @@ export class IssueDO extends EntityDO {
     const refusal = this.gate(seen, i.archived);
     return refusal.t === "some"
       ? Promise.resolve(this.refused(refusal.value))
-      : this.request({ t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: i.change, shards: i.shards }, awaitIndexOf(i));
+      : this.request({ message: { t: "patch", op: i.op, hash: i.hash, seen: seen === "same", if_revision: i.if_revision, change: i.change, shards: i.shards }, request_id: none, await_index: awaitIndexOf(i) });
   }
 
-  addComment(i: Readonly<{ op: string; hash: string; author: string; body: string; archived: boolean; await_index: boolean; faults: readonly unknown[] }>): Promise<CommentReply> {
+  addComment(i: Readonly<{ op: string; request_id: string; hash: string; author: string; body: string; archived: boolean; await_index: boolean; faults: readonly unknown[] }>): Promise<CommentReply> {
     return this.served({
       method: "addComment",
       work: () => {
         arming(armedIn(i)); // the fault rules armed for the request (rpc.ts)
         const replay = this.tables.has("comment") ? one({ sql: this.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE op = ?", bindings: [i.op] }) : none;
-        return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, { archived: i.archived, await_index: awaitIndexOf(i) });
+        return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, { archived: i.archived, await_index: awaitIndexOf(i), request_id: requestOf(i) });
       },
     });
   }
 
   editComment(i: Readonly<{ op: string; seq: number; body: string; archived: boolean }>): Promise<CommentReply> {
-    return this.served({ method: "editComment", work: () => this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) }, { archived: i.archived, await_index: true }) });
+    return this.served({ method: "editComment", work: () => this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) }, { archived: i.archived, await_index: true, request_id: none }) });
   }
 
   removeComment(i: Readonly<{ op: string; seq: number; archived: boolean; await_index: boolean; faults: readonly unknown[] }>): Promise<CommentReply> {
-    return this.served({ method: "removeComment", work: () => carrying({ argument: i, work: () => this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, { archived: i.archived, await_index: awaitIndexOf(i) }) }) });
+    return this.served({ method: "removeComment", work: () => carrying({ argument: i, work: () => this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, { archived: i.archived, await_index: awaitIndexOf(i), request_id: none }) }) });
   }
 
   // One page: at most `limit` comments and at most LIMITS.comment_page_bytes of body text, and never fewer
