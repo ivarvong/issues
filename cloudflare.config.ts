@@ -20,6 +20,7 @@ export default defineConfig({
       CACHE_REVOCATIONS: bindings.text(setting("CACHE_REVOCATIONS")),
       CACHE_LIST: bindings.text(setting("CACHE_LIST")),
       MEMO_MS: bindings.text(setting("MEMO_MS")),
+      CACHE_FORGET: bindings.text(setting("CACHE_FORGET")),
       // Stream issues_events -> sink issues_events_sink -> Basin table issues.events in R2 bucket issues-events.
       // Stream issues_reads -> sink issues_reads_sink -> Basin table issues.reads: one row per read through a cache.
       READS: bindings.pipeline({ streamId: "24a34d86fe7f478bb212e1065cff3cb0" }),

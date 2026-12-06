@@ -21,7 +21,7 @@ import { poolRecordOf } from "../do/account-config.ts";
 import type { Place } from "../core/token.ts";
 import { ANYWHERE, jurisdictionOf, locationOf } from "../core/token.ts";
 import { bounded, cachedFetch, call, named, origin, placeFrom, stubOf } from "../rpc.ts";
-import { cachePolicy, memoMs } from "../settings.ts";
+import { cachePolicy, forgetMode, memoMs } from "../settings.ts";
 import { annotate } from "../telemetry.ts";
 
 const POOL_VERSION = "max-age=31536000, immutable";
@@ -86,20 +86,35 @@ const TAKES: Readonly<Record<string, readonly string[]>> = { pool: ["pool", "ver
 // isolate's memo has run out), whatever max-age says. A purge reaches only the entrypoint that asks for it,
 // so the gateway asks ConfigEntry. A purge that fails or is rate-limited is reported and the write still
 // stands: the change then shows when the cached copy runs out, as it would without purging.
+// Purges are scarce: Workers Cache gets the free-tier purge limit whatever the plan, 5 requests a minute with
+// a burst of 25 (measured 2026-12-06: a refused purge answers error 1134 in about 10 ms, and the revoked token
+// then worked for the whole cache lifetime). So a purge only hurries a rare change along. The cache lifetime
+// alone must keep the promised bound, and only revoke and archive spend a purge.
 const tagOf = (name: string): string => `namespace:${name}`;
 export const namespaceTag = (account: names.Account, namespace: names.Namespace): string => tagOf(names.namespaceName(account, namespace));
 export const revocationsTag = (account: string): string => `revocations:${account}`;
 export const forget = async (ctx: Ctx, tag: string): Promise<void> => {
   const started = Date.now();
   const purged = await call("config.purge", () => ctx.exports.ConfigEntry.forget({ tags: [tag] }), P.LIMITS.rpc_config_ms);
-  annotate("config.purge", { "purge.kind": getOr(option(tag.split(":")[0]), ""), "purge.success": getOr(purged, false), "purge.took_ms": Date.now() - started });
+  annotate("config.purge", {
+    "purge.kind": getOr(option(tag.split(":")[0]), ""),
+    "purge.mode": forgetMode(),
+    "purge.success": getOr(map(purged, (p) => p.success), false),
+    // The platform's own error codes, joined: fixed vocabulary, no free text. "unanswered": the call did not return.
+    "purge.errors": getOr(map(purged, (p) => p.errors), "unanswered"),
+    "purge.took_ms": Date.now() - started,
+  });
 };
 
 export class ConfigEntry extends WorkerEntrypoint {
-  async forget({ tags }: Readonly<{ tags: readonly string[] }>): Promise<boolean> {
+  async forget({ tags }: Readonly<{ tags: readonly string[] }>): Promise<Readonly<{ success: boolean; errors: string }>> {
     // No cache context (the local runtime has none): nothing is cached there, so nothing is purged.
-    const purging = match(option(this.ctx.cache), { none: () => Promise.resolve(false), some: (held) => held.purge({ tags: [...tags] }).then((result) => result.success) });
-    return getOr(await bounded(purging, P.LIMITS.rpc_config_ms), false);
+    const asked = { tags: [...tags] };
+    const purging = match(option(this.ctx.cache), {
+      none: () => Promise.resolve({ success: false, errors: "no_cache" }),
+      some: (held) => (forgetMode() === "invalidate" ? held.invalidate(asked) : held.purge(asked)).then((result) => ({ success: result.success, errors: result.errors.map((e) => String(e.code)).join(",") })),
+    });
+    return getOr(await bounded(purging, P.LIMITS.rpc_config_ms), { success: false, errors: "timeout" });
   }
 
   override async fetch(request: Request): Promise<Response> {

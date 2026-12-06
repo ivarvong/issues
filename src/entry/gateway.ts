@@ -639,7 +639,7 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
           andThen(answer, (r) => r.entity),
           (live) => (live.data.t === "namespace" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place }, now: c.now }) : none),
         );
-        await (answer.t === "some" ? forget(c.ctx, namespaceTag(c.account, namespace)) : Promise.resolve());
+        // No purge here: purges are scarce (5 a minute, see config.ts) and a cached "missing" lasts 5 s at most.
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };

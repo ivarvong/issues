@@ -16,6 +16,7 @@ declare namespace Cloudflare {
     CACHE_REVOCATIONS: string;
     CACHE_LIST: string;
     MEMO_MS: string;
+    CACHE_FORGET: string;
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only
   }
 }

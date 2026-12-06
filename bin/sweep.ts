@@ -30,6 +30,7 @@ const worker = async (count: number): Promise<readonly Readonly<{ status: number
   const next = async (left: number): Promise<void> => {
     const got = left > 0 ? [await send({ token, method: "GET", path: "/v1/namespaces/sweep/issues/one", body: "", key: "" })] : [];
     got.forEach((g) => seen.push({ status: g.status, ms: g.ms }));
+    await pause(readPause);
     return left > 0 ? next(left - 1) : Promise.resolve();
   };
   await next(count);
@@ -42,6 +43,7 @@ const writeEvery = Number(getOr(option(process.env["WRITE_EVERY_MS"]), "5000"));
 const listEvery = Number(getOr(option(process.env["LIST_EVERY_MS"]), "2000"));
 const listBurst = Number(getOr(option(process.env["LIST_BURST"]), "20"));
 const state = { running: allowed };
+const readPause = Number(getOr(option(process.env["READ_PAUSE_MS"]), "0"));
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 // One write: mint a token, revoke it, and time how long it keeps working. That is how long a change to the
 // cached revocation record takes to be in force (the purge reaching the cache, with MEMO_MS=0), whatever

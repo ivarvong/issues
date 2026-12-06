@@ -19,12 +19,17 @@ const DEFAULTS = {
   CACHE_LIST: "max-age=0, stale-if-error=60",
 } as const;
 type Name = keyof typeof DEFAULTS;
-const given = (name: Name | "MEMO_MS"): Option<string> => option(bindings[name]);
+const given = (name: Name | "MEMO_MS" | "CACHE_FORGET"): Option<string> => option(bindings[name]);
 const sound = (name: Name): Option<string> => {
   const value = getOr(given(name), "");
   return SHAPE.test(value) ? some(value) : none;
 };
 export const cachePolicy = (name: Name): string => getOr(sound(name), DEFAULTS[name]);
+// How a changed config record leaves the cache: "purge" deletes it (the next read is a miss and waits for the
+// object), "invalidate" keeps it and marks it stale (the next read revalidates). Only config changes do either:
+// an issue write never touches the cache.
+export type Forget = "purge" | "invalidate";
+export const forgetMode = (): Forget => (getOr(given("CACHE_FORGET"), "") === "invalidate" ? "invalidate" : "purge");
 export const memoMs = (): number => {
   const value = getOr(given("MEMO_MS"), "");
   return /^\d{1,6}$/.test(value) ? Number(value) : 5_000;
