@@ -1,10 +1,13 @@
-// An isolate's own copies of the config records (src/entry/config.ts): never replaced by an older answer.
+// An isolate's own copies of the config records (src/entry/config.ts): refreshed behind the answer, and never
+// replaced by an older answer.
 // Same door as flags.test.ts, and the same kind of clock. vitest has no Workers Cache, so a read of a record
 // reaches the entrypoint behind the cache and the object behind that: an old answer is made here by holding
 // a real one back at the door.
+import { exports } from "cloudflare:workers";
 import { afterEach, expect, test, vi } from "vitest";
-import { object, str } from "../../src/core/decode.ts";
-import { getOr } from "../../src/core/option.ts";
+import { json, object, str } from "../../src/core/decode.ts";
+import * as names from "../../src/core/names.ts";
+import { andThen, getOr, map, none, option } from "../../src/core/option.ts";
 import { door } from "../../src/rpc.ts";
 import { errorCode, get, mint, read, send } from "../support/client.ts";
 
@@ -43,4 +46,28 @@ test("a read of the revocation record that began before a revoke and lands after
   expect(errorCode(await get(child.token, NAMESPACES))).toBe("token_revoked");
   await settle(400); // the answer from before the revoke has landed
   expect(errorCode(await get(child.token, NAMESPACES))).toBe("token_revoked");
+});
+
+// The `revocations.source` of the last request: where the record it was checked against came from.
+const sourced = (lines: readonly string[]): string =>
+  getOr(map(andThen(andThen(option(lines.findLast((l) => l.includes('"span":"revocations"'))), json), object({ "revocations.source": str })), (line) => line["revocations.source"]), "no such line");
+
+test("refresh behind the answer: a copy past the refresh age and inside the trust window answers without waiting, and the isolate's copy is newer afterwards", async () => {
+  const root = await mint("config-faults-behind");
+  const child = await minted(root);
+  expect((await get(child.token, NAMESPACES)).status).toBe(200); // the isolate now holds the account's record
+  // Revoked at the account's object itself, as by another isolate: this one is not told, and holds the old record.
+  const account = exports.AccountConfigDO.getByName(getOr(map(names.account("config-faults-behind"), names.accountName), ""));
+  expect((await account.revoke({ t: "token", token_id: child.token_id, expires_at: Math.floor(real() / 1000) + 3_600 })).revoked).toEqual([child.token_id]);
+  age();
+  const spy = vi.spyOn(console, "log").mockImplementation(() => none);
+  const lines = (): readonly string[] => spy.mock.calls.map((c) => String(c[0]));
+  late(300);
+  const started = real();
+  const answered = await get(child.token, NAMESPACES);
+  // decided by the copy held, which does not have the revocation yet, well before the read behind it lands
+  expect([answered.status, sourced(lines()), real() - started < 250]).toEqual([200, "memory", true]);
+  await settle(450);
+  // the clock has not moved: the copy is newer because it was read again, not because it ran out
+  expect([errorCode(await get(child.token, NAMESPACES)), sourced(lines())]).toEqual(["token_revoked", "memory"]);
 });
