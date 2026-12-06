@@ -64,6 +64,7 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 | `GET /v1/namespaces/{namespace}/audit` | `admin` | not taken (`400`) | Operations: compare one index shard with its issues. Takes `shard`, `limit` (1 to 100) and `after`; any other parameter is a `400`. Its answer names internal objects and may change without notice |
 | `PATCH /v1/namespaces/{namespace}` | `admin` | optional | Archive, un-archive |
 | `GET /v1/namespaces` | `read` on scope `*` | | List namespaces |
+| `GET /v1/export` | `read` on scope `*` | not taken (`400`) | [Export](#export) everything the account holds, a page at a time |
 | `PUT /v1/namespaces/{namespace}/issues/{key}` | `write` | required | Create an issue under your key |
 | `POST /v1/namespaces/{namespace}/issues` | `write` | required | Create an issue under a generated UUID |
 | `GET /v1/namespaces/{namespace}/issues/{key}` | `read` | | Read an issue |
@@ -327,6 +328,40 @@ Link: <https://issues.ivar.workers.dev/v1/namespaces?per_page=1&after=67e7e14c.W
 
 An item is the namespace without `jurisdiction` and `location_hint`. The list takes `state` (`active`, `archived`, `all`; default `all`), `creator`, `since`, `sort`, `direction`, `per_page` and `after`, with the same meaning and paging as an issue list.
 
+## Export
+
+Everything your account holds can be taken out, and put back: every namespace (archived ones too, with where
+its data lives), every issue with all its fields, and every comment.
+
+```
+GET /v1/export?per_page=3
+
+200
+Link: <https://issues.ivar.workers.dev/v1/export?per_page=3&after=eyJ0IjoiY29tbWVudHMiLC...>; rel="next"
+{"items":[
+ {"kind":"namespace","name":"Docs","state":"active","jurisdiction":null,"location_hint":null,
+  "creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
+  "created_at":"2026-12-05T19:07:36.473Z","updated_at":"2026-12-05T19:07:36.473Z","revision":1},
+ {"kind":"issue","key":"Fix-Login","namespace":"docs","title":"Fix login","body":"It is broken.","state":"open",
+  "labels":["bug","p1"],"assignee":"sam","creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","comment_count":2,
+  "created_at":"2026-12-05T19:07:36.770Z","updated_at":"2026-12-05T19:07:39.801Z","revision":3},
+ {"kind":"comment","namespace":"docs","key":"Fix-Login","seq":1,"author":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
+  "body":"hello","created_at":"2026-12-05T19:07:39.256Z","updated_at":"2026-12-05T19:07:39.256Z"}]}
+```
+
+- **Who:** a token with `read` on the whole account (scope `*`). A token scoped to a namespace is `403`: list and read that namespace instead.
+- **Items** carry `kind` and then exactly the fields the thing has when read on its own. A `comment` also names its `namespace` and issue `key`.
+- **Order:** a namespace, then each of its issues, each followed by its comments in `seq` order; then the next namespace. A thing always comes after what it belongs to.
+- **Paging:** `per_page` is 1 to 100 (default 100) and counts items of every kind. Follow `Link: <...>; rel="next"` until a response has none; that is the end. `after` is the cursor from that header and nothing else: any other value is `400`, as is any other parameter. A cursor does not expire.
+- **A page can hold fewer items than `per_page`, or none, and still have a next page.** It ends early at 1 MiB of items (it always holds at least one) or when its time is up (about 2 seconds of reading; it answers within about 4). Go by the `Link` header, not by the count.
+- **`503 export_unavailable`** (with `Retry-After: 1`): this page could not be read. Send the same request again; no cursor is lost.
+- **Format:** pages of JSON, the same `{"items": [...]}` and `Link` as every list, so the paging code you have works. Not one long stream: a page is bounded in size and time, each is retried on its own, and an export that stops resumes from its last cursor.
+- **Consistency:** each item is the latest state of that thing when its page was built. An export is not a snapshot of one instant: something written while it runs may or may not be in it, and an issue's `comment_count` can differ by the comments written between reading the issue and reading its comments. Issues are found through the list index, so a write that answered `X-Indexed: false` appears once the index has it. For an exact copy, stop writing, wait 20 seconds, then export.
+- **Data location:** a namespace's issues and comments are read inside its jurisdiction, like every other read. The response is assembled where your request arrives.
+- An export reads the stored objects themselves, never a cached list.
+
+**Tools.** `bin/export.ts` writes an export to a file and resumes one that stopped; `bin/restore.ts` puts a file back through this API, into the same account or another, and can be run again without creating anything twice. A restore keeps names, titles, bodies, state, labels, assignees, creators, comment order, authors and where data lives. It does **not** keep `created_at`, `updated_at`, `revision`, a comment's `seq` (comments are renumbered from 1), or a namespace's `creator`: the API does not let a client set them. [docs/export.md](docs/export.md) has the full list and the restore drill.
+
 ## Tokens
 
 A token belongs to one account and carries a scope, a set of actions and an expiry.
@@ -458,7 +493,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 412 | `precondition_failed` | `If-Match` is not the current revision | Read again, then retry |
 | 413 | `payload_too_large` | The request body is larger than 1 MiB (1,048,576 bytes), on any endpoint | Send a smaller body |
 | 500 | `internal` | A bug in the service. It is recorded | Report it |
-| 503 | `unavailable`, `list_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry after the `Retry-After` the response carries (1 second), with backoff and the same `Idempotency-Key` |
+| 503 | `unavailable`, `list_unavailable`, `export_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry after the `Retry-After` the response carries (1 second), with backoff and the same `Idempotency-Key` |
 
 ## Limits
 
@@ -473,6 +508,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | `assignee`, `creator`, `author` | 128 characters |
 | Request body | 1 MiB (1,048,576 bytes); a larger one is refused with `413 payload_too_large` before it is parsed |
 | `per_page` | 100 |
+| Export page | 100 items and 1 MiB (1,048,576 bytes) of items; it always holds at least one |
 | Comment text in one page of comments | 1 MiB (1,048,576 bytes of bodies in UTF-8); a page ends early and `Link` gives the next |
 | Token lifetime | 90 days |
 | Patch replay memory | 24 hours, at most 1,024 patches per issue |
@@ -484,7 +520,7 @@ There is no request rate limit today.
 
 - **A `500` is a bug.** The service is built never to answer one.
 - **A `503` means part of the service did not answer within its time bound**, so a request never hangs: a read is answered within 1 second, a write within 2 and a list within 3.5, and a server that must first load your token's revocations and the namespace's record can take up to 2.5 seconds more (3.5, 4.5 and 6 seconds at the very most). Before it answers `503` the service has already tried again where that is safe. Every `503` carries `Retry-After: 1`. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
-- **Stored data survives every deploy.** Since 2026-12-06 nothing you store is reset: a change to how data is stored is applied in place ([docs/migrations.md](docs/migrations.md)), and a deploy that would leave stored data out of reach does not pass its own gate. The service is still in alpha, so the shape of the API may change, with notice on [issue #6](https://github.com/ivarvong/issues/issues/6) before it does.
+- **Stored data survives every deploy.** Since 2026-12-06 nothing you store is reset: a change to how data is stored is applied in place ([docs/migrations.md](docs/migrations.md)), and a deploy that would leave stored data out of reach does not pass its own gate. You can take everything out and put it back: see [Export](#export). The service is still in alpha, so the shape of the API may change, with notice on [issue #6](https://github.com/ivarvong/issues/issues/6) before it does.
 - **Objective:** 99.9% of requests answered without a server error while the service is in alpha, and 99.99% at release.
 - **Typical latency** inside the service: read 7 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 500 ms for the list index, and normally hears back in about 70 ms). Reuse connections: a new connection (TCP and TLS) added 42 to 47 ms at the median in our measurements, more than the read itself. Many HTTP clients close a connection idle for a few seconds (Node's `fetch` after 4), so a client that calls less often than that pays it every time unless its keep-alive is lengthened.
 

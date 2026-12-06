@@ -144,6 +144,7 @@ Every unit of work has one wide event (`gateway`, `object`, `entry`: "Cost", bel
 | `idempotency.replay` | a write was answered as a replay, or refused as a re-used key |
 | `storage.undecodable` | a stored row did not decode: table and count |
 | `storage.migrated` | an object brought its storage up to date when it woke: the steps it applied, and `outcome` (`applied`, or `failed`: nothing was changed and the call that woke it failed). [migrations.md](migrations.md) |
+| `export.skipped`, `export.unreadable` | an export met an index row whose object says it does not exist (passed over), or whose name is not of the account being exported (the page ends there). The page's own figures (`export.items`, `export.bytes`, `export.ended`) are on its gateway event, `op: account.export`. [export.md](export.md) |
 | `stream.send` | the event stream did not take a row |
 | `flags.replicas` | one per read of the flag ruleset behind the cache: each replica's time, outcome and version, and the version chosen |
 | `flags.write` | an operator's flag write: which record, the version it left, the outcome |

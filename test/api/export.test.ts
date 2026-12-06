@@ -4,6 +4,9 @@ import { expect, test, vi } from "vitest";
 import { anything, array, int, json, object, record, str } from "../../src/core/decode.ts";
 import { andThen, getOr, lookup, map, none, option, somes } from "../../src/core/option.ts";
 import { LIMITS } from "../../src/core/pool.ts";
+import { exports } from "cloudflare:workers";
+import type { Api } from "../../bin/transfer.ts";
+import { comparable, differences, heldOf, restoreFrom } from "../../bin/transfer.ts";
 import { call, errorCode, get, header, idem, mint, narrow, read, send } from "../support/client.ts";
 
 type Item = Readonly<Record<string, unknown>>;
@@ -104,4 +107,34 @@ test("an export is for a token that reads the whole account: anything narrower i
   const forged = btoa(JSON.stringify({ t: "comments", space: { shard: 0, at: 0, namespace: "one" }, shard: 0, issue: { at: 0, key: "../../other/x" }, after: 0 }));
   expect([(await get(token, "/v1/export?after=nonsense")).status, (await get(token, `/v1/export?after=${forged}`)).status, (await get(token, "/v1/export?namespace=one")).status, (await get(token, "/v1/export?per_page=101")).status]).toEqual([400, 400, 400, 400]);
   expect((await send(token, "POST", "/v1/export", {})).status).toBe(405);
+});
+
+// bin/restore.ts and bin/drill.ts, less the file: what they do with an export, against the Worker under test.
+test("an account exported, restored into another account and exported again agrees on every field a restore keeps; restored twice, nothing is made twice", async () => {
+  const from = await mint("restore-from");
+  const into = await mint("restore-into");
+  await call(from, "PUT", "/v1/namespaces/Kept", none, idem("kept"));
+  await call(from, "PUT", "/v1/namespaces/shelved", none, idem("shelved"));
+  await send(from, "PUT", "/v1/namespaces/kept/issues/Fix-Login", { title: "Fix login", body: "Line one.\nLine two ✓", labels: ["bug", "p1"], assignee: "ada", creator: "grace" }, idem("i1"));
+  await send(from, "PUT", "/v1/namespaces/kept/issues/done", { title: "Done" }, idem("i2"));
+  await send(from, "PATCH", "/v1/namespaces/kept/issues/done", { state: "closed", labels: ["shipped"] });
+  await ["first", "second", "third"].reduce((done, body) => done.then(() => send(from, "POST", "/v1/namespaces/kept/issues/fix-login/comments", { body, author: "linus" }, idem(`c-${body}`)).then(() => none)), Promise.resolve(none));
+  await call(from, "DELETE", "/v1/namespaces/kept/issues/fix-login/comments/2", none, {});
+  await send(from, "PUT", "/v1/namespaces/shelved/issues/old", { title: "Old" }, idem("i3"));
+  await send(from, "PATCH", "/v1/namespaces/shelved", { archived: true });
+
+  // 2 namespaces, 3 issues, 2 comments.
+  const before = heldOf([{ kind: "export", id: "an-export" }, ...(await settled({ token: from, per_page: 2, items: 7, tries: 40 })).items]);
+  const api: Api = { base: "https://issues.test", token: into, budget: { sent: 0, cap: 200 }, send: (url, init) => exports.default.fetch(new Request(url, init)) };
+  const first = await restoreFrom({ api, held: before, at_once: 3 });
+  expect(first).toEqual({ namespaces: 2, issues: 3, comments: 2, failures: [] });
+  const after = heldOf((await settled({ token: into, per_page: 2, items: 7, tries: 40 })).items);
+  expect([comparable(before).size, differences({ source: comparable(before), restored: comparable(after) })]).toEqual([7, []]);
+  // What a restore does not keep: a comment's seq (3 became 2).
+  expect([before.comments.map((comment) => comment.seq), after.comments.map((comment) => comment.seq)]).toEqual([[1, 3], [1, 2]]);
+
+  // The same export restored again: every write is a replay, and the account holds what it held.
+  const second = await restoreFrom({ api, held: before, at_once: 3 });
+  const again = heldOf((await exported(into, 100)).items);
+  expect([second.failures, [...comparable(again)]]).toEqual([[], [...comparable(after)]]);
 });
