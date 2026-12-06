@@ -40,7 +40,9 @@ export const LIMITS = {
   rpc_hedge_ms: 600,
   // A read of an issue or namespace object, both sends together, and when the second is sent.
   rpc_entity_read_ms: 1_000,
-  rpc_read_hedge_ms: 100,
+  // 250: past a read of an object in another region (92 to 117 ms from EWR to the EU, measured), which a
+  // threshold of 100 sent twice every time for no gain.
+  rpc_read_hedge_ms: 250,
   // One row to a shard, or one pool announcement. No request waits this long (see awaited_put_ms): past it the
   // issue's retry timer owns the row.
   rpc_shard_write_ms: 1_000,
