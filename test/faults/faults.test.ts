@@ -113,7 +113,8 @@ test("issue unreachable: 503 and nothing happened; the same key then creates it"
   const w = await world("f-entity-drop");
   inject("entity", "drop");
   const failed = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
-  expect([failed.status, errorCode(failed)]).toEqual([503, "unavailable"]);
+  // a 503 says when to come back
+  expect([failed.status, errorCode(failed), header(failed, "retry-after")]).toEqual([503, "unavailable", "1"]);
   heal();
   expect((await get(w.token, `${w.namespace}/issues/a`)).status).toBe(404);
   expect((await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"))).status).toBe(201);
@@ -247,4 +248,18 @@ test("an issue that is slow to answer is asked once more: the write happens once
   expect([created.status, lines.length, made.status, comment.status, count.n]).toEqual([404, 1, 201, 200, 4]);
   expect(hedges.some((l) => l.includes('"outcome":"second"') && l.includes('"site":"entity"'))).toBe(true);
   expect(getOr(map(read(comments, object({ items: array(object({ body: str })) })), (b) => b.items.length), -1)).toBe(1);
+});
+
+test("a shard that is slow to answer a read is asked once more: the list is whole, and the hedge is reported", async () => {
+  const w = await world("f-read-hedge");
+  await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  const quiet = logged();
+  const count = { n: 0 };
+  // the first read of a shard never answers
+  vi.spyOn(door, "pass").mockImplementation((at, work) => {
+    count.n += at === "shard.read" ? 1 : 0;
+    return at === "shard.read" && count.n === 1 ? new Promise<never>(() => none) : pass(at, work);
+  });
+  expect(await listed(w)).toEqual(["a"]);
+  expect(quiet().some((l) => l.includes('"rpc.hedged"') && l.includes('"site":"shard.read"') && l.includes('"outcome":"second"'))).toBe(true);
 });

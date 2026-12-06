@@ -160,7 +160,7 @@ Found and fixed:
 
 Known costs, not changed:
 
-- **Selective filters read many rows.** A list with `assignee=`, `creator=`, `state=` or `since=` (in creation order), or a label in update order, walks the order index until it has a page. If matches are rare it reads the whole shard. It is bounded by the shard read timeout (3 s), after which the list is `503`. Indexes on these would add one index write per put each.
+- **Selective filters read many rows.** A list with `assignee=`, `creator=`, `state=` or `since=` (in creation order), or a label in update order, walks the order index until it has a page. If matches are rare it reads the whole shard. It is bounded by the shard read timeout (2 s, `LIMITS.rpc_shard_read_ms`), after which the list is `503`. Indexes on these would add one index write per put each.
 - **The row id is the entity's object name**, stored four times per row (the table and three indexes) and once per label. It repeats the account and namespace in every row. A shard seals on bytes, so this lowers the rows per shard.
 - **`gone` grows by one row per removed comment** and is never pruned.
 - **The retry timer is armed in the same write batch as the commit** by relying on the runtime's write coalescing (no `await` between them).

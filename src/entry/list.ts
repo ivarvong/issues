@@ -15,7 +15,7 @@ import { andThen, getOr, map, match, none, option, some } from "../core/option.t
 import { LIMITS } from "../core/pool.ts";
 import type { Touch, Touched } from "../core/types.ts";
 import type { Place } from "../core/token.ts";
-import { bounded, call, origin, placeFrom, stubOf } from "../rpc.ts";
+import { bounded, hedged, origin, placeFrom, stubOf } from "../rpc.ts";
 import { cachePolicy } from "../settings.ts";
 import { annotate } from "../telemetry.ts";
 import { readPool, readPoolVersion } from "./config.ts";
@@ -26,16 +26,19 @@ type Answered = Readonly<{ msg: M.ListMsg; touched: Touched }>;
 
 type Target = Readonly<{ ctx: Ctx; place: Place; pool: string }>;
 
+// One shard's read: sent once more when it is late (a read changes nothing), and the first answer wins.
+const read = <R>(work: () => R | Promise<R>): Promise<Option<R>> => hedged({ site: "shard.read", work, bound_ms: LIMITS.rpc_shard_read_ms, hedge_ms: LIMITS.rpc_shard_hedge_ms });
+
 const perform = async ({ ctx, place, pool, effect: e }: Target & Readonly<{ effect: M.ListEffect }>): Promise<Answered> => {
   const shard = (name: string) => stubOf({ namespace: ctx.exports.IndexShard, place, name, bound_ms: LIMITS.rpc_shard_read_ms });
   const touch = (name: string): Touched => [{ cls: "shard", name, via: "direct" }];
   switch (e.t) {
     case "top": {
-      const a = await call("shard.read", () => shard(e.shard).top({ shard: e.shard, q: e.q }), LIMITS.rpc_shard_read_ms);
+      const a = await read(() => shard(e.shard).top({ shard: e.shard, q: e.q }));
       return { msg: { t: "read", shard: e.shard, result: a }, touched: touch(e.shard) };
     }
     case "summary": {
-      const a = await call("shard.read", () => shard(e.shard).summary({ shard: e.shard }), LIMITS.rpc_shard_read_ms);
+      const a = await read(() => shard(e.shard).summary({ shard: e.shard }));
       return { msg: { t: "read", shard: e.shard, result: map(a, (s) => ({ ...s, rows: [] })) }, touched: touch(e.shard) };
     }
     case "fetch_pool": {
@@ -100,8 +103,9 @@ const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; 
 };
 
 // Stated bound (README, "Seeing your own write"): a write the index holds is in every list sent
-// list_ms + 2 * `age` or more after it. list_ms: a request can share the answer of a run that began before
-// the write, and a run is cut off at list_ms. `age`: the answer is then stored for `age`, and served for as
+// rpc_list_run_ms + 2 * `age` or more after it, and the README promises no less than that (LIMITS.list_ms).
+// rpc_list_run_ms: a request can share the answer of a run that began before the write, and a run is cut off
+// there. `age`: the answer is then stored for `age`, and served for as
 // long again while it revalidates. On top of that, stale-if-error: while this entrypoint fails, the last
 // good page is served for up to 60 s past `age`.
 // `age` is 0 while a pool is narrow and 5 s once it is wide (k > 8), where every fan-out is expensive, and
@@ -134,7 +138,7 @@ export class ListEntry extends WorkerEntrypoint {
         ? await (async () => {
             const record = await readPool({ place, pool: parsed.value.pool, now });
             const work = run({ ctx: this.ctx, place, pool: parsed.value.pool, step: M.listStart(parsed.value.q, record.value), touched: [] });
-            return some({ pool: parsed.value.pool, ran: await bounded(work, LIMITS.list_ms), config: record.touched });
+            return some({ pool: parsed.value.pool, ran: await bounded(work, LIMITS.rpc_list_run_ms), config: record.touched });
           })()
         : none;
     return match(ran, {

@@ -52,6 +52,7 @@ A fault is either **dropped** (the call is never sent) or **reply lost** (the ca
 | Issue unreachable | `503`, nothing happened | The same key creates it |
 | Issue's answer lost | `503`, although it happened | The same key returns it; applied once (create, patch, comment) |
 | A shard unreadable | The list is `503`, never partial | The next list is complete |
+| A shard slow to answer a read | The read is sent once more and the list is whole | |
 | Config unreadable | An unknown namespace takes no writes; an unknown account's token is refused | Both work when config returns |
 | Event stream down | Writes are unaffected | |
 | One flag replica failing or stalling | Requests are served; the ruleset comes from the other two | The replica is repaired by the next read behind the cache |
@@ -71,7 +72,7 @@ The state machines themselves are checked separately by the model checker, where
 | **Policy** | While the budget is overspent, reliability work comes before features |
 
 - **A `500` is a bug.** The service is built never to answer one; each is recorded and fixed. To date: 0.
-- **A `503` means a part of the service did not answer within its time bound.** Every internal call has one (5 seconds at most for a write, 10 for a list), so a request never hangs. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
+- **A `503` means a part of the service did not answer within its time bound.** Every internal call has one (see [RPC bounds](#rpc-bounds): 1 second for a read, 2 for a write, 3.5 for a list, and at the very most 3.5, 4.5 and 6 for a whole request), so a request never hangs. Every `503` carries `Retry-After: 1`. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
 
 **Where it stands (2026-12-05):** 99.9675% since launch, 46 bad requests of 141,683 against a budget of 14. The budget is overspent 3.2 times, so the objective is not being met. 34 of the 46 are creates, most from a deliberate overload test; the last 30 minutes of customer traffic had 1 bad request in 10,673.
 
@@ -126,6 +127,7 @@ Every trouble path has a line, so a wrong answer can be traced to its cause:
 | `gate` | what a write believed about its namespace (`gate.namespace`), where that came from (`gate.source`: `memory`, `config`, `stale`, `default`) and how old it was (`gate.age_ms`) |
 | `revocations` | what a request checked its token against: source, age and count |
 | `rpc.unanswered` | a call that failed or outlived its bound: `site`, `outcome` (`timeout` or `error`), `took_ms`, `bound_ms`, and for errors the runtime's `retryable` and `overloaded` flags |
+| `rpc.hedged` | a call that was late and was sent once more: `site`, `after_ms`, `outcome` (which send answered: `first`, `second`, `neither`) |
 | `index.behind`, `index.retry` | an index write was not confirmed; the retry timer fired |
 | `idempotency.replay` | a write was answered as a replay, or refused as a re-used key |
 | `storage.undecodable` | a stored row did not decode: table and count |
@@ -135,14 +137,80 @@ Every trouble path has a line, so a wrong answer can be traced to its cause:
 
 Every span carries the code version that ran it. Storage is documented in [sql.md](sql.md).
 
+## RPC bounds
+
+Every call that leaves a Worker or an object races a timer (`call`, `ask` and `hedged` in [`src/rpc.ts`](../src/rpc.ts)); the bounds are `LIMITS.rpc_*` in [`src/core/pool.ts`](../src/core/pool.ts). Three rules set them:
+
+- **A bound sits near the call's own p99.9 to maximum**, with headroom for an object that has to wake. Each call records `rpc.<site>.ms` and `rpc.<site>.bound_ms` on the span it was made from, and [`bin/bounds.ts`](../bin/bounds.ts) prints one against the other.
+- **Every bound has a named fallback**, so a tighter bound is not more `503`s: a second send, a stale copy, the retry alarm, or as the last resort a `503` with `Retry-After: 1`.
+- **Bounds nest.** A bound a caller waits on is longer than the bounds of the calls made inside it, so the inner call gives up first: the entrypoint behind the cache answers `503` and the cache serves the copy it holds (`stale-if-error`), instead of both giving up at the same instant. A core test pins the order.
+
+Measured in production over the 12 hours to 2026-12-06 15:48 UTC (`node bin/bounds.ts 720`; milliseconds; Workers Observability has no p99.99). In that window no call to an issue, a shard, the config cache or the list entrypoint went unanswered, and no call was sent twice.
+
+| Site | Call | Calls | p99.9 | Max | Was | Now | When the bound is hit |
+|---|---|---|---|---|---|---|---|
+| `entity` (read) | gateway to an issue or namespace object: `GET` of an issue, its comments, a namespace, an audit verdict | 200,892 (`issue.get`) | 68 | 224 | 5,000, second send at 1,500 | 1,000, second send at 100 | Sent once more at 100 ms, first answer wins (`rpc.hedged`, `rpc.entity.hedged`). Neither answers in 1,000: `503` + `Retry-After`. With `hedge_entity_reads` off: one send, 1,000 |
+| `entity` (write) | gateway to an issue or namespace object: create, patch, comment add, edit, remove | 29,692 (`issue.create`) | 376 | 1,455 | 5,000, second send at 1,500 | 2,000, second send at 600 | Sent once more at 600 ms with the same operation id, so the work is done once. Neither answers in 2,000: `503` + `Retry-After`, outcome unknown, and the same `Idempotency-Key` gives the exact answer |
+| `config` | gateway through the cache to `ConfigEntry`: a namespace record or a revocation record, by a request whose isolate holds no copy recent enough | 201,823 | 174 | 636 | 5,000, then 5,000 more for the body | 1,250, body included | The isolate's last copy, up to an hour old (`gate.source: stale`, `revocations.source: stale`). No copy at all: `503` + `Retry-After` (`unavailable`, `revocations_unavailable`), fail closed |
+| `config.source` | `ConfigEntry` (behind the cache) to a namespace object or the account's config object; the gateway's `revoke` and the operator's override calls | 1,894 | 636 | 664 | 5,000 | 1,000 | `ConfigEntry` answers `503 no-store`, and the cache serves the copy it holds for up to an hour (`stale-if-error=3600`). `revoke` and the override calls: `503` + `Retry-After`; both are safe to send again |
+| `config.purge` | gateway to `ConfigEntry.forget`, after an archive, a revocation or a flag change | 59 | 93 | 93 | 5,000 | 500 | The write stands. The change shows when the cached copy runs out, which is the staleness bound already stated for that record; a purge only hurries it. One `config.purge` line says so |
+| `shard.put` | an issue or namespace object to its home shard | 15,207 | 287 | 429 | 2,000 | 1,000 | No request waits for it: a write waits 200 ms (500 on a create) and answers `X-Indexed: false`. Past the bound the retry alarm owns the row: first after about 2 s, then doubling, for an hour (`index.behind`, `index.retry`) |
+| `shard.read` | `ListEntry` to each shard of a list; the audit's reads | 1,012 | 871 | 1,007 | 3,000 | 2,000, second send at 900 | Sent once more at 900 ms (a read changes nothing). Neither answers: the list fails whole, never partial, and the cache serves the last complete page for 60 s (`cache.status: STALE`); with no such page `503 list_unavailable` + `Retry-After` |
+| `list` | gateway through the cache to `ListEntry`; inside it the fan-out has its own cut-off | 635 | 1,073 | 1,073 | 10,000 for both, then 10,000 more for the body | 3,500, body included; fan-out cut off at 3,000 | The fan-out's cut-off passes first: `ListEntry` answers `503 no-store` and the cache serves the last complete page for 60 s. Otherwise `503 list_unavailable` + `Retry-After` |
+| `flags`, `overrides` | gateway through the cache to `ConfigEntry`, for a flag record | 163,964 / 189,373 | 301 / 147 | 519 / 1,000 | 50 waited, 1,000 behind the answer | unchanged | The request goes on with the isolate's copy or the defaults (`flags.source`, `flags.reason`); the read finishes behind the answer |
+| `flags.replica.N`, `flags.store` | `ConfigEntry` or the operator's endpoint to one flag replica | 2,154 each / 23 | 300 / 241 | 300 / 241 | 300 | unchanged | The other two replicas answer; fewer than two on a write: `503` + `Retry-After` |
+| `shard.pool`, `config.ask`, pool record reads | the pool's growth: the config object to each shard, a shard to the config object, and a versioned pool record read | 0 / 0 / not separable | | | 2,000 / 5,000 / 5,000 | 1,000 / 5,000 / 5,000 | Announcements are sent again by the next call to the config object; a writer keeps the record it has; a list that needs the newer record fails whole (as `shard.read`) |
+| `stream.send` | an object or a Worker to a Pipeline, behind the answer | not measured until now | | | 5,000 | 5,000 | Nothing waits on it; the row is dropped and reported (`stream.send`, `rpc.unanswered`) |
+
+`entity` is one site with two bounds. Split by the gateway's `op`: `issue.get` p99 33, p99.9 68, max 224; `issue.create` median 193, p99 305, p99.9 376, max 1,455; `issue.patch` max 292 of 47; `namespace.create` max 414 of 59. A read's bound is not set from the 224 alone: the reads in this window were mostly of objects already awake, and a read of a sleeping object looks like `config.source` (max 664).
+
+Why each number:
+
+- **Entity reads, second send at 100 ms:** just past p99.9 (68), so fewer than 1 read in 1,000 is sent twice. Bound 1,000: room for a sleeping object (664 at `config.source`), and the second send still has 900.
+- **Entity writes, second send at 600 ms:** a create waits up to 500 ms inside the object for its index (`awaited_create_ms`), and that is not lateness. 600 is past that wait and past p99.9 (376). Bound 2,000: the slowest create seen was 1,455, and the second send has 1,400.
+- **`config.source` 1,000, `config` 1,250:** the slowest object read behind the cache was 664. The gateway's bound is longer so that the cache hears the entrypoint's `503` and can answer from its copy.
+- **`shard.put` 1,000:** the slowest was 429. Nothing waits on it, and a bound that is too short only sends a row twice (the shard answers "already have it"), so it has more headroom than a bound a request waits on.
+- **`shard.read` 2,000, second send at 900:** 1,012 calls is too few to know a p99.9, so the bound stays at twice the maximum, and the second send is not made until a read is slower than all but one in a thousand seen. A shard read can also be slow because its query is (a selective filter on a large shard, see [sql.md](sql.md)); a second send does not help that case, and costs one more query per list.
+- **List: fan-out 3,000, gateway 3,500:** the slowest list was 1,073. 3,000 is one worst-case round of shard reads and a short second round.
+
+**Left as they were**, and why:
+
+- **`flags`, `overrides`, `flags.replica.N`, `flags.store`:** the flag read and write protocol is being changed separately, and no request waits more than 50 ms on any of them. One thing in the figures needs that work's attention: about two in three replica reads in the window ran into the 300 ms bound (1,399, 1,384 and 1,371 `rpc.unanswered` timeouts of 2,154 reads each), which is why their median, p99.9 and maximum are all 300.
+- **The pool record's path** (`rpc_pool_ms`, 5,000): reading the record drives unfinished growth, up to two rounds of announcements to every shard, so it is not a plain read; and no pool grew in the window, so there is nothing to set it from. No write waits on it. `shard.pool` takes the shard write bound (1,000): it is the same kind of call as a put.
+- **`stream.send`** (5,000): it was not measured (it did not go through `call`). It does now, so the next run of `bin/bounds.ts` has its figures.
+- **The request body** (`body_ms`, 5,000): how long the service waits for a client to upload. It is the client's time, not an RPC.
+- **The list promise to clients** (10 s, 20 s past 8 shards): it follows from the fan-out's cut-off, which is now 3 s. The promise could be shortened to 3 s and 13 s; that is a product decision and has not been made.
+
+### Worst-case time of a request
+
+The sum of the bounds on its path. A request waits on `config` only when its isolate holds no copy recent enough: once for the token's revocations (no copy under 25 s old) and once for the namespace (never seen, or for a write or a list a copy over 5 s old). A slow upload of the body (up to 5 s) is the client's and comes on top.
+
+| Request | Isolate holds the records | Isolate holds nothing | Before (holding nothing) |
+|---|---|---|---|
+| Read an issue or its comments | 1,000 | 1,250 + 1,250 + 1,000 = 3,500 | 15,000 |
+| Create, patch, comment | 2,000 | 1,250 + 1,250 + 2,000 = 4,500 | 15,000 |
+| List issues | 3,500 | 1,250 + 1,250 + 3,500 = 6,000 | 20,000 |
+| Create or patch a namespace | 2,000 (+ 500 purge on a patch) | 1,250 + 2,000 + 500 = 3,750 | 15,000 |
+| Revoke | 1,000 + 500 | 1,250 + 1,000 + 500 = 2,750 | 15,000 |
+| Audit one page (operator tool) | 2,000 + 2,000 + 1,000 | 12,500 with a pool record read | 26,000 |
+
+Before, each read through the cache could also wait its bound a second time for the response body (5 s per config read, 10 s for a list); the body is now read inside the one bound.
+
 ## Hedged calls to an issue or namespace object
 
-The gateway's call to an issue or namespace object is sent once more if it has not answered in 1.5 s
-(`rpc_hedge_ms`), and the first answer wins. Total time stays inside the 5 s bound. This is safe because every
+The gateway's call to an issue or namespace object is sent once more if it has not answered in time, and the
+first answer wins: a read after 100 ms (`rpc_read_hedge_ms`) inside a 1 s bound, a write after 600 ms
+(`rpc_hedge_ms`) inside a 2 s bound. `ListEntry`'s read of a shard is hedged the same way (900 ms inside 2 s).
+Total time stays inside the bound: the second send gets what is left of it. This is safe because every
 method is idempotent and both sends carry the same operation id (`Call.op`: the `Idempotency-Key`, or one id
-made up once per request). Each hedge is one `rpc.hedged` line: `site`, `after_ms`, `outcome` (`first`,
-`second`, `neither`). A create or comment whose first send did the work and whose second send answered is a
-`200`, not a `201`.
+made up once per request; a create carries its `Idempotency-Key` as `create_token`). Each hedge is one
+`rpc.hedged` line: `site`, `after_ms`, `outcome` (`first`, `second`, `neither`), and the span carries
+`rpc.<site>.hedged` with the same outcome. A create or comment whose first send did the work and whose second
+send answered is a `200`, not a `201`. A write that is only waiting for its index is not late: a replayed
+create waits for the index like the first send, so it does not answer ahead of it.
+
+Until 2026-12-06 the second send was made at 1.5 s inside a 5 s bound, which is what the account below
+describes.
 
 Why it exists: on 2026-12-05 there were 38 `503`s where the gateway waited the full 5 s for an object that
 did not answer. 37 of them came from my own load tools, not from deploys: `bin/paths.ts` sends a deliberate
