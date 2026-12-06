@@ -17,12 +17,13 @@ import { call, limitsOf, placeOf, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import type { Sql } from "../rpc/sqlite.ts";
 import { background, carried, invoked } from "./invocation.ts";
-import { all, hasTable, metered, one } from "./sql.ts";
+import type { Tables } from "./sql.ts";
+import { all, metered, one, tablesOf } from "./sql.ts";
 
 const DDL = [
   // `seq` is SQLite's rowid: assigned max+1 on insert and kept on update, so max(seq) is the number of rows
   // ever inserted. That is the row count, as an estimate (it does not go down when a stray row is removed),
-  // read in O(log n). Nothing else counts rows.
+  // read in O(log n), once per wake. Nothing else counts rows.
   `CREATE TABLE IF NOT EXISTS row (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, display_id TEXT NOT NULL, revision INTEGER NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -33,6 +34,7 @@ const DDL = [
   `CREATE TABLE IF NOT EXISTS label (
     label TEXT NOT NULL, created_at INTEGER NOT NULL, id TEXT NOT NULL,
     PRIMARY KEY (label, created_at, id)) WITHOUT ROWID`,
+  // `version` is a lease, not the current version: a number the version has not reached (core/shard.ts).
   `CREATE TABLE IF NOT EXISTS meta (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     version INTEGER NOT NULL, pool_version INTEGER NOT NULL, writable INTEGER NOT NULL)`,
@@ -104,11 +106,11 @@ export class IndexShard extends DurableObject {
     return invoked({ ctx: this.ctx, object: "IndexShard", method, work, outcome: (reply) => reply.outcome, identity: () => ({}), carry: carried });
   }
 
-  // Whether the schema exists. Asked of SQLite until the answer is yes, then remembered.
-  private made = false;
+  // Whether the schema exists: asked of SQLite once per wake (sql.ts `Tables`), and known from then on, since
+  // only this object's first write makes it.
+  private readonly tables: Tables = tablesOf(this.sql);
   private exists(): boolean {
-    this.made = this.made || hasTable(this.sql, "meta");
-    return this.made;
+    return this.tables.has("meta");
   }
 
   // A shard that was never written answers from its initial state and stores nothing.
@@ -122,7 +124,7 @@ export class IndexShard extends DurableObject {
         const n = getOr(map(names.parseShard(name), (ref) => ref.n), 0);
         const stored = this.exists() ? one({ sql, decoder: metaOf, query: "SELECT * FROM meta", bindings: [] }) : none;
         const s: S.Shard = match(stored, {
-          some: (m) => ({ ...S.initial(n), meta: { version: m.version, pool_version: m.pool_version, writable: m.writable === 1 }, bytes: bytes() }),
+          some: (m) => ({ ...S.woken(n, { version: m.version, pool_version: m.pool_version, writable: m.writable === 1 }), bytes: bytes() }),
           none: () => S.initial(n),
         });
         this.state = some(s);
@@ -135,10 +137,22 @@ export class IndexShard extends DurableObject {
     return this.exists() ? one({ sql: this.sql, decoder: rowOf, query: "SELECT * FROM row WHERE id = ?", bindings: [id] }) : none;
   }
 
-  // Estimated rows: the highest seq. One index seek.
+  // Estimated rows: the highest seq. One index seek when the shard wakes; after that the shard counts the rows
+  // it inserts (`inserted`), which is what the next seek would say.
+  private estimate: Option<number> = none;
   private rows(): number {
     const sql = this.sql;
-    return this.exists() ? getOr(andThen(one({ sql, decoder: estimateOf, query: "SELECT max(seq) AS n FROM row", bindings: [] }), (e) => e.n), 0) : 0;
+    const rows = match(this.estimate, {
+      some: (held) => held,
+      none: () => (this.exists() ? getOr(andThen(one({ sql, decoder: estimateOf, query: "SELECT max(seq) AS n FROM row", bindings: [] }), (e) => e.n), 0) : 0),
+    });
+    this.estimate = some(rows);
+    return rows;
+  }
+  private inserted(): number {
+    const rows = this.rows() + 1;
+    this.estimate = some(rows);
+    return rows;
   }
 
   private counts(): Counts {
@@ -148,16 +162,19 @@ export class IndexShard extends DurableObject {
   private apply(name: string, shard: S.Shard, effects: readonly S.ShardEffect[]): void {
     const sql = this.sql;
     const writes = effects.filter((e) => e.t !== "ask_grow" && e.t !== "ask_seal");
+    const making = writes.length > 0 && !this.exists();
     this.ctx.storage.transactionSync(() => {
-      (writes.length > 0 && !this.exists() ? DDL : []).forEach((ddl) => sql.exec(ddl));
+      (making ? DDL : []).forEach((ddl) => sql.exec(ddl));
       writes.forEach((e) => {
         switch (e.t) {
           case "row_put":
             sql.exec(
-              // An upsert, not a replace: the row keeps its seq when it changes.
+              // An upsert, not a replace: the row keeps its seq when it changes. created_at is not in the SET:
+              // an entity's never changes, and SQLite rewrites an index entry for every indexed column that is
+              // named there, changed or not (measured: a row written for `by_created` on every put).
               `INSERT INTO row (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (id) DO UPDATE SET display_id = excluded.display_id, revision = excluded.revision,
-                 created_at = excluded.created_at, updated_at = excluded.updated_at, state = excluded.state, title = excluded.title,
+                 updated_at = excluded.updated_at, state = excluded.state, title = excluded.title,
                  creator = excluded.creator, assignee = excluded.assignee, comment_count = excluded.comment_count, labels = excluded.labels`,
               ...[e.row.id, e.row.display_id, e.row.revision, e.row.created_at, e.row.updated_at, e.row.state, e.row.title],
               ...[e.row.creator, nullable(e.row.assignee), e.row.comment_count, JSON.stringify(e.row.labels)],
@@ -178,6 +195,7 @@ export class IndexShard extends DurableObject {
         }
       });
     });
+    this.tables.made(making ? ["meta"] : []);
     this.state = some(shard);
     // Growth and sealing are requested from the control plane, never awaited by the write that noticed.
     effects.forEach((e) => (e.t === "ask_grow" || e.t === "ask_seal" ? background({ ctx: this.ctx, work: this.ask(name, e) }) : none));
@@ -212,9 +230,12 @@ export class IndexShard extends DurableObject {
   }
   private putting(i: Readonly<{ shard: string; row: Row }>): PutReply {
     const limits = limitsOf(this.env);
-    const st = S.put({ shard: this.current(i.shard), existing: this.row(i.row.id), row: i.row, env: { now: Date.now() }, limits });
+    const existing = this.row(i.row.id);
+    // Read before the row goes in: a new row is then one more.
+    const before = this.rows();
+    const st = S.put({ shard: this.current(i.shard), existing, row: i.row, env: { now: Date.now() }, limits });
     this.apply(i.shard, st.shard, st.effects);
-    const rows = this.rows();
+    const rows = existing.t === "none" && st.reply.outcome === "ok" ? this.inserted() : before;
     annotate("shard.put", {
       method: "put",
       jurisdiction: placeOf(this.ctx.id).jurisdiction,

@@ -1,7 +1,7 @@
 // Cost telemetry (docs/internals.md "Cost"): what the counted SQL port reports against what Cloudflare says it
 // bills, and what each main operation costs as its wide events say it. The numbers here are the numbers in
 // docs/internals.md: a change to the write path that changes what an operation costs fails this file, on purpose.
-import { runInDurableObject } from "cloudflare:test";
+import { evictAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { expect, test, vi } from "vitest";
 import { anything, int, json, object, record, str } from "../../src/core/decode.ts";
@@ -76,15 +76,17 @@ const ownCost = (line: Line): readonly number[] => ["cost.statements", "cost.row
 // What each operation costs, pinned: an object's own event as [statements, rows read, rows written, alarms set,
 // alarms deleted]. These are the numbers of docs/internals.md "What the main operations cost".
 type Pin = readonly [number, number, number, number, number];
-type Pinned = Readonly<Record<"create" | "patch" | "patch_again" | "patch_put" | "comment" | "comment_again" | "comments_page" | "namespace_create" | "revoke_first" | "revoke", Pin>> & Readonly<{ first_put: readonly Pin[]; list_miss_statements: readonly number[] }>;
+type Pinned = Readonly<Record<"create" | "patch" | "patch_again" | "patch_put" | "woken_put" | "comment" | "comment_again" | "comments_page" | "namespace_create" | "revoke_first" | "revoke", Pin>> & Readonly<{ first_put: readonly Pin[]; list_miss_statements: readonly number[] }>;
 const PINNED: Pinned = {
   create: [4, 4, 4, 1, 1],
   // The put of a new row: into a shard that holds rows already, or into one that makes its tables now.
-  first_put: [[4, 2, 5, 0, 0], [12, 18, 14, 0, 0]],
+  first_put: [[2, 0, 4, 0, 0], [8, 9, 14, 0, 0]],
   patch: [5, 6, 5, 1, 1],
   patch_again: [4, 4, 3, 1, 1],
   // The put of a row the shard holds: a patch's, and a comment's.
-  patch_put: [4, 4, 4, 0, 0],
+  patch_put: [2, 2, 2, 0, 0],
+  // The put of a new row into a shard that has just woken.
+  woken_put: [6, 9, 5, 0, 0],
   comment: [7, 12, 7, 1, 1],
   comment_again: [4, 3, 4, 1, 1],
   comments_page: [2, 10, 0, 0, 0],
@@ -160,6 +162,13 @@ test("each operation's cost is on the gateway's wide event by class, and on each
   const revokedAgain = await measure({ work: () => send(account, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:01.000Z" }), objects: ["AccountConfigDO.revoke"] });
   // (The gateway's `cost.config.*` also counts the config reads that missed the cache, which in vitest is all of them.)
   expect([numberAt(revokedAgain.gateway, "cost.config.rows_written") >= PINNED.revoke[2], revokedAgain.objects.map(ownCost)]).toEqual([true, [PINNED.revoke]]);
+
+  // Every object out of memory: the next put finds its shard asleep. A shard that wakes reads its meta row and
+  // its row estimate, and its first put stores a new version lease (one row more than a put to a shard awake).
+  await evictAllDurableObjects();
+  const woken = await measure({ work: () => send(w.token, "PUT", `${w.namespace}/issues/three`, { title: "Three" }, idem("e")), objects: ["IssueDO.create", "IndexShard.put"] });
+  expect(getOr(option(woken.objects.map(ownCost)[0]), [])).toEqual(PINNED.create);
+  expect([PINNED.woken_put, ...PINNED.first_put.slice(1)]).toContainEqual(getOr(option(woken.objects.map(ownCost)[1]), []));
 
   // The flags: a read is one call to each of three replicas; a write is twelve (three reads, then prepare,
   // accept and store at each). The replicas' cost comes back in the RPC library's facts.

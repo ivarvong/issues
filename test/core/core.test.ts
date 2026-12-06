@@ -3,6 +3,7 @@ import { expect, test } from "vitest";
 import * as M from "../../src/core/merge.ts";
 import * as names from "../../src/core/names.ts";
 import * as E from "../../src/core/entity.ts";
+import * as S from "../../src/core/shard.ts";
 import { getOr, head, map, none, some } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
 import { LIMITS, defaultRecord } from "../../src/core/pool.ts";
@@ -172,6 +173,29 @@ test("index retries are bounded without a counter: waits grow with the change's 
   const wait = (age: number): number => getOr(map(E.retryAt(live(0), age), (at) => at - age - LIMITS.rpc_shard_write_ms), -1);
   expect([0, 500, 4_000, 60_000, LIMITS.retry_horizon_ms].map(wait)).toEqual([1_000, 1_000, 4_000, 60_000, LIMITS.retry_horizon_ms]);
   expect(E.retryAt(live(0), LIMITS.retry_horizon_ms + 1)).toEqual(none);
+});
+
+test("a shard's version is stored as a lease: one meta row per wake, and no version is ever given for two contents", () => {
+  const row = (revision: number): Row => ({ id: "k", display_id: "k", revision, created_at: 1, updated_at: revision, state: "open", title: "t", creator: "u", assignee: none, comment_count: 0, labels: ["kept"] });
+  // What the shell does: apply a put, keep the meta row it was told to store, and wake from that row alone.
+  type Run = Readonly<{ shard: S.Shard; stored: Option<S.Meta>; held: Option<Row>; metas: number; labels: number; versions: readonly number[] }>;
+  const put = (run: Run, revision: number): Run => {
+    const step = S.put({ shard: run.shard, existing: run.held, row: row(revision), env: { now: 0 }, limits: LIMITS });
+    const metas = step.effects.flatMap((effect) => (effect.t === "meta" ? [effect.meta] : []));
+    return { shard: step.shard, stored: getOr(map(head(metas), some), run.stored), held: some(row(revision)), metas: run.metas + metas.length, labels: run.labels + step.effects.filter((effect) => effect.t === "label_add" || effect.t === "label_del").length, versions: [...run.versions, step.shard.meta.version] };
+  };
+  const wake = (run: Run): Run => {
+    const shard = getOr(map(run.stored, (stored) => S.woken(0, stored)), S.initial(0));
+    return { ...run, shard, versions: [...run.versions, shard.meta.version] };
+  };
+  const fresh: Run = { shard: S.initial(0), stored: none, held: none, metas: 0, labels: 0, versions: [] };
+  // Three puts, a wake, a wake with no put, two puts, a wake: each content has its own version, in rising order.
+  const ran = wake([4, 5].reduce(put, wake(wake([1, 2, 3].reduce(put, fresh)))));
+  // The same version twice only where nothing was put in between (the second wake).
+  const lease = S.VERSION_LEASE;
+  expect(ran.versions).toEqual([1, 2, 3, 1 + lease, 1 + lease, 2 + lease, 3 + lease, 2 + 2 * lease]);
+  // One meta row for each wake that put something (2), not one per put (5); the label the row kept was written once.
+  expect([ran.metas, ran.labels]).toEqual([2, 1]);
 });
 
 test("RPC bounds nest: a call made inside another gives up first, and a second send is sent in time to be answered", () => {

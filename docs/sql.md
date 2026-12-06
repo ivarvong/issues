@@ -125,10 +125,10 @@ An issue or namespace object creates its one table in the transaction that creat
 |---|---|---|
 | Cold start | `SELECT * FROM meta` | one row |
 | Put: what is held for this entity? | `SELECT * FROM row WHERE id = ?` | unique index seek |
-| Put | `INSERT INTO row (...) VALUES (...) ON CONFLICT (id) DO UPDATE SET ...` | 1 row and its 3 index entries |
+| Put | `INSERT INTO row (...) VALUES (...) ON CONFLICT (id) DO UPDATE SET ...` | a new row: 1 row and its 3 index entries. A held row: the row and its `by_updated` entry (`created_at` is not in the `SET`, so `by_created` is not rewritten) |
 | Put: labels | `INSERT OR REPLACE INTO label ...`, `DELETE FROM label WHERE label = ? AND created_at = ? AND id = ?` | 1 row per label the row gained or lost; a label it keeps is not touched |
-| Put | `INSERT OR REPLACE INTO meta ...` | 1 row |
-| Estimated rows | `SELECT max(seq) AS n FROM row` | rowid seek |
+| First put after a wake, then every 1,024th put; a put that seals; `setPool` | `INSERT OR REPLACE INTO meta ...` | 1 row. `version` is stored as a lease the version has not reached, not on every put (`src/core/shard.ts`) |
+| Estimated rows | `SELECT max(seq) AS n FROM row` | rowid seek, once per wake: after that the shard counts its own inserts |
 | List | `SELECT row.* FROM row [WHERE ...] ORDER BY <created_at or updated_at> <dir>, row.id ASC LIMIT ?` | walks `by_created` or `by_updated` in order and stops at the limit; the cursor is an index range bound |
 | List by label, in creation order | `SELECT row.* FROM label CROSS JOIN row ON row.id = label.id WHERE label.label = ? ... ORDER BY label.created_at <dir>, label.id ASC LIMIT ?` | walks the label's own rows only |
 | List by label, in update order | the list query with `EXISTS (SELECT 1 FROM label WHERE ...)` | walks `by_updated`, one label seek per row |
