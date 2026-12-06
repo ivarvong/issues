@@ -18,7 +18,7 @@ import { annotate } from "../telemetry.ts";
 import type { Sql } from "../rpc/sqlite.ts";
 import { background, carried, invoked } from "./invocation.ts";
 import type { Tables } from "./sql.ts";
-import { all, metered, one, tablesOf } from "./sql.ts";
+import { all, one, stored, tablesOf } from "./sql.ts";
 
 const DDL = [
   // `seq` is SQLite's rowid: assigned max+1 on insert and kept on update, so max(seq) is the number of rows
@@ -99,8 +99,8 @@ const topQuery = (q: ShardQ): Readonly<{ text: string; bindings: readonly SqlSto
 
 export class IndexShard extends DurableObject {
   private state: Option<S.Shard> = none;
-  // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
-  private readonly sql: Sql = metered(this.ctx.storage.sql).sql;
+  // Every statement of this object runs through this port, which brings its storage up to date first and counts it (sql.ts `stored`).
+  private readonly sql: Sql = stored(this.ctx.storage).sql;
   // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).
   private served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R }>): Promise<R> {
     return invoked({ ctx: this.ctx, object: "IndexShard", method, work, outcome: (reply) => reply.outcome, identity: () => ({}), carry: carried });
@@ -122,8 +122,8 @@ export class IndexShard extends DurableObject {
       some: (s) => ({ ...s, bytes: bytes() }),
       none: () => {
         const n = getOr(map(names.parseShard(name), (ref) => ref.n), 0);
-        const stored = this.exists() ? one({ sql, decoder: metaOf, query: "SELECT * FROM meta", bindings: [] }) : none;
-        const s: S.Shard = match(stored, {
+        const kept = this.exists() ? one({ sql, decoder: metaOf, query: "SELECT * FROM meta", bindings: [] }) : none;
+        const s: S.Shard = match(kept, {
           some: (m) => ({ ...S.woken(n, { version: m.version, pool_version: m.pool_version, writable: m.writable === 1 }), bytes: bytes() }),
           none: () => S.initial(n),
         });

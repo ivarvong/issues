@@ -7,6 +7,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { touchedOf } from "../core/cost.ts";
 import { anything, array, bool, canonical, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
+import { START, decodeWalk, encodeWalk } from "../core/export.ts";
 import * as C from "../core/faults.ts";
 import * as F from "../core/flags.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
@@ -32,6 +33,7 @@ import { annotate, armedHere, costAttrs, mark, noted, scoped, summed, touchCount
 import type { Admitted, FlagRecords, Principal } from "./auth.ts";
 import { arrive, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
+import { exportPage } from "./export.ts";
 import type { LoadedRuleset } from "./config.ts";
 import { FLAGS_TAG, followPool, forget, heldFaults, loadRuleset, locateNamespace, namespaceTag, noteNamespace, noteOverrides, noteRevocations, noteRuleset, overridesTag, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
 import type { Write } from "./flags.ts";
@@ -665,6 +667,34 @@ const list = async ({ call: c, pool, kind, default_state, of }: Readonly<{ call:
           })();
 };
 
+// ---- export ------------------------------------------------------------------------------------------
+// Everything the account owns, a page at a time (entry/export.ts walks it; README "Export"). Pages are the
+// same `{ items }` with `Link: rel="next"` as every list, so a client pages it with the code it has. The walk
+// reads the objects themselves and is never cached. A page may hold fewer items than `per_page`, or none: the
+// export is over when a page carries no Link.
+const exportQuery = params({
+  per_page: optional(intText, "must be a whole number from 1 to 100", (n) => n >= 1 && n <= 100),
+  after: optional(str, "must be the cursor from the Link header of the page before", (a) => a.length <= 1024 && decodeWalk(a).t === "some"),
+});
+const exportAccount = async (c: Call): Promise<Answer> => {
+  const q = exportQuery(c.url.searchParams);
+  return q.t === "err"
+    ? invalid(q.error)
+    : (async (): Promise<Answer> => {
+        const { page, ended } = await exportPage({ ctx: c.ctx, account: c.account, home: c.home, walk: getOr(andThen(q.value.after, decodeWalk), START), per_page: getOr(q.value.per_page, 100), now: Date.now() });
+        // What the page held and why it ended: on the request's wide event, beside what it touched and cost.
+        const attrs: Attrs = { "export.items": page.items.length, "export.bytes": page.bytes, "export.namespaces": page.namespaces, "export.issues": page.issues, "export.comments": page.comments, "export.skipped": page.skipped, "export.segments": page.segments, "export.ended": ended, "export.phase": page.walk.t };
+        const next = new URL(c.url);
+        next.searchParams.set("after", encodeWalk(page.walk));
+        const unread = refuse({ status: 503, code: "export_unavailable", message: "this page of the export could not be read: send the same request again", touched: page.touched });
+        // A read that was not answered ends the page where it stands. With nothing gathered that is a 503;
+        // with something, the page is given and its cursor points at what was not read.
+        return ended === "unanswered" && page.items.length === 0
+          ? { ...unread, attrs: { ...unread.attrs, ...attrs } }
+          : { status: 200, body: some(`{"items":[${page.items.join(",")}]}`), headers: { "content-type": "application/json", ...(page.walk.t === "done" ? {} : { link: `<${next.toString()}>; rel="next"` }) }, outcome: "ok", touched: page.touched, attrs };
+      })();
+};
+
 // ---- namespaces --------------------------------------------------------------------------------------
 
 const namespaceCreateSpec = fields({
@@ -817,6 +847,8 @@ const serve = async (c: Call, r: Exclude<Known, OperatorRoute | Readonly<{ t: "t
   switch (r.t) {
     case "token_revoke":
       return revokeToken(c);
+    case "account_export":
+      return exportAccount(c);
     case "namespace_list":
       return list({ call: c, pool: names.namespacePool(c.account), kind: "namespaces", default_state: "all", of: none });
     case "namespace_create":
@@ -969,6 +1001,7 @@ const flagsUsed = (r: Known): readonly F.FlagName[] => {
     case "faults_get":
     case "faults_put":
     case "faults_kill":
+    case "account_export":
     case "namespace_list":
     case "namespace_create":
     case "namespace_get":
@@ -1213,6 +1246,8 @@ const operate = async ({ ctx, request, route: r, now, sent }: Readonly<{ ctx: Ct
 // idempotent as it is, so it takes no Idempotency-Key either.
 const refusedHeaders = (r: Known): readonly string[] => {
   switch (r.t) {
+    case "account_export":
+      return ["If-Match", "If-None-Match", "Idempotency-Key"];
     case "namespace_list":
     case "namespace_get":
     case "namespace_audit":

@@ -1,6 +1,8 @@
 # Storage: every table and every query
 
-Every Durable Object uses its own SQLite database. This file lists every `CREATE` statement and every query, with how each query is answered. The schema and the naming epoch (`src/core/names.ts`) move together: `bin/schema.ts` refuses a ship where one changed and the other did not.
+Every Durable Object uses its own SQLite database. This file lists every `CREATE` statement and every query, with how each query is answered.
+
+Stored data survives every deploy. The naming epoch (`src/core/names.ts`) is frozen at 9, a table keeps the shape it first shipped with unless a migration step adds a column to it, and every object applies the steps it lacks when it wakes, before its first statement: see [migrations.md](migrations.md). `bin/schema.ts` refuses a deploy that breaks any of this, against `schema.lock`. No step has shipped: every table below is as it was first shipped.
 
 Query plans were checked with `EXPLAIN QUERY PLAN` on SQLite 3.51 against 200,000 rows.
 
@@ -103,6 +105,7 @@ An issue or namespace object creates its one table in the transaction that creat
 
 | When | Query | How it is answered |
 |---|---|---|
+| Cold start, every class, once steps exist | `PRAGMA table_info(<table>)`, once per table the migration steps name; then the statements of each pending step, in one transaction | reads no rows; today there are no steps and nothing runs ([migrations.md](migrations.md)) |
 | Cold start | `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?` | is there an entity at all (and later, once per table: is there a patch log, are there comments) |
 | Cold start (issue) | `SELECT * FROM issue`, and `SELECT body FROM body` when the row holds no body | one row each |
 | Cold start (namespace) | `SELECT * FROM namespace` | one row |

@@ -5,7 +5,9 @@ import type { Row } from "../core/types.ts";
 
 export const iso = (ms: number): string => new Date(ms).toISOString();
 
-export const issueJson = (l: Live): unknown =>
+type Json = Readonly<Record<string, unknown>>;
+
+export const issueJson = (l: Live): Json =>
   l.data.t === "issue"
     ? {
         key: l.identity.display,
@@ -23,7 +25,7 @@ export const issueJson = (l: Live): unknown =>
       }
     : namespaceJson(l);
 
-export const namespaceJson = (l: Live): unknown => ({
+export const namespaceJson = (l: Live): Json => ({
   name: l.identity.display,
   state: l.data.t === "namespace" && l.data.archived ? "archived" : "active",
   // Where this namespace's issues live. null: not set.
@@ -59,12 +61,18 @@ export const namespaceRowJson = (r: Row): unknown => ({
   revision: r.revision,
 });
 
-export const commentJson = (c: Comment): unknown => ({
+export const commentJson = (c: Comment): Json => ({
   seq: c.seq,
   author: c.author,
   body: c.body,
   created_at: iso(c.created_at),
   updated_at: iso(c.updated_at),
 });
+
+// One item of an account export (README "Export"): the thing in its public shape, and which kind of thing it
+// is. A comment also says which issue it is on, as the issue's own item names it.
+export const exportedNamespace = (l: Live): Json => ({ kind: "namespace", ...namespaceJson(l) });
+export const exportedIssue = (l: Live): Json => ({ kind: "issue", ...issueJson(l) });
+export const exportedComment = ({ namespace, key, comment }: Readonly<{ namespace: string; key: string; comment: Comment }>): Json => ({ kind: "comment", namespace, key, ...commentJson(comment) });
 
 export const errorJson = (code: string, message: string): unknown => ({ error: { code, message } });

@@ -32,8 +32,10 @@ export const namespace = (raw: string): Option<Namespace> => andThen(when(addres
 export const key = (raw: string): Option<Key> => andThen(when(addressable(raw), () => raw), (name) => fold<"key">(name, MAX_KEY));
 
 // Durable Object names: pure functions of the token's account and the URL's names.
-// EPOCH is part of every name. Pre-release, a change to stored shapes bumps it and starts an empty world
-// instead of migrating; the old objects stay where they were, unreachable.
+// EPOCH is part of every name, and it is FROZEN at 9: a customer's issues live under these names, and another
+// value is an empty world with every one of them out of reach. Until 2026-12-06 a change to stored shapes
+// bumped it; since then stored shapes change in place (src/do/migrations.ts, docs/migrations.md), and
+// bin/schema.ts (run by bin/ship.sh) refuses a deploy in which this line says anything else.
 const EPOCH = "9";
 export const issueName = (a: Account, n: Namespace, k: Key): string => `issue:${EPOCH}/${a}/${n}/${k}`;
 export const namespaceName = (a: Account, n: Namespace): string => `namespace:${EPOCH}/${a}/${n}`;
@@ -41,6 +43,17 @@ export const accountName = (a: Account): string => `account:${EPOCH}/${a}`;
 export const issuePool = (a: Account, n: Namespace): string => `idx:${EPOCH}/${a}/${n}`;
 export const namespacePool = (a: Account): string => `idx:${EPOCH}/${a}`;
 export const shardName = (pool: string, n: number): string => `${pool}#${n}`;
+// From an object's name back to what it names: a shard's row is filed under its entity's object name, so a
+// walk over a shard (the export) reads names here. none: not a namespace of this account, or not an issue of
+// this account and namespace.
+export const namespaceIn = ({ account: a, name }: Readonly<{ account: Account; name: string }>): Option<Namespace> => {
+  const prefix = `namespace:${EPOCH}/${a}/`;
+  return andThen(when(name.startsWith(prefix), () => name.slice(prefix.length)), namespace);
+};
+export const keyIn = ({ account: a, namespace: n, name }: Readonly<{ account: Account; namespace: Namespace; name: string }>): Option<Key> => {
+  const prefix = `issue:${EPOCH}/${a}/${n}/`;
+  return andThen(when(name.startsWith(prefix), () => name.slice(prefix.length)), key);
+};
 
 // `idx:{account}/{namespace}#{n}` -> pool and shard number. Names cannot contain '#', so the last '#' is the separator.
 export type ShardRef = Readonly<{ pool: string; n: number }>;

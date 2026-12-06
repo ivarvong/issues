@@ -113,6 +113,15 @@ export const LIMITS = {
   // comment that would pass it, and always holds at least one comment. Without it a page of 100 comments of
   // 65,536 four-byte characters is 26 MB.
   comment_page_bytes: 1024 * 1024,
+  // An export page (entry/export.ts, README "Export"). It ends before the item that would take its items' JSON
+  // past export_page_bytes (one item larger than that is a page of its own: the largest is about 786 KiB).
+  // No read is begun after export_page_ms, and every read's bound is cut to what is left of export_ms, so a
+  // page is answered within export_ms of its walk starting, with whatever it has by then. Issues are read
+  // export_batch at a time: that many issue bodies and one page of comments are held at once, no more.
+  export_page_bytes: 1024 * 1024,
+  export_page_ms: 2_000,
+  export_ms: 4_000,
+  export_batch: 10,
 } as const;
 export type Limits = Readonly<Record<keyof typeof LIMITS, number>>;
 
