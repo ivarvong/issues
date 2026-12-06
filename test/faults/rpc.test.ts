@@ -25,12 +25,16 @@ const logged = (): (() => readonly string[]) => {
 // Roomy: the suites run side by side, and an object's first call can take a while.
 const QUICK = policy({ total_ms: 5_000, attempt_ms: 500, attempts: 2, backoff: { base_ms: 5, max_ms: 20, jitter: "full" }, hedge: none, runtime_retries: 0 });
 const replica = addressOf({ namespace: exports.FlagReplicaDO, place: ANYWHERE, name: "flags-rpc-test" });
+// A first call to a sleeping object can take over a second on a busy machine: each test's objects are woken
+// under this bound first, so the tight bounds below measure the library and not the wake.
+const PATIENT = policy({ total_ms: 10_000, attempt_ms: 5_000, attempts: 2, backoff: { base_ms: 5, max_ms: 20, jitter: "full" }, hedge: none, runtime_retries: 0 });
 
 test("a message kind the object does not know, or fields it cannot read, is answered `unsupported`, and the caller's fallback runs; so is an object with no wire method at all", async () => {
   // The caller is one deploy ahead: its protocol has a kind (`census`) and a field (`store.note`) the object lacks.
   type Next = F.ReplicaMessage | Readonly<{ t: "census" }>;
   const NEXT: Protocol<Next, F.ReplicaReply> = { ...F.REPLICA_PROTOCOL, idempotency: { ...F.REPLICA_PROTOCOL.idempotency, census: "natural" }, fields: { ...F.REPLICA_PROTOCOL.fields, census: {} } };
   const lines = logged();
+  await send({ protocol: F.REPLICA_PROTOCOL, address: replica, site: "flags.replica.0", message: { t: "read" }, policy: PATIENT, operation_id: none });
   const asked = await send({ protocol: NEXT, address: replica, site: "flags.replica.0", message: { t: "census" }, policy: QUICK, operation_id: none });
   // the named fallback: what this caller does when the object is older than it is
   const fallback = asked.t === "unsupported" ? await send({ protocol: NEXT, address: replica, site: "flags.replica.0", message: { t: "read" }, policy: QUICK, operation_id: none }) : asked;
@@ -40,6 +44,7 @@ test("a message kind the object does not know, or fields it cannot read, is answ
   expect(await send({ protocol: OTHER, address: replica, site: "flags.replica.0", message: { t: "prepare", version: 1, ballot: 1 }, policy: QUICK, operation_id: none })).toMatchObject({ t: "unsupported", reason: "undecodable_message" });
   // an object from before the library: AccountConfigDO has no `rpc` method yet
   const old = addressOf({ namespace: exports.AccountConfigDO as unknown as Namespace, place: ANYWHERE, name: "rpc-test-old" });
+  await send({ protocol: F.REPLICA_PROTOCOL, address: old, site: "flags.replica.0", message: { t: "read" }, policy: PATIENT, operation_id: none });
   expect(await send({ protocol: F.REPLICA_PROTOCOL, address: old, site: "flags.replica.0", message: { t: "read" }, policy: QUICK, operation_id: none })).toMatchObject({ t: "unsupported", reason: "no_method", attempts: 1 });
   // both sides say so, with both build ids
   const said = (span: string, has: string): boolean => lines().some((l) => l.includes(`"span":"${span}"`) && l.includes(has) && l.includes('"caller_build"') && l.includes('"server_build"'));
