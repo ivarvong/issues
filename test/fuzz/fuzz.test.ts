@@ -231,7 +231,7 @@ const ENDPOINTS: readonly Endpoint[] = [
 // ---- the world the shots land in -----------------------------------------------------------------------
 
 type Tokens = Readonly<{ full: string; reader: string; writer: string; issue: string; admin: string; minter: string; expired: string; other: string; placed: string; signed: readonly string[] }>;
-type World = Readonly<{ tokens: Tokens; issue_cursor: string; namespace_cursor: string; read_token: string }>;
+type World = Readonly<{ tokens: Tokens; issue_cursor: string; namespace_cursor: string }>;
 
 // ---- bodies --------------------------------------------------------------------------------------------
 
@@ -507,11 +507,9 @@ const ETAGS: readonly string[] = [
   "99999999999999999999999999", "9007199254740993", '"9007199254740991"', "١", "１", '"abc"', "null", "W/W/\"1\"", 'w/"1"', '"1" ', "\t\"1\"", '"00000000.00000000"', '"deadbeef.deadbeef"', "é", "😀", '"1"\u0000',
 ];
 const IDEMPOTENCY: readonly string[] = ["", " ", "k".repeat(127), "😀".repeat(32), "a".repeat(128), "a".repeat(129), "a".repeat(100_000), "ключ", "キー", "😀", "caf\u00e9", "a b", "a\tb", "seed-one", "seed-comment", "k,k", "__proto__", "constructor", "null", "%00", "a\u0000b", "'; DROP TABLE op;--", "0", "😀".repeat(64)];
-const READ_TOKENS: readonly string[] = ["", "0", "a".repeat(64), "a".repeat(65), "A".repeat(32), "g".repeat(32), "zz", "deadbeef", " deadbeef", "dead beef", "a".repeat(100_000), "é", "null", "0x10", "..", "%00"];
 
 const extrasFor = ({ rng, index, world, endpoint }: Readonly<{ rng: Rng; index: number; world: World; endpoint: Endpoint }>): readonly Auth[] => {
   const idempotency = endpoint.idempotency === "required" ? 0.93 : endpoint.idempotency === "optional" ? 0.5 : 0.03;
-  const lists = endpoint.query === "issue_list" || endpoint.query === "namespace_list";
   const patch = endpoint.name === "issue_patch" || endpoint.name === "namespace_patch";
   const maybe = (p: number, make: (r: Rng) => Auth): readonly Auth[] => (chance(rng, p) ? [make(rng)] : []);
   return [
@@ -524,7 +522,6 @@ const extrasFor = ({ rng, index, world, endpoint }: Readonly<{ rng: Rng; index: 
     ),
     ...maybe(patch ? 0.45 : 0.03, (r) => ((value) => ({ note: `If-Match ${quote(value).slice(0, 24)} (${value.length} chars)`, headers: [["if-match", value]] }))(pick(r, ETAGS))),
     ...maybe(endpoint.method === "GET" ? 0.25 : 0.03, (r) => ((value) => ({ note: `If-None-Match ${quote(value).slice(0, 24)} (${value.length} chars)`, headers: [["if-none-match", value]] }))(pick(r, ETAGS))),
-    ...maybe(lists ? 0.35 : 0.02, (r) => ((value) => ({ note: `X-Read-Token ${quote(value).slice(0, 24)} (${value.length} chars)`, headers: [["x-read-token", value]] }))(pick(r, [world.read_token, world.read_token, ...READ_TOKENS]))),
     ...maybe(0.07, (r) => ((value) => ({ note: `Content-Length: ${value}`, headers: [["content-length", value]] }))(pick(r, ["0", "1", "5", "-1", "abc", "99999999999", "16777216", "16777217", "1e3", "", "0, 0", "+0", "0x0", " 0"]))),
     ...maybe(0.08, (r) => ((value) => ({ note: `Content-Type: ${value}`, headers: [["content-type", value]] }))(pick(r, ["text/plain", "application/x-www-form-urlencoded", "application/json; charset=utf-16", "application/json;charset=latin1", "multipart/form-data; boundary=x", "", "a".repeat(10_000), "application/merge-patch+json", "*/*"]))),
     ...maybe(0.04, (r) => ((pair) => ({ note: `${pair[0]}: ${pair[1].slice(0, 24)}`, headers: [pair] }))(pick<HeaderPair>(r, [["content-encoding", "gzip"], ["content-encoding", "br"], ["transfer-encoding", "chunked"], ["x-http-method-override", "DELETE"], ["x-touched", "[]"], ["x-indexed", "true"], ["cf-connecting-ip", "::1"], ["x-forwarded-for", "a".repeat(10_000)], ["accept", "text/html"], ["accept-encoding", "gzip"], ["range", "bytes=0-1"], ["expect", "100-continue"], ["upgrade", "websocket"], ["cookie", `token=${world.tokens.full}`], ["host", "evil.example"], ["cf-worker", "x"], ["x-fuzz", "a\u0000b"], ["x-fuzz", "line\r\nx-injected: 1"]]))),
@@ -564,13 +561,11 @@ const calmShot = (world: World, index: number, rng: Rng): Shot => {
   const keyed = endpoint.idempotency === "required" || (endpoint.idempotency === "optional" && chance(rng, 0.6));
   const key = weighted<string>(rng, [[65, () => `shot-${index}`], [25, (r) => pick(r, ["seed-one", "seed-comment", "replay-1", "replay-2", "replay-3"])], [10, (r) => pick(r, ["k".repeat(128), "a b", "0", "'; DROP TABLE op;--", "%00", "__proto__"])]]);
   const patch = endpoint.name === "issue_patch" || endpoint.name === "namespace_patch";
-  const lists = endpoint.query === "issue_list" || endpoint.query === "namespace_list";
   const headers: readonly HeaderPair[] = [
     ["authorization", `Bearer ${token}`],
     ...(keyed ? [["idempotency-key", key] as const] : []),
     ...(patch && chance(rng, 0.35) ? [["if-match", pick(rng, ['"1"', '"2"', 'W/"3"', "4", "*", '"0"', '"9007199254740991"', LOOT_ETAG, LOOT_ETAG])] as const] : []),
     ...(endpoint.method === "GET" && chance(rng, 0.25) ? [["if-none-match", pick(rng, ['"1"', 'W/"1"', "*", '"2"', '"deadbeef.deadbeef"', LOOT_ETAG, LOOT_ETAG, LOOT_ETAG])] as const] : []),
-    ...(lists && chance(rng, 0.4) ? [["x-read-token", pick(rng, [world.read_token, "a".repeat(64), "0"])] as const] : []),
   ];
   return {
     index,
@@ -837,10 +832,9 @@ const prepare = async (): Promise<World> => {
   );
   expect(placed, "minting for a placed account").not.toBe("");
   await seedAccount(placed);
-  const first_write = await send(full, "PATCH", "/v1/namespaces/fz/issues/two", { assignee: "alex" }, idem("seed-two-assigned"));
-  const read_token = header(first_write, "x-read-token");
-  const issue_page = await get(full, "/v1/namespaces/fz/issues?per_page=1", { "x-read-token": read_token });
-  const namespace_page = await get(full, "/v1/namespaces?per_page=1", { "x-read-token": read_token });
+  await send(full, "PATCH", "/v1/namespaces/fz/issues/two", { assignee: "alex" }, idem("seed-two-assigned"));
+  const issue_page = await get(full, "/v1/namespaces/fz/issues?per_page=1");
+  const namespace_page = await get(full, "/v1/namespaces?per_page=1");
   const cursors = [cursorIn(header(issue_page, "link")), cursorIn(header(namespace_page, "link"))];
   expect(cursors.every((c) => c.includes(".")), "a real cursor for each list").toBe(true);
   const tokens: Tokens = {
@@ -877,7 +871,7 @@ const prepare = async (): Promise<World> => {
     ),
   };
   expect(Object.values(tokens).flat().every((t) => t !== ""), "every token minted").toBe(true);
-  return { tokens, issue_cursor: getOr(option(cursors[0]), ""), namespace_cursor: getOr(option(cursors[1]), ""), read_token };
+  return { tokens, issue_cursor: getOr(option(cursors[0]), ""), namespace_cursor: getOr(option(cursors[1]), "") };
 };
 
 // The fuzz archives namespaces. `fz` is put back so that later shots still reach its issues; `fz-arch` is
@@ -1026,7 +1020,7 @@ test("after the fuzz, everything stored reads back", async () => {
   const from = ear.lines.length;
   const keysOf = object({ items: array(object({ key: str })) });
   const pages = async (path: string, seen: readonly string[], left: number): Promise<readonly string[]> => {
-    const page = await get(token, path, { "x-read-token": world.read_token });
+    const page = await get(token, path);
     expect(page.status, `GET ${path}`).toBe(200);
     const listed = [...seen, ...getOr(map(andThen(page.body, keysOf), (b) => b.items.map((i) => i.key)), [])];
     const next = getOr(andThen(option(/<([^>]+)>/.exec(header(page, "link"))), (m) => map(option(m[1]), (link) => link.replace(ORIGIN, ""))), "");

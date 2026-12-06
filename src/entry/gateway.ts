@@ -5,7 +5,7 @@
 // the one IssueDO by name. Nothing here calls NamespaceDO or AccountConfigDO on an issue path.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, canonical, hexOf, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
+import { array, bool, canonical, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
 import { cursorOf } from "../core/query.ts";
@@ -122,7 +122,6 @@ const failed = (o: Outcome, touched: Touched, noun: Noun): Answer => jsonOk({ st
 const unavailable = (touched: Touched): Answer => refuse({ status: 503, code: "unavailable", message: "the object did not answer in time", touched });
 
 const header = (c: Call, name: string): Option<string> => option(c.request.headers.get(name));
-const randomHex = (bytes: number): string => hexOf(crypto.getRandomValues(new Uint8Array(bytes)));
 const quoted = (revision: number): string => `"${revision}"`;
 // The edge may weaken an ETag (W/"1") when it compresses a response. Validators compare weakly.
 const strong = (etag: string): string => etag.replace(/^W\//, "");
@@ -130,10 +129,6 @@ const sameTag = (c: Call, etag: string): boolean => {
   const sent = getOr(header(c, "if-none-match"), "").trim();
   return etag !== "" && (sent === "*" || strong(sent) === strong(etag));
 };
-
-// Every write returns a random 128-bit read token: sent on the next list, it gives that list its own
-// cache key and its own fan-out (read-your-writes).
-const readToken = (): Headers_ => ({ "x-read-token": randomHex(16) });
 
 // ---- placement ---------------------------------------------------------------------------------------
 
@@ -176,7 +171,7 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
             : jsonOk({
                 status: r.created ? shown.created_status : 200,
                 body: live.data.t === "issue" ? issueJson(live) : namespaceJson(live),
-                headers: { etag, ...(shown.write === "write" ? { "x-indexed": String(r.indexed), ...readToken() } : {}) },
+                headers: { etag, ...(shown.write === "write" ? { "x-indexed": String(r.indexed) } : {}) },
                 outcome: "ok",
                 touched,
                 attrs,
@@ -196,7 +191,7 @@ const showComment = ({ answer, status, touched, listed }: Readonly<{ answer: Opt
             match(r.comment, {
               some: (comment) => jsonOk({ status, body: commentJson(comment), headers, outcome: "ok", touched: [...touched, ...r.touched], attrs: { indexed: r.indexed } }),
               none: (): Answer => ({ status: 204, body: none, headers, outcome: "ok", touched: [...touched, ...r.touched], attrs: { indexed: r.indexed } }),
-            }))({ ...(listed ? { "x-indexed": String(r.indexed) } : {}), ...readToken() })
+            }))(listed ? { "x-indexed": String(r.indexed) } : {})
         : failed(r.outcome, [...touched, ...r.touched], "comment"),
   });
 
@@ -514,39 +509,35 @@ const listComments = async (c: Call, namespace: Namespace, key: Key): Promise<An
 type Listing = Readonly<{ path: string; filter: string; page: string }>;
 const listing = async ({ call: c, pool, kind, default_state, max_age }: Readonly<{ call: Call; pool: string; kind: "issues" | "namespaces"; default_state: string; max_age: number }>): Promise<Result<Listing, Refusal>> => {
   const q = listQuery(kind, c.url.searchParams);
-  const sent = header(c, "x-read-token");
-  const token = andThen(sent, (t) => (/^[0-9a-f]{1,64}$/.test(t) ? some(t) : none));
   return q.t === "err"
     ? q
-    : sent.t === "some" && token.t === "none"
-      ? err({ reason: "X-Read-Token malformed", message: "the X-Read-Token header must be the value a write returned in X-Read-Token" })
-      : (async (): Promise<Result<Listing, Refusal>> => {
-          const v = q.value;
-          const state = getOr(v.state, default_state);
-          const order = getOr(v.sort, "created");
-          const dir = getOr(v.direction, "desc");
-          const since = map(v.since, (t) => String(Date.parse(t)));
-          const asked: readonly (readonly [string, Option<string>])[] = [
-            ["pool", some(pool)],
-            ["sort", some(order)],
-            ["direction", some(dir)],
-            ["state", state === "all" ? none : some(state)],
-            ["labels", v.labels],
-            ["assignee", v.assignee],
-            ["creator", v.creator],
-            ["since", since],
-          ];
-          const filter = (await sha256Hex(named(asked))).slice(0, 8);
-          // A cursor is `<filter>.<position>`: refused when it came from another query.
-          const cursor = map(v.after, (a) => a.split("."));
-          const position = andThen(cursor, (p) => (p.length === 2 && p[0] === filter ? option(p[1]) : none));
-          const per_page = String(getOr(v.per_page, 30));
-          const paged: typeof asked = [...asked, ["per_page", some(per_page)], ["after", position]];
-          const page = (await sha256Hex(named(paged))).slice(0, 8);
-          return v.after.t === "some" && getOr(map(position, (x) => decodeCursor(x).t === "none"), true)
-            ? err({ reason: "cursor from another query", message: "`after` must be the cursor from the Link header of this same query" })
-            : ok({ path: `/list?${named([...paged, ["read", token], ["max_age", some(String(max_age))], ["jurisdiction", some(c.where.jurisdiction)], ["location_hint", some(c.where.location_hint)]])}`, filter, page });
-        })();
+    : (async (): Promise<Result<Listing, Refusal>> => {
+        const v = q.value;
+        const state = getOr(v.state, default_state);
+        const order = getOr(v.sort, "created");
+        const dir = getOr(v.direction, "desc");
+        const since = map(v.since, (t) => String(Date.parse(t)));
+        const asked: readonly (readonly [string, Option<string>])[] = [
+          ["pool", some(pool)],
+          ["sort", some(order)],
+          ["direction", some(dir)],
+          ["state", state === "all" ? none : some(state)],
+          ["labels", v.labels],
+          ["assignee", v.assignee],
+          ["creator", v.creator],
+          ["since", since],
+        ];
+        const filter = (await sha256Hex(named(asked))).slice(0, 8);
+        // A cursor is `<filter>.<position>`: refused when it came from another query.
+        const cursor = map(v.after, (a) => a.split("."));
+        const position = andThen(cursor, (p) => (p.length === 2 && p[0] === filter ? option(p[1]) : none));
+        const per_page = String(getOr(v.per_page, 30));
+        const paged: typeof asked = [...asked, ["per_page", some(per_page)], ["after", position]];
+        const page = (await sha256Hex(named(paged))).slice(0, 8);
+        return v.after.t === "some" && getOr(map(position, (x) => decodeCursor(x).t === "none"), true)
+          ? err({ reason: "cursor from another query", message: "`after` must be the cursor from the Link header of this same query" })
+          : ok({ path: `/list?${named([...paged, ["max_age", some(String(max_age))], ["jurisdiction", some(c.where.jurisdiction)], ["location_hint", some(c.where.location_hint)]])}`, filter, page });
+      })();
 };
 
 const CACHED = ["HIT", "STALE", "UPDATING"];
@@ -560,7 +551,7 @@ const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "namespa
 //     which is a fan-out to every shard. Stretching the lifetime sheds that load exactly when it hurts;
 //   - the two mistakes are not equal: too long costs staleness inside a stated bound, too short adds load
 //     to a system that is already failing;
-//   - a client that needs its own write still gets it: a list sent with X-Read-Token has its own cache entry.
+//   - a client that needs its own write still gets it: a GET of the issue is never served from this cache.
 // Lists of namespaces have no namespace record to read and ask for 0.
 const list = async ({ call: c, pool, kind, default_state, of }: Readonly<{ call: Call; pool: string; kind: "issues" | "namespaces"; default_state: string; of: Option<Namespace> }>): Promise<Answer> => {
   const view = of.t === "some" ? some(await readNamespace({ ctx: c.ctx, place: c.home, account: c.account, namespace: of.value, now: c.now })) : none;

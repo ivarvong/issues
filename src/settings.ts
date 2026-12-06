@@ -5,8 +5,10 @@
 // stale-while-revalidate: past max-age the cache still answers at once and refreshes behind the answer, so
 // no reader waits for the object. stale-if-error: when the object cannot be read, the last answer stands.
 // MEMO_MS: how long an isolate trusts its own copy before it asks the cache again. 0 asks every time.
-// The staleness a customer is promised (README) is MEMO_MS + max-age + stale-while-revalidate: the defaults
-// keep it at 10 seconds.
+// The staleness a customer is promised (README) for a namespace's state and for revocations is
+// MEMO_MS + max-age + stale-while-revalidate: the defaults keep it at 10 seconds. For a list it is
+// LIMITS.list_ms + max-age + stale-while-revalidate of CACHE_LIST (see `cacheControl` in entry/list.ts): the
+// default keeps it at 10 seconds too. Change a default and the README's figure changes with it.
 import { env as bindings } from "cloudflare:workers";
 import { getOr, none, option, some } from "./core/option.ts";
 import type { Option } from "./core/option.ts";

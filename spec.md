@@ -67,7 +67,6 @@ The design is a virtual-actor system of record per entity, with asynchronously m
 | Two-choice placement | Power of two choices | Send a new row to the less loaded of two random shards |
 | Pool record | Membership view with an epoch | Versioned list of a pool's listable and writable shards |
 | Re-homing | Lazy shard migration | Moving one issue's row to another shard |
-| Read token | Session token | Gives a writer read-your-writes on their next list |
 | Collapsing | Request coalescing | Concurrent cache misses share one execution |
 | Control plane | Control plane, static stability | `AccountConfigDO`, read through a long-lived cache with defaults |
 | Touch ledger | Per-operation fan-out budget | The table of which objects each operation may touch |
@@ -459,7 +458,6 @@ There is no `DELETE` for issues or namespaces.
 | `Idempotency-Key` | request | Required on every create. Stored as the create token |
 | `If-Match` | request | Optional on `PATCH`. The quoted revision the client last saw |
 | `If-None-Match` | request | Optional on `GET`. Returns `304` when unchanged |
-| `X-Read-Token` | both | Returned by every write. Send it on the next list for a private fan-out |
 | `ETag` | response | The quoted revision of an issue, or the version hash of a list |
 | `X-Indexed` | response | `false` when a write committed but no shard acknowledged its row |
 | `Link` | response | `rel="next"` with the next cursor, when more rows exist |
@@ -595,8 +593,8 @@ Base64url of `[sort value, id]` for the last row returned. Shards continue stric
 
 | Response | `Cache-Control` | Stated bound |
 | --- | --- | --- |
-| List, `k <= 8` | `max-age=0, stale-if-error=60` | At most one fan-out behind |
-| List, `k > 8` | `max-age=5, stale-while-revalidate=5, stale-if-error=60` | At most 10 seconds behind |
+| List, `k <= 8` | `max-age=0, stale-if-error=60` | At most one fan-out behind: 10 seconds (`list_ms`) |
+| List, `k > 8` | `max-age=5, stale-while-revalidate=5, stale-if-error=60` | At most 20 seconds behind: 10 to compute, 10 in the cache |
 | Pool record, current | `max-age=3600, stale-while-revalidate=86400, stale-if-error=604800` | Corrected by version echo |
 | Pool record, by version | `max-age=31536000, immutable` | Never changes |
 | Namespace record | `max-age=60, stale-while-revalidate=300, stale-if-error=3600` | About 60 seconds |
@@ -606,14 +604,19 @@ Base64url of `[sort value, id]` for the last row returned. Shards continue stric
 - A list's `ETag` is a hash of every shard's `version` plus the pool version. On a conditional request, `ListEntry` calls `summary` on each shard and returns `304` when the hash matches.
 - List responses carry `Cache-Tag` of the pool name. Config responses carry a tag of their own key.
 
-### Read token
+### List freshness
 
-Every write returns a random 128-bit `X-Read-Token`. When a list request sends one, the gateway puts it in the last path segment, which gives the request its own cache key and its own fan-out. Without one, the segment is `-`.
+There is no read token. A write answers `X-Indexed`, and the bound a client is given follows from the list cache policy alone:
+
+- Pools of 8 shards or fewer: `max-age=0, stale-if-error=60`. No list is answered from a stored copy. A request that arrives while the same path is being computed shares that answer (measured: REVALIDATED), and `ListEntry` is cut off at `list_ms` (10 seconds). So a write that answered `X-Indexed: true` is in every list sent 10 seconds or more after the write's response.
+- Wider pools: `max-age=5, stale-while-revalidate=5, stale-if-error=60`. 10 seconds to compute plus 10 in the cache: 20 seconds.
+- A namespace whose state cannot be read: `max-age=60, stale-while-revalidate=60, stale-if-error=60`.
+- `stale-if-error` counts from the end of `max-age`: while `ListEntry` fails, the last good page is served for 60 seconds more. The outer bound in any combination is 10 + 60 + 60 = 130 seconds.
 
 ### Guarantees to test
 
 - A single-entity read returns the latest committed revision.
-- A list with a read token, started after an awaited write returned with `indexed` true, includes that revision.
+- A list sent 10 seconds or more after an awaited write returned with `indexed` true includes that revision (20 seconds on a pool of more than 8 shards).
 - A list on a pool of 8 or fewer shards never returns data older than the fan-out before the most recent one.
 - No list returns a row for an entity that does not exist.
 
@@ -760,7 +763,7 @@ Save these in the Query Builder. The first five must return zero rows.
 
 ### Canary and audit
 
-- **Canary:** a cron-triggered Worker that, each minute, in a dedicated namespace, creates an issue, lists with the read token, patches, lists again, comments, and asserts each stated guarantee. It records pass or fail as a span attribute.
+- **Canary:** a cron-triggered Worker that, each minute, in a dedicated namespace, creates an issue, lists until the list has it (at most 10 seconds), patches, lists again the same way, comments, and asserts each stated guarantee. It records pass or fail as a span attribute.
 - **Audit:** an admin-only call that walks one pool's shards and checks every row's revision against its entity. It is off the ledger because it is on demand.
 
 ## Code layout and conventions

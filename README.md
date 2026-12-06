@@ -115,22 +115,35 @@ A create of an issue or a namespace takes no `If-Match`: there is nothing yet to
 
 A header that an endpoint does not use is refused, not ignored. `If-Match` is taken only by the `PATCH` of an issue or a namespace: on any other write it is a `400` ("this endpoint takes no If-Match header"). `If-None-Match` is taken by a `GET` and by a create: on any other write it is a `400`. Comments have no revision and no `ETag`, so a comment add, edit or remove cannot be conditional: an edit is always last write wins.
 
-### Seeing your own write: `X-Indexed` and `X-Read-Token`
+### Seeing your own write: `X-Indexed`
 
-A list is built from an index that each issue updates right after it commits. A write tells you where that stands:
+A `GET` of an issue or a namespace always returns the latest committed write. A list is built from an index that each issue updates right after it commits, and a write tells you where that stands:
 
 | Response header | Meaning |
 |---|---|
 | `X-Indexed: true` | The index had this write before the response was sent |
 | `X-Indexed: false` | The write is committed and a `GET` returns it, but it is not in lists yet |
-| `X-Read-Token` | Send it back as an `X-Read-Token` request header on your next list: that list is computed fresh, never served from cache |
 
-**If `X-Indexed` was `true` and you send the read token, the list includes that write.**
+**A write that answered `X-Indexed: true` is in every list request sent 10 seconds or more after that write's response.** Once a namespace's index has more than 8 shards, the figure is 20 seconds.
 
-- `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item: its response carries `X-Read-Token` and no `X-Indexed`.
+In practice the next list nearly always has it. Where the 10 seconds come from:
+
+- While the index has 8 shards or fewer, no list is answered from a stored copy: every list request reads the index. The one exception is a request that arrives while an identical list (same query, same page) is already being computed: it shares that answer, and that answer may have read the index just before your write. Computing a list normally takes about 30 ms, and it is cut off at 10 seconds, so a list request sent 10 seconds after your write cannot share an answer that began before it.
+- Past 8 shards a computed list is also reused for 5 seconds, and for up to 5 more while a fresh one is computed behind it: 10 seconds to compute plus 10 of reuse.
+- So to list what you just wrote: list, and if the write is not there, list again, until 10 seconds (or 20) have passed since the write answered. To read one issue you just wrote, `GET` it: that is never stale.
+
+When the service is failing, the bound is longer and a list can be older than that:
+
+- If part of the index does not answer, a list is answered from the last complete copy for up to 60 seconds instead of failing: such a list can be 70 seconds behind (75 past 8 shards). After that it is a `503 list_unavailable`.
+- If the service cannot read a namespace's state, it reuses that namespace's lists for 60 seconds, and for up to 60 more while a fresh one is computed or while the index does not answer: such a list can be 130 seconds behind.
+- 130 seconds is the most in any combination. The response does not say that it was answered from a copy.
+
+Details:
+
+- `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item, and carries no `X-Indexed`.
 - Issue and comment writes apply to the namespace's issue list. Namespace writes apply to `GET /v1/namespaces`.
-- `X-Indexed: false` means the index did not confirm in time: about 500 ms for a create, 200 ms for any other write. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 3 seconds, then at doubling intervals for up to an hour. You do not need to do anything.
-- The read token is a freshness hint, not a credential. It grants nothing.
+- `X-Indexed: false` means the index did not confirm in time: about 500 ms for a create, 200 ms for any other write. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 3 seconds, then at doubling intervals for up to an hour. You do not need to do anything, and the 10 seconds then count from when the index has the write, which no header reports.
+- `X-Read-Token` is gone. Responses do not carry it, and a request that sends it is treated as if it had not.
 
 ## Issues
 
@@ -144,7 +157,6 @@ Idempotency-Key: k1
 201
 ETag: "1"
 X-Indexed: true
-X-Read-Token: <32 hex>
 {"key":"Fix-Login","namespace":"docs","title":"Fix login","body":"It is broken.","state":"open",
  "labels":["bug","p1"],"assignee":"sam","creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","comment_count":0,
  "created_at":"2026-12-05T19:07:36.770Z","updated_at":"2026-12-05T19:07:36.770Z","revision":1}
@@ -186,7 +198,6 @@ Idempotency-Key: p1
 200
 ETag: "2"
 X-Indexed: true
-X-Read-Token: <32 hex>
 {"key":"Fix-Login","namespace":"docs","title":"Fix login","body":"It is broken.","state":"closed",
  "labels":["bug","p1"],"assignee":null,"creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","comment_count":0,
  "created_at":"2026-12-05T19:07:36.770Z","updated_at":"2026-12-05T19:07:37.391Z","revision":2}
@@ -209,7 +220,6 @@ Idempotency-Key: c1
 
 201
 X-Indexed: true
-X-Read-Token: <32 hex>
 {"seq":1,"author":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","body":"hello",
  "created_at":"2026-12-05T19:07:39.256Z","updated_at":"2026-12-05T19:07:39.256Z"}
 ```
@@ -232,7 +242,6 @@ X-Read-Token: <32 hex>
 
 ```
 GET /v1/namespaces/docs/issues?state=all&per_page=2
-X-Read-Token: <32 hex>
 
 200
 ETag: "9459f170.f622fb00"
@@ -285,7 +294,6 @@ Idempotency-Key: namespace-1
 201
 ETag: "1"
 X-Indexed: true
-X-Read-Token: <32 hex>
 {"name":"Docs","state":"active","jurisdiction":null,"location_hint":null,
  "creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
  "created_at":"2026-12-05T19:07:36.473Z","updated_at":"2026-12-05T19:07:36.473Z","revision":1}
@@ -299,9 +307,9 @@ X-Read-Token: <32 hex>
 |---|---|---|
 | `archived` | `true` or `false` | Archived: issue creates, patches and all comment writes answer `409 archived`. Reads and lists keep working |
 
-- **List freshness is the service's business, not a setting.** While a namespace's index has 8 shards or fewer, every list is revalidated against the index. Past that, a list can be up to 5 seconds old, and up to 10 while a fresh copy is being fetched. A list sent with `X-Read-Token` is always computed fresh.
+- **List freshness is the service's business, not a setting.** A write that answered `X-Indexed: true` is in every list sent 10 seconds or more after it (20 seconds once the index has more than 8 shards), and nearly always in the next one. See [Seeing your own write](#seeing-your-own-write-x-indexed).
 - An archive or un-archive applies everywhere within about 10 seconds. Until then a write may be refused on one request and accepted on the next. A new namespace is usable at once from the connection that created it, and within about 5 seconds everywhere.
-- If the service cannot read a namespace's state, it serves that namespace's lists from cache for up to 60 seconds (up to 120 while a fresh copy is being fetched) until it can.
+- If the service cannot read a namespace's state, it reuses that namespace's lists for up to 60 seconds (up to 120 while a fresh one is computed) until it can.
 
 `GET /v1/namespaces` lists them:
 
@@ -477,7 +485,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 - **One fresh UUID per logical write** as `Idempotency-Key`, on every write, re-sent on every retry of that write.
 - **`409 conflict` on create means it already exists.** Read it and carry on. It is not a failure of your run.
 - **To change an issue based on what it says:** `GET`, then `PATCH` with `If-Match` set to its `ETag`. On `412`, start again from the `GET`.
-- **Before listing what you just wrote,** send the last write's `X-Read-Token`. If any write answered `X-Indexed: false`, `GET` that issue once first.
+- **To list what you just wrote,** list, and if the write is missing list again, until 10 seconds have passed since the write answered (20 once the index has more than 8 shards). It is nearly always in the first list. To check one write, `GET` the issue: that is always current. If a write answered `X-Indexed: false`, `GET` that issue once first: any request to an issue makes it send its index entry again.
 - **Read the `message` of a `400`.** It names what to fix, and lists the names the endpoint accepts.
 - **The `message` of a `404` says what is missing:** "no such namespace" when the namespace does not exist, "no such issue in this namespace" when it does and the issue does not.
 - **Size of a namespace:** `per_page=0`. Exact counts: page through.

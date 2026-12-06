@@ -83,19 +83,19 @@ test("comments: add, edit, list, remove", async () => {
   expect((await send(w.token, "PATCH", `${at}/comments/9`, { body: "none" })).status).toBe(404);
 });
 
-test("a list carrying the write's X-Read-Token includes that write", async () => {
+test("a list after a write includes that write, and no response carries X-Read-Token", async () => {
   const w = await world("api-list");
   const keys = ["a", "b", "c"];
   const writes = await Promise.all(keys.map((k) => send(w.token, "PUT", `${w.namespace}/issues/${k}`, { title: k }, idem(k))));
   expect(writes.map((x) => x.status)).toEqual([201, 201, 201]);
   const closed = await send(w.token, "PATCH", `${w.namespace}/issues/c`, { state: "closed" });
-  const read_token = header(closed, "x-read-token");
-  expect(read_token).toMatch(/^[0-9a-f]+$/);
+  expect([header(closed, "x-indexed"), closed.headers.has("x-read-token"), ...writes.map((x) => x.headers.has("x-read-token"))]).toEqual(["true", false, false, false, false]);
   const rows = object({ items: array(object({ key: str, state: str, revision: int })) });
-  const all = await get(w.token, `${w.namespace}/issues?state=all&sort=created&direction=asc`, { "x-read-token": read_token });
+  const all = await get(w.token, `${w.namespace}/issues?state=all&sort=created&direction=asc`);
   expect(all.status).toBe(200);
   expect(map(read(all, rows), (b) => b.items.map((i) => `${i.key}:${i.state}@${i.revision}`).toSorted())).toEqual(some(["a:open@1", "b:open@1", "c:closed@2"]));
-  const open = await get(w.token, `${w.namespace}/issues`, { "x-read-token": read_token });
+  // The header is no longer part of the API: sent anyway, it is ignored like any header the list does not use.
+  const open = await get(w.token, `${w.namespace}/issues`, { "x-read-token": "not even hex" });
   expect(map(read(open, rows), (b) => b.items.map((i) => i.key).toSorted())).toEqual(some(["a", "b"]));
   expect((await get(w.token, `${w.namespace}/issues?per_page=101`)).status).toBe(400);
 });
@@ -186,18 +186,18 @@ test("equal list ETags mean equal bodies; a cursor belongs to its query", async 
   await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "one" }, idem("1"));
   await send(w.token, "PUT", `${w.namespace}/issues/two`, { title: "two" }, idem("2"));
   const closed = await send(w.token, "PATCH", `${w.namespace}/issues/two`, { state: "closed" });
-  const fresh = { "x-read-token": header(closed, "x-read-token") };
-  const all = await get(w.token, `${w.namespace}/issues?state=all`, fresh);
-  const open = await get(w.token, `${w.namespace}/issues?state=open`, fresh);
+  expect(closed.status).toBe(200);
+  const all = await get(w.token, `${w.namespace}/issues?state=all`);
+  const open = await get(w.token, `${w.namespace}/issues?state=open`);
   expect([keysOf(all).length, keysOf(open).length]).toEqual([2, 1]);
   expect(header(all, "etag")).not.toBe(header(open, "etag"));
-  expect((await get(w.token, `${w.namespace}/issues?state=open`, { ...fresh, "if-none-match": header(all, "etag") })).status).toBe(200);
-  expect((await get(w.token, `${w.namespace}/issues?state=all`, { ...fresh, "if-none-match": header(all, "etag") })).status).toBe(304);
-  const page = await get(w.token, `${w.namespace}/issues?state=all&per_page=1`, fresh);
+  expect((await get(w.token, `${w.namespace}/issues?state=open`, { "if-none-match": header(all, "etag") })).status).toBe(200);
+  expect((await get(w.token, `${w.namespace}/issues?state=all`, { "if-none-match": header(all, "etag") })).status).toBe(304);
+  const page = await get(w.token, `${w.namespace}/issues?state=all&per_page=1`);
   const next = new URL(getOr(map(some(header(page, "link")), (l) => l.slice(1, l.indexOf(">"))), ""));
-  expect((await get(w.token, `${next.pathname}${next.search}`, fresh)).status).toBe(200);
+  expect((await get(w.token, `${next.pathname}${next.search}`)).status).toBe(200);
   next.searchParams.set("state", "closed");
-  expect((await get(w.token, `${next.pathname}${next.search}`, fresh)).status).toBe(400);
+  expect((await get(w.token, `${next.pathname}${next.search}`)).status).toBe(400);
   expect((await get(w.token, "/v1/namespaces/api-etag-missing/issues")).status).toBe(404);
 });
 
@@ -303,7 +303,7 @@ test("a body-only edit shows in lists: revision, updated_at and since", async ()
   await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
   const edited = await send(w.token, "PATCH", `${w.namespace}/issues/a`, { body: "new" }, idem("p"));
   const item = object({ items: array(object({ revision: int, updated_at: str })) });
-  const row = getOr(map(read(await get(w.token, `${w.namespace}/issues`, { "x-read-token": header(edited, "x-read-token") }), item), (b) => b.items), []);
+  const row = getOr(map(read(await get(w.token, `${w.namespace}/issues`), item), (b) => b.items), []);
   expect(row.map((r) => r.revision)).toEqual([2]);
   expect(JSON.stringify(edited.body).includes(getOr(map(some(row), (r) => r.map((x) => x.updated_at).join("")), "-"))).toBe(true);
 });
@@ -486,8 +486,8 @@ test("a filter value of a single dash is a value, not 'unset'", async () => {
   const w = await world("dash");
   await send(w.token, "PUT", `${w.namespace}/issues/plain`, { title: "Plain" }, idem("a"));
   await send(w.token, "PUT", `${w.namespace}/issues/dashed`, { title: "Dashed", labels: ["-"] }, idem("b"));
-  const put = await send(w.token, "PATCH", `${w.namespace}/issues/dashed`, { state: "open" });
-  expect(keysOf(await get(w.token, `${w.namespace}/issues?labels=-`, { "x-read-token": header(put, "x-read-token") }))).toEqual(["dashed"]);
+  await send(w.token, "PATCH", `${w.namespace}/issues/dashed`, { state: "open" });
+  expect(keysOf(await get(w.token, `${w.namespace}/issues?labels=-`))).toEqual(["dashed"]);
 });
 
 test("round-4 contract gaps: upper-case revoke, a near-future mark, the create key on a patch, If-Match on a namespace create, non-text parameters", async () => {
