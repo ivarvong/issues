@@ -141,13 +141,13 @@ test("hedge_entity_reads off for an account: a slow read of its issue is sent on
   }));
   const written = await send(TEST_MAGIC_TOKEN, "PUT", "/v1/accounts/flag-faults-unhedged/flags", { flags: { hedge_entity_reads: { account: false } } }, { "if-match": '"0"' });
   expect(written.status).toBe(200);
-  // every call to an issue object answers after 1.7 s: later than the hedge (1.5 s), well inside the bound (5 s)
+  // every call to an issue object answers after 300 ms: later than a read's hedge (100 ms), well inside its bound (1 s)
   const sent = { entity: 0 };
   const slow = (): void => {
     sent.entity = 0;
     vi.spyOn(door, "pass").mockImplementation((at, work) => {
       sent.entity += at === "entity" ? 1 : 0;
-      return at === "entity" ? settle(1_700).then(work) : pass(at, work);
+      return at === "entity" ? settle(300).then(work) : pass(at, work);
     });
   };
   const lines = logged();

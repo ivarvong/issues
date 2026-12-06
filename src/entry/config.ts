@@ -41,11 +41,13 @@ const reply = ({ status, body, cache, tag, touched }: Readonly<{ status: number;
 const unavailable = (): Response => new Response("{}", { status: 503, headers: { "cache-control": "no-store" } });
 
 type Ctx = ExecutionContext;
-const config = (ctx: Ctx, place: Place, account: names.Account) => stubOf({ namespace: ctx.exports.AccountConfigDO, place, name: names.accountName(account), bound_ms: P.LIMITS.rpc_config_ms });
+const config = (ctx: Ctx, place: Place, account: names.Account) => stubOf({ namespace: ctx.exports.AccountConfigDO, place, name: names.accountName(account), bound_ms: P.LIMITS.rpc_config_source_ms });
+// Reading the pool record drives unfinished growth, so it has its own bound (LIMITS.rpc_pool_ms).
+const poolConfig = (ctx: Ctx, place: Place, account: names.Account) => stubOf({ namespace: ctx.exports.AccountConfigDO, place, name: names.accountName(account), bound_ms: P.LIMITS.rpc_pool_ms });
 
 const servePool = async ({ ctx, place, pool, version }: Readonly<{ ctx: Ctx; place: Place; pool: string; version: Option<number> }>): Promise<Response> => {
   const account = names.poolAccount(pool);
-  const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getPool({ pool }), P.LIMITS.rpc_config_ms) : none;
+  const answer = account.t === "some" ? await call("config.source", () => poolConfig(ctx, place, account.value).getPool({ pool }), P.LIMITS.rpc_pool_ms) : none;
   return match(answer, {
     none: unavailable,
     some: (a) =>
@@ -61,7 +63,7 @@ const serveNamespace = async ({ ctx, place, account, namespace }: Readonly<{ ctx
   const name = andThen(account, (a) => map(namespace, (n) => names.namespaceName(a, n)));
   const answer =
     name.t === "some"
-      ? await call("config.source", () => stubOf({ namespace: ctx.exports.NamespaceDO, place, name: name.value, bound_ms: P.LIMITS.rpc_entity_ms }).get(), P.LIMITS.rpc_entity_ms)
+      ? await call("config.source", () => stubOf({ namespace: ctx.exports.NamespaceDO, place, name: name.value, bound_ms: P.LIMITS.rpc_config_source_ms }).get(), P.LIMITS.rpc_config_source_ms)
       : none;
   const tag = getOr(map(name, tagOf), "");
   return match(answer, {
@@ -74,7 +76,7 @@ const serveNamespace = async ({ ctx, place, account, namespace }: Readonly<{ ctx
 };
 
 const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Account>): Promise<Response> => {
-  const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getRevocations(), P.LIMITS.rpc_config_ms) : none;
+  const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getRevocations(), P.LIMITS.rpc_config_source_ms) : none;
   return match(answer, {
     none: unavailable,
     some: (a) => reply({ status: 200, body: { revoked_before: a.revoked_before, revoked: a.revoked }, cache: cachePolicy("CACHE_REVOCATIONS"), tag: revocationsTag(getOr<string>(account, "")), touched: a.touched }),
@@ -104,7 +106,7 @@ const serveFlags = async (ctx: Ctx): Promise<Response> => {
 
 // One account's flag overrides, from its config object, like its revocations.
 const serveOverrides = async (ctx: Ctx, place: Place, account: Option<names.Account>): Promise<Response> => {
-  const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getFlagOverrides(), P.LIMITS.rpc_config_ms) : none;
+  const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getFlagOverrides(), P.LIMITS.rpc_config_source_ms) : none;
   return match(answer, {
     none: unavailable,
     some: (a) => reply({ status: 200, body: F.overridesJson(a.overrides), cache: cachePolicy("CACHE_OVERRIDES"), tag: overridesTag(getOr<string>(account, "")), touched: a.touched }),
@@ -132,7 +134,7 @@ export const FLAGS_TAG = "flags";
 export const overridesTag = (account: string): string => `overrides:${account}`;
 export const forget = async (ctx: Ctx, tag: string): Promise<void> => {
   const started = Date.now();
-  const purged = await call("config.purge", () => ctx.exports.ConfigEntry.forget({ tags: [tag] }), P.LIMITS.rpc_config_ms);
+  const purged = await call("config.purge", () => ctx.exports.ConfigEntry.forget({ tags: [tag] }), P.LIMITS.rpc_purge_ms);
   annotate("config.purge", {
     "purge.kind": getOr(option(tag.split(":")[0]), ""),
     "purge.mode": forgetMode(),
@@ -151,7 +153,7 @@ export class ConfigEntry extends WorkerEntrypoint {
       none: () => Promise.resolve({ success: false, errors: "no_cache" }),
       some: (held) => (forgetMode() === "invalidate" ? held.invalidate(asked) : held.purge(asked)).then((result) => ({ success: result.success, errors: result.errors.map((e) => String(e.code)).join(",") })),
     });
-    return getOr(await bounded(purging, P.LIMITS.rpc_config_ms), { success: false, errors: "timeout" });
+    return getOr(await bounded(purging, P.LIMITS.rpc_purge_ms), { success: false, errors: "timeout" });
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -220,15 +222,14 @@ const urlOf = (asked: Asked, place: Place): string =>
 // have their own (they are read on every request, and a request does not wait long for them).
 type Reading<T> = Readonly<{ ctx: Ctx; place: Place; asked: Asked; decoder: Decoder<T>; site: Site; bound_ms: number }>;
 const readAt = async <T>({ ctx, place, asked, decoder, site, bound_ms }: Reading<T>): Promise<Option<Fetched<T>>> => {
-  const res = await cachedFetch({ site, read: asked.read, place, work: () => ctx.exports.ConfigEntry.fetch(new Request(urlOf(asked, place))), bound_ms });
-  const text = res.t === "some" ? await bounded(res.value.text(), bound_ms) : none;
-  return res.t === "some" && text.t === "some" && res.value.status !== 503
+  const got = await cachedFetch({ site, read: asked.read, place, work: () => ctx.exports.ConfigEntry.fetch(new Request(urlOf(asked, place))), bound_ms });
+  return got.t === "some" && got.value.response.status !== 503
     ? some({
-        status: res.value.status,
-        value: andThen(json(text.value), decoder),
-        touched: CACHED.includes(getOr(option(res.value.headers.get("cf-cache-status")), ""))
+        status: got.value.response.status,
+        value: andThen(json(got.value.text), decoder),
+        touched: CACHED.includes(getOr(option(got.value.response.headers.get("cf-cache-status")), ""))
           ? []
-          : getOr(andThen(andThen(option(res.value.headers.get("x-touched")), json), touchOf), []),
+          : getOr(andThen(andThen(option(got.value.response.headers.get("x-touched")), json), touchOf), []),
       })
     : none;
 };
@@ -281,7 +282,7 @@ export const readPool = ({ place, pool, now }: Readonly<{ place: Place; pool: st
 };
 
 export const readPoolVersion = async ({ ctx, place, pool, version, now }: Versioned): Promise<Option<Read<P.PoolRecord>>> => {
-  const fetched = await read({ ctx, place, asked: { read: "pool", pool, version }, decoder: poolRecordOf });
+  const fetched = await readAt({ ctx, place, asked: { read: "pool", pool, version }, decoder: poolRecordOf, site: "config", bound_ms: P.LIMITS.rpc_pool_ms });
   const value = andThen(fetched, (f) => f.value);
   map(newest(value, map(pools.get(inPlace(place, pool), now), (h) => h.value)), (record) => pools.set(inPlace(place, pool), record, now));
   return map(value, (record) => ({ value: record, touched: getOr(map(fetched, (f) => f.touched), []), source: "config", age_ms: 0 }));

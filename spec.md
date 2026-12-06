@@ -603,8 +603,8 @@ Base64url of `[sort value, id]` for the last row returned. Shards continue stric
 
 | Response | `Cache-Control` | Stated bound |
 | --- | --- | --- |
-| List, `k <= 8` | `max-age=0, stale-if-error=60` | At most one fan-out behind: 10 seconds (`list_ms`) |
-| List, `k > 8` | `max-age=5, stale-while-revalidate=5, stale-if-error=60` | At most 20 seconds behind: 10 to compute, 10 in the cache |
+| List, `k <= 8` | `max-age=0, stale-if-error=60` | At most one fan-out behind: a fan-out is cut off at 3 seconds (`rpc_list_run_ms`); clients are promised 10 (`list_ms`) |
+| List, `k > 8` | `max-age=5, stale-while-revalidate=5, stale-if-error=60` | At most 13 seconds behind: 3 to compute, 10 in the cache; clients are promised 20 |
 | Pool record, current | `max-age=3600, stale-while-revalidate=86400, stale-if-error=604800` | Corrected by version echo |
 | Pool record, by version | `max-age=31536000, immutable` | Never changes |
 | Namespace record | `max-age=2, stale-while-revalidate=3, stale-if-error=3600` | About 30 seconds with the 25-second isolate copy; up to 2 hours while the record cannot be read |
@@ -619,10 +619,10 @@ Base64url of `[sort value, id]` for the last row returned. Shards continue stric
 
 There is no read token. A write answers `X-Indexed`, and the bound a client is given follows from the list cache policy alone:
 
-- Pools of 8 shards or fewer: `max-age=0, stale-if-error=60`. No list is answered from a stored copy. A request that arrives while the same path is being computed shares that answer (measured: REVALIDATED), and `ListEntry` is cut off at `list_ms` (10 seconds). So a write that answered `X-Indexed: true` is in every list sent 10 seconds or more after the write's response.
-- Wider pools: `max-age=5, stale-while-revalidate=5, stale-if-error=60`. 10 seconds to compute plus 10 in the cache: 20 seconds.
+- Pools of 8 shards or fewer: `max-age=0, stale-if-error=60`. No list is answered from a stored copy. A request that arrives while the same path is being computed shares that answer (measured: REVALIDATED), and `ListEntry` is cut off at `rpc_list_run_ms` (3 seconds). So a write that answered `X-Indexed: true` is in every list sent 3 seconds or more after the write's response; clients are promised 10 seconds (`list_ms`), which must never be less than the cut-off.
+- Wider pools: `max-age=5, stale-while-revalidate=5, stale-if-error=60`. 3 seconds to compute plus 10 in the cache: 13 seconds, promised as 20.
 - A namespace whose state cannot be read: `max-age=60, stale-while-revalidate=60, stale-if-error=60`.
-- `stale-if-error` counts from the end of `max-age`: while `ListEntry` fails, the last good page is served for 60 seconds more. The outer bound in any combination is 10 + 60 + 60 = 130 seconds.
+- `stale-if-error` counts from the end of `max-age`: while `ListEntry` fails, the last good page is served for 60 seconds more. The outer bound in any combination is 3 + 60 + 60 = 123 seconds, promised as 130.
 
 ### Guarantees to test
 
@@ -658,9 +658,11 @@ For each call that may send a row, the gateway picks two distinct writable shard
 | Row cap | 1,000,000 rows or 2 GB | At the cap, the shard seals itself |
 | Growth threshold | 80% of the row cap | The shard requests growth before it seals |
 | Cache switch | `k > 8` | List responses move from `max-age=0` to `max-age=5` |
-| Awaited put | 200 ms | Time a write waits for its row to be acknowledged |
+| Awaited put | 200 ms (500 ms on a create) | Time a write waits for its row to be acknowledged |
 
 All five are constants in `core/pool.ts`.
+
+Every RPC also has a time bound there (`rpc_*`), set near the call's measured p99.9 to maximum, with a named fallback for when it is hit: a second send, a stale copy, the retry alarm, or a `503` with `Retry-After`. A bound a caller waits on is longer than the bounds of the calls made inside it. The table of sites, measurements, bounds and fallbacks, and the worst-case time of each kind of request (3.5 s for a read, 4.5 s for a write, 6 s for a list), is in [docs/internals.md](docs/internals.md#rpc-bounds).
 
 ### Growth
 
@@ -762,6 +764,7 @@ Use Workers Observability only. Tracing is automatic for RPC calls into Durable 
 - **`ListEntry` root span:** `pool.k`, `shards.read`, `rows.fetched`, `rows.returned`, `refills`, `pool.refetched`.
 - **Each Durable Object method:** `method`, `outcome`, and for entities `revision` and `indexed_revision`.
 - **Each `put` and `remove`:** `id` and `revision`, so shard spans can be matched to an entity when they are not in the same trace.
+- **Every RPC, on the span it was made from:** `rpc.<site>.ms` and `rpc.<site>.bound_ms` (how long the call took and the bound it ran under), and `rpc.<site>.hedged` (`first`, `second` or `neither`: which send answered) when it was sent a second time. A call that was not answered is one `rpc.unanswered` line; a second send is one `rpc.hedged` line.
 
 ### Transition log
 

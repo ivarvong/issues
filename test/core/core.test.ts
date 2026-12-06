@@ -6,6 +6,7 @@ import * as E from "../../src/core/entity.ts";
 import { getOr, head, map, none, some } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
 import { LIMITS, defaultRecord } from "../../src/core/pool.ts";
+import type { Limits } from "../../src/core/pool.ts";
 import { selectTop } from "../../src/core/query.ts";
 import type { Cursor, Dir, Order } from "../../src/core/query.ts";
 import * as T from "../../src/core/token.ts";
@@ -161,6 +162,18 @@ test("index retries are bounded without a counter: waits grow with the change's 
   const wait = (age: number): number => getOr(map(E.retryAt(live(0), age), (at) => at - age - LIMITS.rpc_shard_write_ms), -1);
   expect([0, 500, 4_000, 60_000, LIMITS.retry_horizon_ms].map(wait)).toEqual([1_000, 1_000, 4_000, 60_000, LIMITS.retry_horizon_ms]);
   expect(E.retryAt(live(0), LIMITS.retry_horizon_ms + 1)).toEqual(none);
+});
+
+test("RPC bounds nest: a call made inside another gives up first, and a second send is sent in time to be answered", () => {
+  const L: Limits = LIMITS;
+  // inner before outer: the object behind the cache before the read through it, the fan-out before the gateway's wait for it
+  expect([L.rpc_config_source_ms < L.rpc_config_ms, L.rpc_list_run_ms < L.rpc_list_ms, L.rpc_shard_read_ms < L.rpc_list_run_ms, L.rpc_flag_replica_ms < L.rpc_flags_fill_ms]).toEqual([true, true, true, true]);
+  // a write waits for its index inside the entity's bound, and is not sent twice while it only waits for that
+  expect([L.awaited_create_ms < L.rpc_hedge_ms, L.awaited_put_ms < L.awaited_create_ms]).toEqual([true, true]);
+  // the second send has at least half the bound left
+  expect([L.rpc_hedge_ms * 2 <= L.rpc_entity_ms, L.rpc_read_hedge_ms * 2 <= L.rpc_entity_read_ms, L.rpc_shard_hedge_ms * 2 <= L.rpc_shard_read_ms]).toEqual([true, true, true]);
+  // the list promise (README) is no shorter than the cut-off it follows from
+  expect(L.rpc_list_run_ms <= L.list_ms).toBe(true);
 });
 
 test("tokens: a place is set by an operator, inherited by every minted token, and never changed", () => {

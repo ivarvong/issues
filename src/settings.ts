@@ -7,8 +7,9 @@
 // MEMO_MS: how long an isolate trusts its own copy before it asks the cache again. 0 asks every time.
 // The staleness a customer is promised (README) for a namespace's state and for revocations is
 // MEMO_MS + max-age + stale-while-revalidate: the defaults keep it at 10 seconds. For a list it is
-// LIMITS.list_ms + max-age + stale-while-revalidate of CACHE_LIST (see `cacheControl` in entry/list.ts): the
-// default keeps it at 10 seconds too. Change a default and the README's figure changes with it.
+// LIMITS.rpc_list_run_ms + max-age + stale-while-revalidate of CACHE_LIST (see `cacheControl` in entry/list.ts):
+// 3 seconds with the default, inside the 10 the README promises (LIMITS.list_ms). Change a default and check
+// the README's figure still holds.
 import { env as bindings } from "cloudflare:workers";
 import { getOr, none, option, some } from "./core/option.ts";
 import type { Option } from "./core/option.ts";

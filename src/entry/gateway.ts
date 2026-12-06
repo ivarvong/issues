@@ -84,8 +84,11 @@ const jsonOk = ({ status, body, headers, outcome, touched, attrs }: Readonly<{ s
 
 // A refusal says why on the span too: the code and the fixed message (never request content), so a 400 in
 // telemetry can be told apart from another 400 without the response body.
+// A 503 says when to come back: every 503 here is a time bound that passed, and the same request (with the
+// same Idempotency-Key, for a write) is the way to learn what happened.
+const RETRY: Headers_ = { "retry-after": "1" };
 const refuse = ({ status, code, message, touched }: Readonly<{ status: number; code: string; message: string; touched: Touched }>): Answer =>
-  jsonOk({ status, body: errorJson(code, message), headers: {}, outcome: String(status), touched, attrs: { "error.code": code, "error.message": message } });
+  jsonOk({ status, body: errorJson(code, message), headers: status === 503 ? RETRY : {}, outcome: String(status), touched, attrs: { "error.code": code, "error.message": message } });
 
 const statusOf = (o: Outcome): number => {
   switch (o) {
@@ -126,7 +129,7 @@ const explain = (o: Outcome, noun: Noun): string => {
       return o.replaceAll("_", " ");
   }
 };
-const failed = (o: Outcome, touched: Touched, noun: Noun): Answer => jsonOk({ status: statusOf(o), body: errorJson(o, explain(o, noun)), headers: {}, outcome: o, touched, attrs: {} });
+const failed = (o: Outcome, touched: Touched, noun: Noun): Answer => jsonOk({ status: statusOf(o), body: errorJson(o, explain(o, noun)), headers: statusOf(o) === 503 ? RETRY : {}, outcome: o, touched, attrs: {} });
 
 const unavailable = (touched: Touched): Answer => refuse({ status: 503, code: "unavailable", message: "the object did not answer in time", touched });
 
@@ -158,8 +161,14 @@ const issueStub = (c: Call, namespace: Namespace, key: Key) =>
   stubOf({ namespace: c.ctx.exports.IssueDO, place: c.where, name: names.issueName(c.account, namespace, key), bound_ms: P.LIMITS.rpc_entity_ms });
 const namespaceStub = (c: Call, namespace: Namespace) => stubOf({ namespace: c.ctx.exports.NamespaceDO, place: c.home, name: names.namespaceName(c.account, namespace), bound_ms: P.LIMITS.rpc_entity_ms });
 
+// Every call to an issue or namespace object is sent once more when it is late, and the first answer wins.
+// A write: within rpc_entity_ms in all, the second send after rpc_hedge_ms. Both sends carry the same
+// operation id (`Call.op`, or the create's Idempotency-Key), so the object does the work once.
+const writeEntity = <R>(work: () => R | Promise<R>): Promise<Option<R>> => hedged({ site: "entity", work, bound_ms: P.LIMITS.rpc_entity_ms, hedge_ms: P.LIMITS.rpc_hedge_ms });
+// A read waits for no index and is normally answered in a few milliseconds: a shorter bound, an earlier second send.
+const readEntity = <R>(work: () => R | Promise<R>): Promise<Option<R>> => hedged({ site: "entity", work, bound_ms: P.LIMITS.rpc_entity_read_ms, hedge_ms: P.LIMITS.rpc_read_hedge_ms });
 // A read of an issue object: hedged unless the hedge_entity_reads flag says otherwise for this request.
-const readIssue = <R>(hedge: boolean, work: () => R | Promise<R>): Promise<Option<R>> => (hedge ? hedged("entity", work, P.LIMITS.rpc_entity_ms) : call("entity", work, P.LIMITS.rpc_entity_ms));
+const readIssue = <R>(hedge: boolean, work: () => R | Promise<R>): Promise<Option<R>> => (hedge ? readEntity(work) : call("entity", work, P.LIMITS.rpc_entity_read_ms));
 
 type Shown = Readonly<{ noun: Noun; created_status: number; write: "read" | "write"; touched: Touched; attrs: Attrs }>;
 
@@ -239,7 +248,7 @@ const sentOf = async (bytes: Option<ArrayBuffer>): Promise<Sent> => {
   return { json: parsed, hash: (await sha256Hex(getOr(map(parsed, canonical), getOr(text, "")))).slice(0, 16), empty: getOr(map(bytes, (b) => b.byteLength === 0), false) };
 };
 const receive = async (request: Request): Promise<Received> => {
-  const got = await bounded(capped(request), P.LIMITS.rpc_entity_ms);
+  const got = await bounded(capped(request), P.LIMITS.body_ms);
   return got.t === "none" ? { t: "unread" } : got.value.t === "err" ? { t: "too_large" } : { t: "read", sent: await sentOf(some(got.value.value)) };
 };
 const readBody = (c: Call): Sent => c.sent;
@@ -405,8 +414,8 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
     : (async () => {
         const placed = await place(c, names.issuePool(c.account, namespace));
         const flags = (await c.flags).decisions;
-        const answer = await hedged("entity",
-          () => issueStub(c, namespace, target.value.key).create({
+        const answer = await writeEntity(() =>
+          issueStub(c, namespace, target.value.key).create({
             account: c.account,
             namespace,
             key: target.value.key,
@@ -422,7 +431,6 @@ const createIssue = async (c: Call, namespace: Namespace, given: Option<Readonly
             archived: gated.archived,
             await_index: flags.index_await_put,
           }),
-          P.LIMITS.rpc_entity_ms,
         );
         return showEntity(c, answer, { noun: "issue", created_status: 201, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
@@ -457,7 +465,7 @@ const patchIssue = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
         const change: IssueChange = { t: "issue", ...body };
         const placed = await place(c, names.issuePool(c.account, namespace));
         const flags = (await c.flags).decisions;
-        const answer = await hedged("entity", () => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived, await_index: flags.index_await_put }), P.LIMITS.rpc_entity_ms);
+        const answer = await writeEntity(() => issueStub(c, namespace, key).patch({ op: opOf(c), hash: sent.hash, if_revision, change, shards: placed.shards, archived: gated.archived, await_index: flags.index_await_put }));
         return showEntity(c, answer, { noun: "issue", created_status: 200, write: "write", touched: [...gated.touched, ...placed.touched], attrs: placed.attrs });
       })();
 };
@@ -474,10 +482,7 @@ const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
       : (async () => {
         const body = input.value[1];
         const flags = (await c.flags).decisions;
-        const answer = await hedged("entity",
-          () => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived, await_index: flags.index_await_put })),
-          P.LIMITS.rpc_entity_ms,
-        );
+        const answer = await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).addComment({ op: opOf(c), hash: sent.hash, author: getOr(body.author, c.token_id), body: body.body, archived: gated.archived, await_index: flags.index_await_put })));
         // A replay returns the comment that already exists: 200, not 201.
         const replayed = getOr(map(answer, (a) => a.replayed), false);
         return showComment({ answer, status: replayed ? 200 : 201, touched: gated.touched, listed: !replayed });
@@ -493,7 +498,7 @@ const editComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Ca
     : input.t === "err"
       ? invalid(input.error)
       : showComment({
-          answer: await hedged("entity", () => Promise.resolve(issueStub(c, namespace, key).editComment({ op: opOf(c), seq, body: input.value[1].body, archived: gated.archived })), P.LIMITS.rpc_entity_ms),
+          answer: await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).editComment({ op: opOf(c), seq, body: input.value[1].body, archived: gated.archived }))),
           status: 200,
           touched: gated.touched,
           listed: false,
@@ -506,7 +511,7 @@ const removeComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: 
   const await_index = gated.t === "open" && (await c.flags).decisions.index_await_put;
   return gated.t === "shut"
     ? gated.answer
-    : showComment({ answer: await hedged("entity", () => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived, await_index })), P.LIMITS.rpc_entity_ms), status: 204, touched: gated.touched, listed: true });
+    : showComment({ answer: await writeEntity(() => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived, await_index }))), status: 204, touched: gated.touched, listed: true });
 };
 
 // Comments page by sequence number. The issue cuts the page (by count, and by bytes of body text: see
@@ -591,16 +596,15 @@ const list = async ({ call: c, pool, kind, default_state, of }: Readonly<{ call:
   const missing = getOr(map(view, (v) => v.value.status === "missing"), false);
   const made = await listing({ call: c, pool, kind, default_state, max_age });
   // Called through ctx.exports with no Authorization header, so Workers Cache can serve and coalesce it.
-  const res = made.t === "ok" && !missing ? await cachedFetch({ site: "list", read: "list", place: c.where, work: () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), bound_ms: P.LIMITS.list_ms }) : none;
-  const text = res.t === "some" ? await bounded(res.value.text(), P.LIMITS.list_ms) : none;
+  const res = made.t === "ok" && !missing ? await cachedFetch({ site: "list", read: "list", place: c.where, work: () => c.ctx.exports.ListEntry.fetch(new Request(`https://list.internal${made.value.path}`)), bound_ms: P.LIMITS.rpc_list_ms }) : none;
   return made.t === "err"
     ? invalid(made.error)
     : missing
       ? failed("not_found", getOr(map(view, (v) => v.touched), []), "namespace")
-      : res.t === "none" || text.t === "none"
+      : res.t === "none"
         ? refuse({ status: 503, code: "list_unavailable", message: "the list could not be completed", touched: [] })
         : (() => {
-            const h = (name: string): string => getOr(option(res.value.headers.get(name)), "");
+            const h = (name: string): string => getOr(option(res.value.response.headers.get(name)), "");
             const cache = h("cf-cache-status");
             const touched = CACHED.includes(cache) ? [] : getOr(andThen(json(h("x-touched")), touchedOf), []);
             const stats = getOr(andThen(json(h("x-list")), object({ k: int, pool_version: int })), { k: 0, pool_version: 0 });
@@ -615,13 +619,13 @@ const list = async ({ call: c, pool, kind, default_state, of }: Readonly<{ call:
             next.searchParams.set("after", `${made.value.filter}.${h("x-next")}`);
             // The index's state, then the exact query: equal ETags mean equal bodies.
             const etag = `"${strong(h("etag")).replaceAll('"', "")}.${made.value.page}"`;
-            return res.value.status !== 200
+            return res.value.response.status !== 200
               ? { ...refuse({ status: 503, code: "list_unavailable", message: "the list could not be completed", touched }), attrs }
               : sameTag(c, etag)
                 ? { status: 304, body: none, headers: { etag }, outcome: "ok", touched, attrs }
                 : {
                     status: 200,
-                    body: some(text.value),
+                    body: some(res.value.text),
                     headers: {
                       "content-type": "application/json",
                       etag,
@@ -651,10 +655,7 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
     ? invalid(input.t === "err" ? input.error : { reason: "Idempotency-Key missing", message: "a create needs an Idempotency-Key header (1 to 128 characters)" })
     : (async () => {
         const placed = await place(c, names.namespacePool(c.account));
-        const answer = await hedged("entity",
-          () => namespaceStub(c, namespace).create({ account: c.account, namespace, display_name, create_token: idem.value, hash: sent.hash, creator: c.token_id, place: chosen, shards: placed.shards }),
-          P.LIMITS.rpc_entity_ms,
-        );
+        const answer = await writeEntity(() => namespaceStub(c, namespace).create({ account: c.account, namespace, display_name, create_token: idem.value, hash: sent.hash, creator: c.token_id, place: chosen, shards: placed.shards }));
         // The gateway that created it knows it exists; other isolates learn within the not-found TTL.
         // A replayed create answers with the namespace as it is now, which may be archived: note what it says.
         map(
@@ -676,10 +677,7 @@ const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> =>
     : (async () => {
         const [body, if_revision] = input.value[1];
         const placed = await place(c, names.namespacePool(c.account));
-        const answer = await hedged("entity",
-          () => namespaceStub(c, namespace).patch({ op: opOf(c), hash: sent.hash, if_revision, archived: body.archived, shards: placed.shards }),
-          P.LIMITS.rpc_entity_ms,
-        );
+        const answer = await writeEntity(() => namespaceStub(c, namespace).patch({ op: opOf(c), hash: sent.hash, if_revision, archived: body.archived, shards: placed.shards }));
         map(
           andThen(answer, (r) => r.entity),
           (live) =>
@@ -738,7 +736,7 @@ const mintToken = async ({ env, request, principal, now, sent }: Readonly<{ env:
 const revokeToken = async (c: Call): Promise<Answer> => {
   const sent = readBody(c);
   const body = both(noQuery(c.url.searchParams), revokeSpec(sent.json));
-  const config = stubOf({ namespace: c.ctx.exports.AccountConfigDO, place: c.where, name: names.accountName(c.account), bound_ms: P.LIMITS.rpc_config_ms });
+  const config = stubOf({ namespace: c.ctx.exports.AccountConfigDO, place: c.where, name: names.accountName(c.account), bound_ms: P.LIMITS.rpc_config_source_ms });
   // Exactly one form: {token_id} for one token and every token minted from it, or {before} for every token
   // whose root was issued earlier. The caller does not say when the token expires: a wrong answer would end
   // the revocation early. It is held for the longest a token can live.
@@ -751,7 +749,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
             : b.before.t === "some" && b.token_id.t === "none"
               ? some({ t: "before", before: Math.min(Date.parse(b.before.value), c.now) }) // a fast client clock revokes up to now, never ahead
               : none)(body.value[1]);
-  const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_ms) : none;
+  const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_source_ms) : none;
   await (answer.t === "some" ? forget(c.ctx, revocationsTag(c.account)) : Promise.resolve());
   return body.t === "err"
     ? invalid(body.error)
@@ -796,7 +794,7 @@ const serve = async (c: Call, r: Exclude<Known, OperatorRoute | Readonly<{ t: "t
     case "namespace_create":
       return createNamespace(c, r.namespace, r.display_name);
     case "namespace_get":
-      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await hedged("entity", () => namespaceStub(c, r.namespace).get(), P.LIMITS.rpc_entity_ms), read("namespace"));
+      return bare.t === "err" ? invalid(bare.error) : showEntity(c, await readEntity(() => namespaceStub(c, r.namespace).get()), read("namespace"));
     case "namespace_patch":
       return patchNamespace(c, r.namespace);
     case "namespace_audit":
@@ -852,10 +850,7 @@ const auditPage = async (c: Call, namespace: Namespace, asked: AuditAsked): Prom
   const pool = names.issuePool(c.account, namespace);
   // Shard 0 always exists and echoes the pool's version: follow it, so the walk covers shards added by growth.
   const first = await readPool({ place: c.where, pool, now: c.now });
-  const probe = await bounded(
-    Promise.resolve(stubOf({ namespace: c.ctx.exports.IndexShard, place: c.where, name: names.shardName(pool, 0), bound_ms: P.LIMITS.rpc_shard_read_ms }).summary({ shard: names.shardName(pool, 0) })),
-    P.LIMITS.rpc_shard_read_ms,
-  );
+  const probe = await call("shard.read", () => stubOf({ namespace: c.ctx.exports.IndexShard, place: c.where, name: names.shardName(pool, 0), bound_ms: P.LIMITS.rpc_shard_read_ms }).summary({ shard: names.shardName(pool, 0) }), P.LIMITS.rpc_shard_read_ms);
   const echoed = getOr(map(probe, (p) => p.pool_version), 0);
   const newer = echoed > first.value.version ? await readPoolVersion({ ctx: c.ctx, place: c.where, pool, version: echoed, now: c.now }) : none;
   const shards = getOr(map(newer, (n) => n.value), first.value).listable;
@@ -863,21 +858,20 @@ const auditPage = async (c: Call, namespace: Namespace, asked: AuditAsked): Prom
   const top =
     shard === ""
       ? none
-      : await bounded(
-          stubOf({ namespace: c.ctx.exports.IndexShard, place: c.where, name: shard, bound_ms: P.LIMITS.rpc_shard_read_ms }).top({
-            shard,
-            q: { order: "created", dir: "asc", filter: noFilter, after, limit },
-          }),
+      : await call(
+          "shard.read",
+          () =>
+            stubOf({ namespace: c.ctx.exports.IndexShard, place: c.where, name: shard, bound_ms: P.LIMITS.rpc_shard_read_ms }).top({
+              shard,
+              q: { order: "created", dir: "asc", filter: noFilter, after, limit },
+            }),
           P.LIMITS.rpc_shard_read_ms,
         );
   const rows = getOr(map(top, (t) => t.rows), []);
   const verdicts = await Promise.all(
     rows.map(async (row) => {
       // The row's id is its entity's name: ask that entity directly.
-      const answer = await hedged("entity",
-        () => stubOf({ namespace: c.ctx.exports.IssueDO, place: c.where, name: row.id, bound_ms: P.LIMITS.rpc_entity_ms }).audit({ shard, revision: row.revision }),
-        P.LIMITS.rpc_entity_ms,
-      );
+      const answer = await readEntity(() => stubOf({ namespace: c.ctx.exports.IssueDO, place: c.where, name: row.id, bound_ms: P.LIMITS.rpc_entity_read_ms }).audit({ shard, revision: row.revision }));
       return {
         key: row.display_id,
         entity: row.id,
@@ -1061,8 +1055,8 @@ const accountFlags = async ({ ctx, request, url, now, sent, account: raw, write 
           ? invalid(flags.error)
           : (async (): Promise<Answer> => {
               const where: T.Place = { jurisdiction: getOr(query.value.jurisdiction, ""), location_hint: getOr(query.value.location_hint, "") };
-              const config = stubOf({ namespace: ctx.exports.AccountConfigDO, place: where, name: names.accountName(account.value), bound_ms: P.LIMITS.rpc_config_ms });
-              const answer = await call("config.source", () => (write ? config.setFlagOverrides({ if_version: input.value[1], flags: flags.value }) : config.getFlagOverrides()), P.LIMITS.rpc_config_ms);
+              const config = stubOf({ namespace: ctx.exports.AccountConfigDO, place: where, name: names.accountName(account.value), bound_ms: P.LIMITS.rpc_config_source_ms });
+              const answer = await call("config.source", () => (write ? config.setFlagOverrides({ if_version: input.value[1], flags: flags.value }) : config.getFlagOverrides()), P.LIMITS.rpc_config_source_ms);
               (write ? [getOr(map(answer, (a) => ({ version: a.overrides.version, outcome: a.outcome === "ok" ? "written" : "stale" })), { version: -1, outcome: "unavailable" })] : []).forEach((w) => wrote("overrides", w.version, w.outcome));
               const changed = write && getOr(map(answer, (a) => a.outcome === "ok"), false);
               map(changed ? answer : none, (a) => noteOverrides({ place: where, account: account.value, record: a.overrides, now }));

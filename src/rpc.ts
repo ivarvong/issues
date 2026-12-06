@@ -72,15 +72,18 @@ export const call = async <T>(site: Site, work: () => T | Promise<T>, ms: number
 
 // A call that is slow to answer is sent once more, and whichever answers first is the answer. Safe only
 // because every method is idempotent and `work` builds the same request each time it runs. It costs a second
-// call only when the first is already late, and it is reported, so a stalling object shows up as a count.
-export const hedged = async <T>(site: Site, work: () => T | Promise<T>, ms: number): Promise<Option<T>> => {
-  const first = call(site, work, ms);
-  const early = await bounded(first, Math.min(ms, LIMITS.rpc_hedge_ms));
+// call only when the first is already late (`hedge_ms`, near the call's p99.9), and both sends end within
+// `bound_ms` of the first being sent. It is reported: a `rpc.hedged` line, and `rpc.<site>.hedged` on the span
+// says which send answered, so a stalling object shows up as a count.
+export const hedged = async <T>({ site, work, bound_ms, hedge_ms }: Readonly<{ site: Site; work: () => T | Promise<T>; bound_ms: number; hedge_ms: number }>): Promise<Option<T>> => {
+  const first = call(site, work, bound_ms);
+  const early = await bounded(first, Math.min(bound_ms, hedge_ms));
   const answered = (p: Promise<Option<T>>): Promise<Option<T>> => p.then((a) => (a.t === "some" ? a : Promise.reject(new Error("unanswered"))));
   const late = async (): Promise<Option<T>> => {
-    const second = call(site, work, Math.max(1, ms - LIMITS.rpc_hedge_ms));
+    const second = call(site, work, Math.max(1, bound_ms - hedge_ms));
     const winner = await Promise.any([answered(first).then((a) => ({ a, by: "first" })), answered(second).then((a) => ({ a, by: "second" }))]).catch(() => ({ a: none, by: "neither" }));
-    annotate("rpc.hedged", { site, after_ms: LIMITS.rpc_hedge_ms, outcome: winner.by });
+    mark({ [`rpc.${site}.hedged`]: winner.by });
+    annotate("rpc.hedged", { site, after_ms: hedge_ms, outcome: winner.by });
     return winner.a;
   };
   return early.t === "some" ? early.value : late();
@@ -103,30 +106,31 @@ export type ReadLine = Readonly<{ layer: "cache" | "origin"; read: string; cache
 const policyOf = (res: Response): string => getOr(option(res.headers.get("cache-control")), "");
 export const noteRead = (line: ReadLine): void => {
   annotate("read", { "read.layer": line.layer, "read.kind": line.read, "read.cache": line.cache, "read.status": line.status, "read.took_ms": line.took_ms, "read.policy": line.policy, "read.memo_ms": memoMs(), jurisdiction: line.jurisdiction });
-  waitUntil(
-    bounded(
-      door.pass("stream.send", () => bindings.READS.send([{ ts: new Date().toISOString(), ...line, memo_ms: memoMs() }])).then(
-        () => true,
-        () => false,
-      ),
-      LIMITS.rpc_stream_ms,
-    ),
-  );
+  waitUntil(call("stream.send", () => bindings.READS.send([{ ts: new Date().toISOString(), ...line, memo_ms: memoMs() }]), LIMITS.rpc_stream_ms));
 };
-// A fetch through Workers Cache to one of this Worker's own cached entrypoints, measured.
-export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonly<{ site: Site; read: string; place: Place; work: () => Promise<Response>; bound_ms: number }>): Promise<Option<Response>> => {
+// A fetch through Workers Cache to one of this Worker's own cached entrypoints, measured. The answer's body is
+// read inside the same bound: `bound_ms` is the caller's whole wait.
+export type Fetched = Readonly<{ response: Response; text: string }>;
+export const cachedFetch = async ({ site, read, place, work, bound_ms }: Readonly<{ site: Site; read: string; place: Place; work: () => Promise<Response>; bound_ms: number }>): Promise<Option<Fetched>> => {
   const started = Date.now();
-  const res = await call(site, work, bound_ms);
+  const got = await call(
+    site,
+    async (): Promise<Fetched> => {
+      const response = await work();
+      return { response, text: await response.text() };
+    },
+    bound_ms,
+  );
   noteRead({
     layer: "cache",
     read,
-    cache: res.t === "some" ? getOr(option(res.value.headers.get("cf-cache-status")), "NONE") : "UNANSWERED",
-    status: res.t === "some" ? res.value.status : 0,
+    cache: got.t === "some" ? getOr(option(got.value.response.headers.get("cf-cache-status")), "NONE") : "UNANSWERED",
+    status: got.t === "some" ? got.value.response.status : 0,
     took_ms: Date.now() - started,
     jurisdiction: place.jurisdiction,
-    policy: res.t === "some" ? policyOf(res.value) : "",
+    policy: got.t === "some" ? policyOf(got.value.response) : "",
   });
-  return res;
+  return got;
 };
 // The entrypoint behind the cache, measured: it runs only when the cache did not answer by itself.
 export const origin = async ({ read, place, work }: Readonly<{ read: string; place: Place; work: () => Promise<Response> }>): Promise<Response> => {

@@ -29,14 +29,38 @@ export const LIMITS = {
   // absence from a list is most visible (the issue is not there at all), and its first put may open a shard.
   awaited_put_ms: 200,
   awaited_create_ms: 500,
-  // Every RPC has an explicit bound. A call that exceeds it is an unknown outcome, never a hang.
-  rpc_entity_ms: 5_000,
-  // An entity call not answered within this is sent once more, and the first answer wins.
-  rpc_hedge_ms: 1_500,
-  rpc_shard_write_ms: 2_000,
-  rpc_shard_read_ms: 3_000,
-  rpc_config_ms: 5_000,
+  // Every RPC has an explicit bound. A call that exceeds it is an unknown outcome, never a hang. Each bound sits
+  // near the call's own measured p99.9 to maximum (docs/internals.md "RPC bounds" has the figures and what
+  // happens when each is hit), and a bound a caller waits on is longer than the bounds of the calls made
+  // inside it, so the inner call gives up first and the outer one hears why.
+  // A write to an issue or namespace object, both sends together. It may wait awaited_create_ms for the index.
+  rpc_entity_ms: 2_000,
+  // A write not answered within this is sent once more, and the first answer wins. Past awaited_create_ms: a
+  // create that is only waiting for its index is not sent twice.
+  rpc_hedge_ms: 600,
+  // A read of an issue or namespace object, both sends together, and when the second is sent.
+  rpc_entity_read_ms: 1_000,
+  rpc_read_hedge_ms: 100,
+  // One row to a shard, or one pool announcement. No request waits this long (see awaited_put_ms): past it the
+  // issue's retry timer owns the row.
+  rpc_shard_write_ms: 1_000,
+  // One shard's page for a list, both sends together, and when the second is sent.
+  rpc_shard_read_ms: 2_000,
+  rpc_shard_hedge_ms: 900,
+  // A config record read through the cache by a request that holds no copy to answer from, and the object
+  // read behind that cache. The second is shorter: the entrypoint answers 503 first, and the cache then
+  // serves the copy it holds (stale-if-error).
+  rpc_config_ms: 1_250,
+  rpc_config_source_ms: 1_000,
+  // A pool record, at every hop: the read through the cache, the object behind it, and a shard asking for
+  // growth or a seal. Reading it drives unfinished growth (up to two rounds of announcements to every
+  // shard), so it is not bounded like a plain read. No write waits on it.
+  rpc_pool_ms: 5_000,
+  // A purge of one cached record after an archive, a revocation or a flag change.
+  rpc_purge_ms: 500,
   rpc_stream_ms: 5_000,
+  // The longest the service waits for a client to send its request body.
+  body_ms: 5_000,
   // Feature flags (core/flags.ts, docs/flags.md). A request waits this long for a flag record and then goes
   // on without it (a stale copy, or the defaults); the read itself carries on behind the answer, for at most
   // rpc_flags_fill_ms, and fills the isolate's copy for the next request.
@@ -62,6 +86,12 @@ export const LIMITS = {
   retry_horizon_ms: 3_600_000,
   // The list lifetime used when a namespace's record cannot be read. See entry/gateway.ts `list`.
   list_max_age_degraded_s: 60,
+  // A list: the fan-out is cut off at rpc_list_run_ms, and the gateway waits rpc_list_ms for the cached
+  // entrypoint that runs it. Two full rounds of shard reads do not fit: the second is normally a short refill.
+  rpc_list_run_ms: 3_000,
+  rpc_list_ms: 3_500,
+  // The promise to clients (README, "Seeing your own write"): a write the index holds is in every list sent
+  // this long after it. It follows from the cut-off above, which must stay below it.
   list_ms: 10_000,
   // The most bytes of request body that are read: 1 MiB. The largest text field is 65,536 characters, and a
   // character outside the basic plane written as a pair of JSON escapes is 12 bytes: 786,432 bytes for one

@@ -168,7 +168,7 @@ An account's overrides are written by one object in one transaction, so that wri
 | A request's wait for a flag record | 50 ms | `LIMITS.rpc_flags_ms` |
 | The read itself, behind the request | 1 s | `LIMITS.rpc_flags_fill_ms` |
 | One replica read or store | 300 ms | `LIMITS.rpc_flag_replica_ms` |
-| The overrides read behind the cache, and the operator's calls to the account object | 5 s | `LIMITS.rpc_config_ms` |
+| The overrides read behind the cache, and the operator's calls to the account object | 1 s | `LIMITS.rpc_config_source_ms` |
 | Global ruleset | 256 KiB | `FLAG_LIMITS.ruleset_bytes` |
 | Account overrides | 16 KiB, 100 issues per flag | `FLAG_LIMITS` |
 | Isolate memory | 1 MiB ruleset, 4 MiB overrides | `src/entry/config.ts` |

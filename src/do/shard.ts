@@ -179,15 +179,15 @@ export class IndexShard extends DurableObject {
       ? call(
           "config.ask",
           () => e.t === "ask_grow"
-            ? stubOf({ namespace: this.ctx.exports.AccountConfigDO, place: placeOf(this.ctx.id), name: names.accountName(account.value), bound_ms: LIMITS.rpc_config_ms }).grow({
+            ? stubOf({ namespace: this.ctx.exports.AccountConfigDO, place: placeOf(this.ctx.id), name: names.accountName(account.value), bound_ms: LIMITS.rpc_pool_ms }).grow({
                 pool: ref.value.pool,
                 seen_version: e.seen_version,
               })
-            : stubOf({ namespace: this.ctx.exports.AccountConfigDO, place: placeOf(this.ctx.id), name: names.accountName(account.value), bound_ms: LIMITS.rpc_config_ms }).seal({
+            : stubOf({ namespace: this.ctx.exports.AccountConfigDO, place: placeOf(this.ctx.id), name: names.accountName(account.value), bound_ms: LIMITS.rpc_pool_ms }).seal({
                 pool: ref.value.pool,
                 shard: name,
               }),
-          LIMITS.rpc_config_ms,
+          LIMITS.rpc_pool_ms,
         )
       : Promise.resolve(none));
   }

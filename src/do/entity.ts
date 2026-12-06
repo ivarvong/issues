@@ -11,7 +11,7 @@ import { andThen, getOr, map, match, none, option, some } from "../core/option.t
 import { LIMITS } from "../core/pool.ts";
 import type { Fail, Outcome, Touch, Touched } from "../core/types.ts";
 import { bool, maybe, object, str } from "../core/decode.ts";
-import { bounded, call, door, placeOf, stubOf } from "../rpc.ts";
+import { ask, bounded, call, placeOf, stubOf } from "../rpc.ts";
 import { annotate, transition } from "../telemetry.ts";
 import { all, hasTable, one } from "./sql.ts";
 
@@ -223,15 +223,7 @@ export abstract class EntityDO extends DurableObject {
 
   private emit(live: E.Live, said: Option<ShardSaid>): void {
     const row = eventOf(this.kind().cls, live, said);
-    this.ctx.waitUntil(
-      bounded(
-        door.pass("stream.send", () => this.env.EVENTS.send([row])).then(
-          () => true,
-          () => false,
-        ),
-        LIMITS.rpc_stream_ms,
-      ).then((sent) => annotate("stream.send", { method: "send", outcome: getOr(sent, false) ? "ok" : sent.t === "none" ? "timeout" : "error", revision: live.sync.revision })),
-    );
+    this.ctx.waitUntil(ask("stream.send", () => this.env.EVENTS.send([row]), LIMITS.rpc_stream_ms).then((sent) => annotate("stream.send", { method: "send", outcome: sent.t === "answered" ? "ok" : sent.t, revision: live.sync.revision })));
   }
 
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
