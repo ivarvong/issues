@@ -76,12 +76,12 @@ Once a token's signature is verified its account is known, and the gateway asks 
 
 Each record is resolved in this order, and the result is a value, never an error:
 
-1. **`fresh`**: this isolate's copy, at most `MEMO_MS` old (5 s).
+1. **`fresh`**: this isolate's copy, at most `LIMITS.flags_trust_ms` old (25 s).
 2. **`cache`**: the cached route, waited for at most `LIMITS.rpc_flags_ms` (50 ms).
 3. **`stale`**: this isolate's copy, however old.
 4. **`defaults`**: nothing. Every flag is decided without this record. The reason is recorded: `timeout`, `error`, `undecodable`, or `never_written` (the ordinary state before the first write).
 
-**Refresh behind the answer.** Once the isolate's copy is 1 s old (`LIMITS.refresh_after_ms`), the request that notices reads the record again after it has answered, one read at a time per record. A busy isolate therefore never waits on the cache; only a new isolate, or one idle for more than `MEMO_MS`, does. The same applies to the revocation and namespace records. The staleness promise is unchanged, because no copy older than `MEMO_MS` is trusted.
+**Refresh behind the answer.** Once the isolate's copy is 1 s old (`LIMITS.refresh_after_ms`), the request that notices reads the record again after it has answered, one read at a time per record. A busy isolate therefore never waits on the cache; only a new isolate, or one idle for more than 25 s, does. The revocation and namespace records are refreshed the same way but trusted for `MEMO_MS` (5 s) only, so their 10-second promise is unchanged.
 
 A read the request stopped waiting for is not abandoned: it carries on behind the answer (`waitUntil`, at most `LIMITS.rpc_flags_fill_ms`, 1 s) and fills the isolate's copy for the next request. An isolate never replaces the ruleset or the overrides it holds with an older version.
 
@@ -189,7 +189,7 @@ An account's overrides are written by one object in one transaction, so that wri
 
 **Not guaranteed**
 
-- **Reads can be stale.** A change is in force everywhere within `MEMO_MS` + `max-age` + `stale-while-revalidate` (10 s with the defaults) when the cache can revalidate. The purge after a write only hurries that along, and purges are scarce (see `src/entry/config.ts`). While no replica can be read, the last cached ruleset is served for up to an hour (`stale-if-error=3600`), and an isolate's own copy for as long as the isolate lives.
+- **Reads can be stale.** A change is in force everywhere within `LIMITS.flags_trust_ms` + `max-age` + `stale-while-revalidate` (30 s with the defaults; about 1 s + the cache on a busy isolate) when the cache can revalidate. The purge after a write only hurries that along, and purges are scarce (see `src/entry/config.ts`). While no replica can be read, the last cached ruleset is served for up to an hour (`stale-if-error=3600`), and an isolate's own copy for as long as the isolate lives.
 - **Different isolates can decide differently for a few seconds** after a change, and a new isolate that cannot read a record decides by the defaults while an older one decides by its stale copy.
 - **A flag never changes a request already in flight**: flags are decided once, at the start.
 - **Writes need two of three replicas.** With two unreachable the ruleset cannot be changed; requests go on being served from what is cached.
@@ -255,3 +255,9 @@ Observability, account `internal-sweep`):
 
 Before, one request per `MEMO_MS` per isolate waited (15 s / 5 s = 3). The sample is small: the counts show
 the mechanism, the client percentiles are indicative only.
+
+### Flag records trusted for 25 s (2026-12-06)
+
+Eight reads sent 8 s apart (an idle isolate), default settings: every request decided by its isolate's flag
+copy (`flags.source: fresh` on all of them), while the revocation read, still trusted for 5 s, waited on the
+cache on 7 of 19 requests. A flag change is now in force everywhere within 30 s, not 10.

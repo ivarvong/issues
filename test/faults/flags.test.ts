@@ -3,7 +3,7 @@
 // Same door as faults.test.ts. vitest has no Workers Cache, so every read of a record that is not in the
 // isolate's memory reaches the entrypoint behind the cache, and the three replicas behind that.
 //
-// The clock: an isolate trusts its copy of a record for MEMO_MS (5 s). `later()` moves this file's clock past
+// The clock: an isolate trusts its copy of a flag record for LIMITS.flags_trust_ms (25 s). `later()` moves this file's clock past
 // that, so the next request reads again. The clock only ever moves forward.
 import { env } from "cloudflare:workers";
 import { afterEach, expect, test, vi } from "vitest";
@@ -20,7 +20,7 @@ const real = Date.now.bind(Date);
 const clock = { ahead_ms: 0 };
 Date.now = (): number => real() + clock.ahead_ms;
 const later = (): void => {
-  clock.ahead_ms += 6_000;
+  clock.ahead_ms += 31_000;
 };
 
 type Kind = "drop" | "stall";
