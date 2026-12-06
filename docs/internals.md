@@ -129,7 +129,7 @@ Every trouble path has a line, so a wrong answer can be traced to its cause:
 | `gate` | what a write believed about its namespace (`gate.namespace`), where that came from (`gate.source`: `memory`, `config`, `stale`, `default`) and how old it was (`gate.age_ms`) |
 | `revocations` | what a request checked its token against: source, age and count |
 | `rpc.call` | every call between a Worker and an object, one line each, keyed by `call_id`: `site`, `object`, `kind`, `outcome`, `took_ms`, `bound_ms`, both build ids; for a call on the RPC library also its attempts, which one answered, `skew`, and the object's own facts ([rpc.md](rpc.md)) |
-| `rpc.served` | a library-based object's side of a call: `kind`, `outcome`, both builds, `woke`, `sql_statements`, `rerun` |
+| `rpc.served` | a library-based object's side of a call: `kind`, `outcome`, both builds, `woke`, `sql_statements`, `rerun`, `fault.injected` (with `fault.kind`: a fault the library was told to inject, [rpc.md](rpc.md); exclude these from SLO queries) |
 | `rpc.unanswered` | a call that failed or outlived its bound: `site`, `outcome` (`timeout` or `error`), `took_ms`, `bound_ms`, and for errors the runtime's `retryable` and `overloaded` flags |
 | `entity.wake` | an issue or namespace object loaded its state from SQL for this call |
 | `rpc.hedged` | a call that was late and was sent once more: `site`, `after_ms`, `outcome` (which send answered: `first`, `second`, `neither`) |

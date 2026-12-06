@@ -163,6 +163,35 @@ Neither line ever carries a message, a reply, an operation id (a caller may put 
 
 Two honest limits. `ran_ms` is read from the runtime's clock, which only advances across I/O, so a step that does none (every step of `FlagReplicaDO`) reads 0 or 1 and `transit_ms` is nearly the whole attempt. And there is no field for where the object runs: the platform gives an object no cheap way to learn its own location (see "Not established").
 
+## Fault injection
+
+Both sides ask one injected function before they do anything with an attempt, and it answers with a fault or with none:
+
+```ts
+type Faults = (attempt: { side: "client" | "server"; object: string; message_kind: string; attempt: number; operation_id: string }) => Option<Fault>;
+type Fault = { t: "delay"; ms: number } | { t: "stall" } | { t: "transient" } | { t: "overloaded" } | { t: "fatal" } | { t: "unsupported" } | { t: "reply_lost" };
+```
+
+`send` asks once per attempt (`Client.faults`); the object's shell asks once per message it understood (`Serving.faults`). `noFaults` is the value for none. This is only the hook: nothing in production gives a decision function yet (`faults.decide` in [`src/rpc.ts`](../src/rpc.ts) is `noFaults`), and the rules that will drive it are the next piece of work.
+
+| Fault | At the caller (in place of the send) | At the object | What the call does with it |
+|---|---|---|---|
+| `delay { ms }` | waits, then sends | waits, then runs the step | answered late, or the attempt runs into `attempt_ms` |
+| `stall` | the attempt never answers | ignored: a stall is the caller's | attempt timeout, then the next attempt |
+| `transient` | throws an error marked `.retryable` | the same, before the step | retried on a new stub, after backoff |
+| `overloaded` | throws an error marked `.overloaded` | the same, before the step | ends at once: `error`, class `overloaded` |
+| `fatal` | throws an unmarked error | the same, before the step | ends at once: `error`, class `fatal` |
+| `unsupported` | fails as a missing wire method does | answers `unsupported: unknown_kind`, step not run | `unsupported`: the caller's named fallback runs |
+| `reply_lost` | sends, waits for the answer, then throws a transient error | runs and commits the step, then throws a transient error | retried: a natural kind runs again, a `memory` kind replays its reply |
+
+Three rules.
+
+- **After the injection point there is no special case.** The fault is a thrown error with the platform's own marks, a promise that never settles, or an ordinary `unsupported` answer; classification, retry, backoff, timeouts and the outcome are the code a real fault goes through. The tests assert the outcome of every kind on both sides, and a real object's faults across a real wire (`test/core/rpc.test.ts`, `test/faults/rpc.test.ts`).
+- **Every injected fault is marked.** `rpc.call` has `fault.injected` (true or false, on every line) and `attempt.N.fault` (`client:<kind>`, `server:<kind>`, or `server:thrown` when the object threw the injected error); `rpc.served` has `fault.injected` and `fault.kind`. An SLO query excludes `fault.injected = true`. The object's fault reaches the caller's line through the reply's facts, or through the thrown error's name (`InjectedFault`).
+- **None costs one function call.** No allocation, no clock read, no await on the caller's side; on the object's side one already-resolved promise is awaited.
+
+`reply_lost` is the test of idempotency: with a reply memory a non-idempotent message is applied once, and the control in the same test (the same message declared `natural`) is applied twice.
+
 ## Guarantees and non-guarantees
 
 - **A caller always has an outcome by `total_ms`.** Nothing is begun after it: no attempt, no backoff.
@@ -233,11 +262,11 @@ The object gives the server its storage and exposes the one method:
 export class CounterDO extends DurableObject {
   private readonly database = counted(this.ctx.storage.sql);
   private readonly server = serverOf({
-    protocol: COUNTER, step: counterStep, build: buildId, sink: sinkServed, now: Date.now,
+    protocol: COUNTER, step: counterStep, observe: () => none, faults: injecting, build: buildId, sink: sinkServed, now: Date.now,
     store: { transaction: (work) => this.ctx.storage.transactionSync(work), load: () => readCount(this.database.sql), save: ({ before, after }) => writeCount(this.database.sql, before, after), statements: this.database.statements },
     replies: some(sqlReplies({ sql: this.database.sql, max_count: 1_000, max_age_ms: 600_000 })),
   });
-  rpc(call: unknown): Wire { return this.server.handle(call).wire; }
+  rpc(call: unknown): Promise<Wire> { return this.server.handle(call); }
   static { retryable(this.prototype.rpc); }
 }
 ```
@@ -260,13 +289,16 @@ Each is shipped with `bin/ship.sh`, which records `rpc.lock`; commit the lock, a
 |---|---|---|---|
 | A, expand | serve `rpc` and still serve `read`, `prepare`, `accept`, `store`; all five run the same step on the same state | unchanged: the four old methods | new callers are old callers. Nothing new is called |
 | B, use | unchanged | every call goes through `send` (`tell` in [`src/entry/flags.ts`](../src/entry/flags.ts)); on `unsupported` the same message is sent as the old method it replaces | a B caller that reaches an object from before A is answered `no_method` and falls back, so the call still succeeds, at the cost of a second send inside a second 300 ms. That only happens if A did not reach that object; after A's 330 s it does not happen at all. `node bin/bounds.ts` shows it as `unsupported` for `FlagReplicaDO` |
-| C, contract | the four old methods are removed | the fallback is removed; `unsupported` then counts as that replica not answering, and the other two decide | a caller from B that lingers for seconds only calls an old method after an `unsupported`, which no object gives any more |
+| C, contract (the code as it is now) | the four old methods are removed | the fallback is removed; `unsupported` then counts as that replica not answering, and the other two decide | a caller from B that lingers for seconds only calls an old method after an `unsupported`, which no object gives any more |
 
-The fallback in B is tested against real replicas whose `rpc` fails as a missing method does (`test/faults/flags.test.ts`): a whole operator write and read complete through the old methods, and the wire method carries on from the state they left.
+B's fallback was tested, in that commit, against real replicas whose `rpc` fails as a missing method does: a whole operator write and read completed through the old methods. C's is tested the same way with one such replica (`test/faults/flags.test.ts`): the other two serve the write and the read, the five calls to it are `unsupported` lines, and the next write brings it level.
+
+`rpc.lock` does not stop C from being shipped before B has replaced every caller: it checks that callers do not run ahead of objects, not that objects keep what older callers use. Here that is covered by B's own shape (it calls an old method only after an `unsupported`), and by waiting.
 
 ## Not established
 
 - **The build id in production.** `bindings.versionMetadata()` exists in the installed `cf` config package and types as `WorkerVersionMetadata` (`id`, `tag`, `timestamp`); the local runtime gives every test run one id, so tests see `skew: false` from real ids. That a Durable Object's `env.VERSION.id` is the version the object's code runs, and so differs from a newer caller's during a rollout, is what the binding's documentation implies and is not yet observed: the first deploy's `rpc.served` lines will show it (`node bin/bounds.ts` prints skew by object and kind).
+- **Injected errors across a production wire.** An object's injected `transient` or `overloaded` relies on the error's `.retryable`, `.overloaded` and `name` surviving the trip to the caller. They do in the local runtime (tested); production is not yet observed. If they did not, an object-side `transient` would be classified `fatal`: safe, but not the path intended.
 - **`no_method` in production.** The match is on the runtime's error text ("does not implement"), observed in the local runtime only.
 - **Whether a code-update reset of an object surfaces as a `.retryable` error.** The documentation does not say. If it does, the library retries it on a new stub; if not, it is `fatal` and the caller's fallback runs.
 - **The object's location.** No cheap source was found: an object's `ctx.id` carries its jurisdiction, not where it runs, and learning the colo takes a subrequest. Not recorded.

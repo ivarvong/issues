@@ -8,8 +8,8 @@ import type { Option } from "../core/option.ts";
 import { getOr, map, none, option, some } from "../core/option.ts";
 import type { Policy } from "./policy.ts";
 import { attemptBound, runtimeRetry, schedule } from "./policy.ts";
-import type { Call, Facts, Fields, Protocol, Sink, Tagged, Unsupported } from "./protocol.ts";
-import { wireOf } from "./protocol.ts";
+import type { Call, Facts, Faults, Fault, Fields, Protocol, Sink, Tagged, Unsupported } from "./protocol.ts";
+import { INJECTED, injectedError, pause, wireOf } from "./protocol.ts";
 
 // What this library needs of the platform: a namespace that makes stubs, and a stub with the one wire method.
 // A DurableObjectNamespace of a class with `rpc(call)` is one; so is a fake in a test.
@@ -25,8 +25,8 @@ export const stubAt = ({ address, policy }: Readonly<{ address: Address; policy:
   });
 
 // Everything from outside: the build id of the running code, where telemetry goes, the door every send passes
-// through (a test makes a send fail, stall or lose its answer there), the clock, the randomness, and ids.
-export type Client = Readonly<{ build: () => string; sink: Sink; pass: <T>(work: () => Promise<T>) => Promise<T>; now: () => number; random: () => number; id: () => string }>;
+// through, the faults to inject (`noFaults` for none), the clock, the randomness, and ids.
+export type Client = Readonly<{ build: () => string; sink: Sink; pass: <T>(work: () => Promise<T>) => Promise<T>; faults: Faults; now: () => number; random: () => number; id: () => string }>;
 // `site`: the caller's name for this call. `operation_id`: none makes one, used for every attempt of this call.
 export type Sending<M extends Tagged, R> = Readonly<{ client: Client; protocol: Protocol<M, R>; address: Address; site: string; message: M; policy: Policy; operation_id: Option<string> }>;
 
@@ -87,6 +87,26 @@ const within = async <T>(work: Promise<T>, ms: number): Promise<Option<T>> => {
   return result;
 };
 
+// An attempt with a fault injected: what is sent, or not, in place of `deliver`. From here on it is a real fault.
+const faulted = ({ fault, deliver }: Readonly<{ fault: Fault; deliver: () => Promise<unknown> }>): Promise<unknown> => {
+  switch (fault.t) {
+    case "delay":
+      return pause(fault.ms).then(deliver);
+    case "stall":
+      return new Promise<unknown>(() => none);
+    case "transient":
+      return Promise.reject(injectedError({ retryable: true, overloaded: false }));
+    case "overloaded":
+      return Promise.reject(injectedError({ retryable: true, overloaded: true }));
+    case "fatal":
+      return Promise.reject(injectedError({ retryable: false, overloaded: false }));
+    case "unsupported":
+      return Promise.reject(new TypeError('injected fault: The RPC receiver does not implement the method "rpc".'));
+    case "reply_lost":
+      return deliver().then(() => Promise.reject(injectedError({ retryable: true, overloaded: false })));
+  }
+};
+
 type Tried = Readonly<{ outcome: string; took_ms: number }>;
 
 export const send = async <M extends Tagged, R>({ client, protocol, address, site, message, policy, operation_id }: Sending<M, R>): Promise<Sent<R>> => {
@@ -98,6 +118,8 @@ export const send = async <M extends Tagged, R>({ client, protocol, address, sit
   const run = { made: 0, open: 0, done: false, backoff_ms: 0, hedged: false, error: "" };
   const starts: number[] = [];
   const tried = new Map<number, Tried>();
+  // Faults injected into this call, by attempt: the caller's side as decided here, the object's as it reports it.
+  const injected = new Map<number, string>();
   const ended = Promise.withResolvers<Sent<R>>();
   const finish = (sent: Sent<R>): void => {
     if (!run.done) {
@@ -114,8 +136,11 @@ export const send = async <M extends Tagged, R>({ client, protocol, address, sit
     const began = client.now();
     starts.push(began);
     const call: Call = { message, call_id, operation_id: getOr(operation_id, call_id), attempt, caller_build };
+    const fault = client.faults({ side: "client", object: protocol.object, message_kind: message.t, attempt, operation_id: call.operation_id });
+    map(fault, (f) => injected.set(attempt, `client:${f.t}`));
     // The stub is made inside the door, for this attempt alone, and is dropped with it.
-    const answer = client.pass(async () => stubAt({ address, policy }).rpc(call)).then(landedOf(protocol.reply), threw<R>);
+    const deliver = async (): Promise<unknown> => stubAt({ address, policy }).rpc(call);
+    const answer = client.pass(fault.t === "some" ? () => faulted({ fault: fault.value, deliver }) : deliver).then(landedOf(protocol.reply), threw<R>);
     void within(answer, attemptBound({ policy, elapsed_ms: elapsed() })).then((got) => land({ attempt, began, landed: getOr<Landed<R>>(got, { t: "timeout" }) }));
     // The hedge: if this attempt is still the latest and still out after `after_ms`, the next one joins it.
     map(policy.hedge, (hedge) =>
@@ -151,6 +176,12 @@ export const send = async <M extends Tagged, R>({ client, protocol, address, sit
     // An attempt that lands after the call ended is ignored: it is already reported as abandoned.
     if (!run.done) {
       tried.set(attempt, { outcome: attemptOutcome(landed), took_ms: client.now() - began });
+      // What the object injected: it says so in its facts, or its error carries the injected error's name.
+      const facts = landed.t === "answered" ? some(landed.facts) : landed.t === "unsupported" ? landed.facts : none;
+      const theirs = landed.t === "threw" && landed.name === INJECTED && !injected.has(attempt) ? "server:thrown" : getOr(map(facts, (f) => (f.fault === "" ? "" : `server:${f.fault}`)), "");
+      if (theirs !== "") {
+        injected.set(attempt, theirs);
+      }
       switch (landed.t) {
         case "answered":
           finish({ t: "answered", reply: landed.reply, facts: landed.facts, attempt, attempts: run.made });
@@ -189,6 +220,7 @@ export const send = async <M extends Tagged, R>({ client, protocol, address, sit
       return [
         [`attempt.${index + 1}.outcome`, landed.outcome],
         [`attempt.${index + 1}.ms`, landed.took_ms],
+        ...getOr(map(option(injected.get(index + 1)), (fault): readonly (readonly [string, string | number])[] => [[`attempt.${index + 1}.fault`, fault]]), []),
       ];
     }),
   );
@@ -214,6 +246,8 @@ export const send = async <M extends Tagged, R>({ client, protocol, address, sit
       caller_build,
       server_build,
       skew: server_build !== "" && server_build !== caller_build,
+      // true: a fault was injected into at least one attempt of this call, so its failure (or slowness) was asked for.
+      "fault.injected": injected.size > 0,
       ...getOr(
         map(facts, (f): Fields => ({ ran_ms: f.ran_ms, transit_ms: Math.max(0, answer_ms - f.ran_ms), woke: f.woke, sql_statements: f.sql_statements, replayed: f.replayed })),
         {},

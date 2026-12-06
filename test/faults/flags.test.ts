@@ -10,9 +10,12 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { Decoder } from "../../src/core/decode.ts";
 import { anything, int, json, object, record, str } from "../../src/core/decode.ts";
 import type * as F from "../../src/core/flags.ts";
+import { EMPTY_RULESET, REPLICA_PROTOCOL } from "../../src/core/flags.ts";
+import { ANYWHERE } from "../../src/core/token.ts";
+import { REPLICA_POLICY } from "../../src/entry/flags.ts";
 import { andThen, getOr, map, none, option } from "../../src/core/option.ts";
 import type { Site } from "../../src/rpc.ts";
-import { door } from "../../src/rpc.ts";
+import { addressOf, door, send as rpcSend } from "../../src/rpc.ts";
 import { call, errorCode, get, header, idem, mint, read, send } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
@@ -165,16 +168,20 @@ test("hedge_entity_reads off for an account: a slow read of its issue is sent on
 // The replicas agree on which ruleset is the next version before any of them stores it (docs/flags.md), so a
 // write answered 200 is that version for good. The other writer here is either a second request, or calls
 // made straight to the replicas: a writer that got part of the way and stopped.
-const replica = (index: number) => exports.FlagReplicaDO.getByName(`flags-${index}`);
+const tell = async ({ index, message }: Readonly<{ index: number; message: F.ReplicaMessage }>): Promise<F.ReplicaReply> => {
+  const sent = await rpcSend({ protocol: REPLICA_PROTOCOL, address: addressOf({ namespace: exports.FlagReplicaDO, place: ANYWHERE, name: `flags-${index}` }), site: "flags.store", message, policy: REPLICA_POLICY, operation_id: none });
+  expect(sent.t).toBe("answered");
+  return sent.t === "answered" ? sent.reply : { ruleset: EMPTY_RULESET, promised: { round: 0, writer: "" }, granted: false, accepted: none };
+};
 const heldBy = async (index: number): Promise<readonly [number, string]> => {
-  const reply = await replica(index).read({ replica: `flags-${index}` });
+  const reply = await tell({ index, message: { t: "read" } });
   return [reply.ruleset.version, reply.ruleset.change_id];
 };
 // Another writer's ruleset for `version`, promised and accepted by the replicas named, and stored by none.
 const acceptedAt = async ({ indices, ballot, ruleset }: Readonly<{ indices: readonly number[]; ballot: F.Ballot; ruleset: F.Ruleset }>): Promise<readonly boolean[]> =>
   Promise.all(indices.map(async (index) => {
-    await replica(index).prepare({ replica: `flags-${index}`, version: ruleset.version, ballot });
-    return (await replica(index).accept({ replica: `flags-${index}`, ballot, ruleset })).granted;
+    await tell({ index, message: { t: "prepare", version: ruleset.version, ballot } });
+    return (await tell({ index, message: { t: "accept", ballot, ruleset } })).granted;
   }));
 const put = (flags: unknown, version: number): Promise<Got> => send(TEST_MAGIC_TOKEN, "PUT", "/v1/flags", { flags }, { "if-match": `"${version}"` });
 const shown = async (): Promise<readonly [number, unknown]> => {
@@ -248,28 +255,27 @@ test("a write answered 200 while one replica was unreachable stands when that re
   expect(await setFlags({})).toBe(current + 2);
 });
 
-// ---- version skew: replicas that run the code from before the wire method ---------------------------------
-// Every stub of a replica made while this is in force is of an "old" object: its `rpc` fails as the runtime
-// fails a method that does not exist, and its four older methods work.
-const oldReplicas = (): void => {
+// ---- version skew: a replica whose code does not have what this caller sends ------------------------------
+// Every stub of flags-0 made while this is in force is of such an object: its `rpc` fails as the runtime fails
+// a method that does not exist.
+const skewed = (): void => {
   const getByName = exports.FlagReplicaDO.getByName.bind(exports.FlagReplicaDO);
   vi.spyOn(exports.FlagReplicaDO, "getByName").mockImplementation((name, options) => {
     const stub = getByName(name, options);
-    return new Proxy(stub, { get: (target, key): unknown => (key === "rpc" ? () => Promise.reject(new TypeError('The RPC receiver does not implement the method "rpc".')) : Reflect.get(target, key)) });
+    return name !== "flags-0" ? stub : new Proxy(stub, { get: (target, key): unknown => (key === "rpc" ? () => Promise.reject(new TypeError('The RPC receiver does not implement the method "rpc".')) : Reflect.get(target, key)) });
   });
 };
 
-test("replicas from before the wire method: every call is answered `unsupported`, falls back to the method it replaces, and a write and a read still work", async () => {
+test("a replica that answers `unsupported` counts as one that did not answer: the other two serve the write and the read, and the calls say why", async () => {
   const [current] = await shown();
   const lines = logged();
-  oldReplicas();
+  skewed();
   const written = await put(percent(42), current);
   expect([written.status, versionOf(written), await shown()]).toEqual([200, current + 1, [current + 1, percent(42)]]);
-  const calls = lines().filter((l) => l.includes('"span":"rpc.call"')).map((l) => JSON.parse(l) as Readonly<Record<string, unknown>>);
-  const unsupported = calls.filter((l) => l["object"] === "FlagReplicaDO" && l["outcome"] === "unsupported" && l["reason"] === "no_method");
-  // the write: 3 reads, 3 prepares, 3 accepts, 3 stores; then the read: 3 more. Each once through `rpc`, then once the old way.
-  expect([unsupported.length, [...new Set(unsupported.map((l) => l["kind"]))].toSorted((a, b) => (String(a) < String(b) ? -1 : 1)), calls.filter((l) => l["object"] === "" && String(l["site"]).startsWith("flags.") && l["outcome"] === "answered").length]).toEqual([15, ["accept", "prepare", "read", "store"], 15]);
+  const unsupported = lines().filter((l) => l.includes('"span":"rpc.call"') && l.includes('"outcome":"unsupported"') && l.includes('"reason":"no_method"'));
+  // the write: its read, prepare, accept and store of flags-0; then the read's
+  expect([unsupported.length, unsupported.every((l) => l.includes('"object":"FlagReplicaDO"') && l.includes('"attempts":1'))]).toEqual([5, true]);
   heal();
-  // the replicas hold what was written the old way, and the wire method carries on from it
-  expect([await Promise.all([0, 1, 2].map(async (index) => (await heldBy(index))[0])), await setFlags({})]).toEqual([[current + 1, current + 1, current + 1], current + 2]);
+  // flags-0 missed the write, and the next write brings it level
+  expect([await heldBy(0), await setFlags({}), (await heldBy(0))[0]]).toEqual([[current, expect.any(String)], current + 2, current + 2]);
 });

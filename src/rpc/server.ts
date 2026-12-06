@@ -9,8 +9,8 @@
 import { json } from "../core/decode.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, map, none, some } from "../core/option.ts";
-import type { Call, Facts, Protocol, Sink, Tagged, Unsupported, Wire } from "./protocol.ts";
-import { METHOD, receive } from "./protocol.ts";
+import type { Call, Facts, Faults, Protocol, Sink, Tagged, Unsupported, Wire } from "./protocol.ts";
+import { METHOD, injectedError, pause, receive } from "./protocol.ts";
 
 // Where the state lives. `transaction` runs its work atomically (Durable Objects: ctx.storage.transactionSync).
 // `save` is given both states and writes only what differs. `statements`: SQL statements run so far (sqlite.ts
@@ -32,18 +32,28 @@ export type Replies = Readonly<{
 }>;
 
 export type Step<M, R, S> = (stepping: Readonly<{ state: S; message: M }>) => Readonly<{ state: S; reply: R }>;
-export type Serving<M extends Tagged, R, S> = Readonly<{ protocol: Protocol<M, R>; step: Step<M, R, S>; store: Store<S>; replies: Option<Replies>; build: () => string; sink: Sink; now: () => number }>;
-// A step that ran: for the host to log what the application cares about. Not there for a replayed reply.
+// A step that ran and was committed.
 export type Stepped<M, R, S> = Readonly<{ message: M; before: S; after: S; reply: R }>;
-export type Served<M, R, S> = Readonly<{ wire: Wire; stepped: Option<Stepped<M, R, S>> }>;
-// `handle`: the body of the wire method. `apply`: a message from the object itself (or from a method that
-// predates the wire method), through the same state and the same transaction.
-export type Server<M, R, S> = Readonly<{ handle: (call: unknown) => Served<M, R, S>; apply: (message: M) => Stepped<M, R, S> }>;
+// `observe`: told of every step once it is committed, for what the application logs about it (not told of a
+// replayed reply: no step ran). `faults`: the faults to inject (`noFaults` for none).
+export type Serving<M extends Tagged, R, S> = Readonly<{
+  protocol: Protocol<M, R>;
+  step: Step<M, R, S>;
+  store: Store<S>;
+  replies: Option<Replies>;
+  observe: (stepped: Stepped<M, R, S>) => void;
+  faults: Faults;
+  build: () => string;
+  sink: Sink;
+  now: () => number;
+}>;
+// `handle`: the body of the wire method.
+export type Server = Readonly<{ handle: (call: unknown) => Promise<Wire> }>;
 
 // How many (operation, attempt) pairs an object remembers having seen, in memory, to tell a runtime retry.
 const SEEN = 64;
 
-export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replies, build, sink, now }: Serving<M, R, S>): Server<M, R, S> => {
+export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replies, observe, faults, build, sink, now }: Serving<M, R, S>): Server => {
   // A protocol is checked where its server is made: a kind that needs the reply memory needs one to exist.
   if (replies.t === "none" && Object.values(protocol.idempotency).includes("memory")) {
     throw new Error(`rpc server ${protocol.object}: a message kind needs the reply memory and none was given`);
@@ -66,9 +76,9 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
   // The state held in memory moves only once the transaction has returned: a transaction that fails leaves it be.
   const keep = (stepped: Stepped<M, R, S>): Stepped<M, R, S> => {
     held.state = some(stepped.after);
+    observe(stepped);
     return stepped;
   };
-  const apply = (message: M): Stepped<M, R, S> => keep(store.transaction(() => advance(message)));
 
   type Ran = Readonly<{ reply: unknown; replayed: boolean; stepped: Option<Stepped<M, R, S>> }>;
   const run = ({ message, memory, operation_id }: Readonly<{ message: M; memory: Option<Replies>; operation_id: string }>): Ran => {
@@ -89,7 +99,7 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
     return ran;
   };
 
-  const handle = (raw: unknown): Served<M, R, S> => {
+  const handle = async (raw: unknown): Promise<Wire> => {
     const began = now();
     const [statements, loads] = [store.statements(), held.loads];
     const received = receive({ protocol, call: raw });
@@ -98,10 +108,24 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
     const rerun = key !== "" && seen.includes(key);
     seen.push(key);
     seen.splice(0, Math.max(0, seen.length - SEEN));
-    const ran = received.t === "message" ? some(run({ message: received.message, memory: received.idempotency === "memory" ? replies : none, operation_id: received.call.operation_id })) : none;
-    const facts: Facts = { server_build: build(), ran_ms: now() - began, woke: held.loads > loads, sql_statements: store.statements() - statements, replayed: getOr(map(ran, (r) => r.replayed), false), rerun };
+    // A fault to inject, for a message that was understood. A stall is the caller's to inject, not the object's.
+    const asked = received.t === "message" ? faults({ side: "server", object: protocol.object, message_kind: received.message.t, attempt: received.call.attempt, operation_id: received.call.operation_id }) : none;
+    const fault = asked.t === "some" && asked.value.t !== "stall" ? asked.value.t : "";
+    await (asked.t === "some" && asked.value.t === "delay" ? pause(asked.value.ms) : Promise.resolve());
+    const runs = received.t === "message" && !["transient", "overloaded", "fatal", "unsupported"].includes(fault);
+    const ran = received.t === "message" && runs ? some(run({ message: received.message, memory: received.idempotency === "memory" ? replies : none, operation_id: received.call.operation_id })) : none;
+    const facts: Facts = { server_build: build(), ran_ms: now() - began, woke: held.loads > loads, sql_statements: store.statements() - statements, replayed: getOr(map(ran, (r) => r.replayed), false), rerun, fault };
     const refused: Unsupported = received.t === "unsupported" ? received.reason : "unknown_kind";
     const wire: Wire = ran.t === "some" ? { t: "answered", reply: ran.value.reply, facts } : { t: "unsupported", reason: refused, facts };
+    // What an injected fault throws in place of the answer. `reply_lost` throws after the step was committed.
+    const thrown: Option<Error> =
+      fault === "transient" || fault === "reply_lost"
+        ? some(injectedError({ retryable: true, overloaded: false }))
+        : fault === "overloaded"
+          ? some(injectedError({ retryable: true, overloaded: true }))
+          : fault === "fatal"
+            ? some(injectedError({ retryable: false, overloaded: false }))
+            : none;
     const caller_build = getOr(map(from, (c) => c.caller_build), "");
     sink({
       line: "rpc.served",
@@ -111,8 +135,8 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
         object: protocol.object,
         method: METHOD,
         kind: received.t === "message" ? received.message.t : received.kind,
-        outcome: wire.t,
-        ...(wire.t === "unsupported" ? { reason: wire.reason } : {}),
+        outcome: thrown.t === "some" ? "threw" : wire.t,
+        ...(thrown.t === "none" && wire.t === "unsupported" ? { reason: wire.reason } : {}),
         caller_build,
         server_build: facts.server_build,
         skew: caller_build !== "" && caller_build !== facts.server_build,
@@ -121,9 +145,14 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
         sql_statements: facts.sql_statements,
         replayed: facts.replayed,
         rerun,
+        "fault.injected": fault !== "",
+        ...(fault === "" ? {} : { "fault.kind": fault }),
       },
     });
-    return { wire, stepped: andThen(ran, (r) => r.stepped) };
+    if (thrown.t === "some") {
+      throw thrown.value;
+    }
+    return wire;
   };
-  return { handle, apply };
+  return { handle };
 };

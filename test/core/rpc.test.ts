@@ -4,12 +4,13 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "vitest";
 import { int, object } from "../../src/core/decode.ts";
 import type { Option } from "../../src/core/option.ts";
-import { none, some } from "../../src/core/option.ts";
+import { getOr, none, option, some } from "../../src/core/option.ts";
 import type { Client, Namespace, Sent, Wired } from "../../src/rpc/client.ts";
 import { send } from "../../src/rpc/client.ts";
 import type { Policy } from "../../src/rpc/policy.ts";
 import { attemptBound, backoffCeiling, policy, problemsOf, runtimeRetry, schedule, worstCase } from "../../src/rpc/policy.ts";
-import type { Call, Fields, Protocol, Wire } from "../../src/rpc/protocol.ts";
+import type { Call, Fault, Faults, Fields, Protocol, Wire } from "../../src/rpc/protocol.ts";
+import { noFaults } from "../../src/rpc/protocol.ts";
 import type { Replies, Server } from "../../src/rpc/server.ts";
 import { serverOf } from "../../src/rpc/server.ts";
 import type { Sql } from "../../src/rpc/sqlite.ts";
@@ -24,21 +25,24 @@ const step = ({ state, message }: Readonly<{ state: number; message: Message }>)
   return { state: count, reply: { count } };
 };
 
-type Counter = Readonly<{ server: Server<Message, Reply, number>; stored: () => number; loads: () => number; lines: Fields[]; clock: { now: number } }>;
+type Counter = Readonly<{ server: Server; stored: () => number; loads: () => number; lines: Fields[]; clock: { now: number }; chaos: { faults: Faults } }>;
 const counter = (replies: (clock: { now: number }) => Option<Replies>): Counter => {
   const disk = { count: 0, loads: 0 };
   const clock = { now: 1_000 };
   const lines: Fields[] = [];
+  const chaos = { faults: noFaults };
   const server = serverOf<Message, Reply, number>({
     protocol: COUNTER,
     step,
     store: { transaction: (work) => work(), load: () => ((disk.loads += 1), disk.count), save: ({ after }) => void (disk.count = after), statements: () => 0 },
     replies: replies(clock),
+    observe: () => none,
+    faults: (attempt) => chaos.faults(attempt),
     build: () => "build-server",
     sink: ({ fields }) => void lines.push(fields),
     now: () => clock.now,
   });
-  return { server, stored: () => disk.count, loads: () => disk.loads, lines, clock };
+  return { server, stored: () => disk.count, loads: () => disk.loads, lines, clock, chaos };
 };
 const sqlite = (): Sql => {
   const database = new DatabaseSync(":memory:");
@@ -53,16 +57,16 @@ const sqlite = (): Sql => {
 const remembering = (bounds: Readonly<{ max_count: number; max_age_ms: number }>) => (): Option<Replies> => some(sqlReplies({ sql: sqlite(), ...bounds }));
 const call = (message: unknown, operation_id: string): Call => ({ message, call_id: `call-${operation_id}`, operation_id, attempt: 1, caller_build: "build-caller" });
 
-test("the shell: a message is decoded, stepped and answered with the server's facts; what it cannot read is `unsupported`, changes nothing and never throws", () => {
+test("the shell: a message is decoded, stepped and answered with the server's facts; what it cannot read is `unsupported`, changes nothing and never throws", async () => {
   const { server, stored, loads, lines } = counter(remembering({ max_count: 8, max_age_ms: 1_000 }));
-  const first = server.handle(call({ t: "add", by: 2 }, "a"));
-  expect(first.wire).toEqual({ t: "answered", reply: { count: 2 }, facts: { server_build: "build-server", ran_ms: 0, woke: true, sql_statements: 0, replayed: false, rerun: false } });
+  const first = await server.handle(call({ t: "add", by: 2 }, "a"));
+  expect(first).toEqual({ t: "answered", reply: { count: 2 }, facts: { server_build: "build-server", ran_ms: 0, woke: true, sql_statements: 0, replayed: false, rerun: false, fault: "" } });
   // the state is held in memory from then on: no second load, and the same (operation, attempt) again is a re-run
-  const again = server.handle(call({ t: "get" }, "b"));
-  const rerun = server.handle(call({ t: "get" }, "b"));
-  expect([again.wire.facts.woke, loads(), rerun.wire.facts.rerun]).toEqual([false, 1, true]);
+  const again = await server.handle(call({ t: "get" }, "b"));
+  const rerun = await server.handle(call({ t: "get" }, "b"));
+  expect([again.facts.woke, loads(), rerun.facts.rerun]).toEqual([false, 1, true]);
   // version skew, every way a caller can be ahead of (or unlike) the object
-  const unsupported = [call({ t: "reset" }, "c"), call({ t: "add", by: "two" }, "d"), call("add", "e"), { message: { t: "get" } }, "nonsense"].map((raw) => server.handle(raw).wire);
+  const unsupported = await Promise.all([call({ t: "reset" }, "c"), call({ t: "add", by: "two" }, "d"), call("add", "e"), { message: { t: "get" } }, "nonsense"].map((raw) => server.handle(raw)));
   expect(unsupported.map((wire) => (wire.t === "unsupported" ? wire.reason : wire.t))).toEqual(["unknown_kind", "undecodable_message", "unknown_kind", "undecodable_call", "undecodable_call"]);
   expect(stored()).toBe(2);
   expect(lines[0]).toMatchObject({ object: "Counter", kind: "add", outcome: "answered", call_id: "call-a", attempt: 1, caller_build: "build-caller", server_build: "build-server", skew: true, woke: true });
@@ -71,22 +75,22 @@ test("the shell: a message is decoded, stepped and answered with the server's fa
   expect(() => counter(() => none)).toThrow("reply memory");
 });
 
-test("the reply memory: the same operation again gets the reply it got and does not run again, until the memory's bounds are passed", () => {
+test("the reply memory: the same operation again gets the reply it got and does not run again, until the memory's bounds are passed", async () => {
   const { server, stored, clock } = counter(remembering({ max_count: 2, max_age_ms: 1_000 }));
-  const add = (operation_id: string): Wire => server.handle(call({ t: "add", by: 1 }, operation_id)).wire;
-  const [once, twice] = [add("a"), add("a")];
+  const add = (operation_id: string): Promise<Wire> => server.handle(call({ t: "add", by: 1 }, operation_id));
+  const [once, twice] = [await add("a"), await add("a")];
   expect([once.t === "answered" && once.reply, twice.t === "answered" && twice.reply, twice.facts.replayed, stored()]).toEqual([{ count: 1 }, { count: 1 }, true, 1]);
   // past max_count: "a" is the oldest of three and is forgotten, so it runs again
   clock.now += 1;
-  add("b");
+  await add("b");
   clock.now += 1;
-  add("c");
-  expect([add("c").facts.replayed, add("a").facts.replayed, stored()]).toEqual([true, false, 4]);
+  await add("c");
+  expect([(await add("c")).facts.replayed, (await add("a")).facts.replayed, stored()]).toEqual([true, false, 4]);
   // past max_age_ms: remembered, but too old to be believed
   clock.now += 5_000;
-  expect([add("a").facts.replayed, stored()]).toEqual([false, 5]);
+  expect([(await add("a")).facts.replayed, stored()]).toEqual([false, 5]);
   // a naturally idempotent kind never touches the memory
-  expect(server.handle(call({ t: "get" }, "a")).wire.facts.replayed).toBe(false);
+  expect((await server.handle(call({ t: "get" }, "a"))).facts.replayed).toBe(false);
 });
 
 // ---- the policy and its schedule -------------------------------------------------------------------------
@@ -150,7 +154,7 @@ test("the schedule, for 2,000 random policies with every attempt failing: never 
 // `behave`: what the n-th stub's `rpc` does (n from 1).
 const marked = (marks: Readonly<Record<string, boolean>>): Error => Object.assign(new Error("injected"), marks);
 type World = Readonly<{ namespace: Namespace; stubs: Wired[]; options: DurableObjectNamespaceGetDurableObjectOptions[]; lines: Fields[]; client: Client }>;
-const world = (behave: (stub: number, call: Call) => unknown): World => {
+const world = (behave: (stub: number, call: Call) => unknown, faults: Faults = noFaults): World => {
   const stubs: Wired[] = [];
   const options: DurableObjectNamespaceGetDurableObjectOptions[] = [];
   const lines: Fields[] = [];
@@ -165,7 +169,7 @@ const world = (behave: (stub: number, call: Call) => unknown): World => {
     jurisdiction: () => namespace,
   };
   const ids = { next: 0 };
-  const client: Client = { build: () => "build-caller", sink: ({ fields }) => void lines.push(fields), pass: (work) => work(), now: Date.now, random: () => 0, id: () => `id-${(ids.next += 1)}` };
+  const client: Client = { build: () => "build-caller", sink: ({ fields }) => void lines.push(fields), pass: (work) => work(), faults, now: Date.now, random: () => 0, id: () => `id-${(ids.next += 1)}` };
   return { namespace, stubs, options, lines, client };
 };
 const sendTo = (w: World, message: Message): Promise<Sent<Reply>> =>
@@ -177,8 +181,8 @@ test("a second attempt after the first threw is made on a new stub, with the sam
   const w = world((stub, sent) => {
     seen.push(sent);
     // the first stub does the work and then loses the answer: the add has happened
-    const wire = server.handle(sent).wire;
-    return stub === 1 ? Promise.reject(marked({ retryable: true })) : wire;
+    const wire = server.handle(sent);
+    return stub === 1 ? wire.then(() => Promise.reject(marked({ retryable: true }))) : wire;
   });
   const sent = await sendTo(w, { t: "add", by: 5 });
   expect(sent).toMatchObject({ t: "answered", reply: { count: 5 }, attempt: 2, attempts: 2, facts: { replayed: true, server_build: "build-server" } });
@@ -206,9 +210,52 @@ test("what is tried again: a transient error until the attempts run out, an over
 
 test("a hedge: an attempt still out after `after_ms` is joined by the next, on its own stub, and the first answer wins", async () => {
   const { server } = counter(remembering({ max_count: 8, max_age_ms: 60_000 }));
-  const w = world((stub, sent) => (stub === 1 ? new Promise(() => none) : server.handle(sent).wire));
+  const w = world((stub, sent) => (stub === 1 ? new Promise(() => none) : server.handle(sent)));
   const started = Date.now();
   const sent = await send({ client: w.client, protocol: COUNTER, address: { namespace: w.namespace, name: "counter", jurisdiction: none, location_hint: none }, site: "counter", message: { t: "get" }, policy: { ...POLICY, hedge: some({ after_ms: 20 }) }, operation_id: some("mine") });
   expect([sent.t, sent.t === "answered" && sent.attempt, w.stubs.length, Date.now() - started < 90]).toEqual(["answered", 2, 2, true]);
   expect(w.lines[0]).toMatchObject({ hedged: true, answered_by: 2, "attempt.1.outcome": "abandoned", "attempt.2.outcome": "answered", backoff_ms: 0 });
+});
+
+// ---- fault injection: the hook on both sides --------------------------------------------------------------
+// The first attempt of a call gets the fault; the policy allows three attempts, and the object is the counter.
+const firstAttempt = (side: "client" | "server", fault: Fault): Faults => (attempt) => (attempt.side === side && attempt.attempt === 1 ? some(fault) : none);
+const injectedInto = async (side: "client" | "server", fault: Fault): Promise<readonly unknown[]> => {
+  const held = counter(remembering({ max_count: 8, max_age_ms: 60_000 }));
+  held.chaos.faults = side === "server" ? firstAttempt(side, fault) : noFaults;
+  const w = world((_stub, sent) => held.server.handle(sent), side === "client" ? firstAttempt(side, fault) : noFaults);
+  const sent = await sendTo(w, { t: "add", by: 1 });
+  const line = w.lines[0] as Fields;
+  return [sent.t === "answered" ? `answered by ${sent.attempt}` : sent.t === "unsupported" ? sent.reason : sent.t === "error" ? sent.class : sent.ended, held.stored(), w.stubs.length, line["fault.injected"], getOr(option(line["attempt.1.fault"]), ""), held.lines.filter((l) => l["fault.injected"] === true).length];
+};
+
+test("each injected fault takes the path of the real one, on either side, and the call says a fault was injected", async () => {
+  // [outcome, the count stored, stubs made, fault.injected, attempt.1.fault, the object's lines marked injected]
+  // An attempt the caller's side fails, stalls or refuses is never sent, so it makes no stub.
+  expect(await injectedInto("client", { t: "delay", ms: 20 })).toEqual(["answered by 1", 1, 1, true, "client:delay", 0]);
+  expect(await injectedInto("client", { t: "stall" })).toEqual(["answered by 2", 1, 1, true, "client:stall", 0]);
+  expect(await injectedInto("client", { t: "transient" })).toEqual(["answered by 2", 1, 1, true, "client:transient", 0]);
+  expect(await injectedInto("client", { t: "overloaded" })).toEqual(["overloaded", 0, 0, true, "client:overloaded", 0]);
+  expect(await injectedInto("client", { t: "fatal" })).toEqual(["fatal", 0, 0, true, "client:fatal", 0]);
+  expect(await injectedInto("client", { t: "unsupported" })).toEqual(["no_method", 0, 0, true, "client:unsupported", 0]);
+  expect(await injectedInto("server", { t: "delay", ms: 20 })).toEqual(["answered by 1", 1, 1, true, "server:delay", 1]);
+  expect(await injectedInto("server", { t: "transient" })).toEqual(["answered by 2", 1, 2, true, "server:thrown", 1]);
+  expect(await injectedInto("server", { t: "overloaded" })).toEqual(["overloaded", 0, 1, true, "server:thrown", 1]);
+  expect(await injectedInto("server", { t: "fatal" })).toEqual(["fatal", 0, 1, true, "server:thrown", 1]);
+  expect(await injectedInto("server", { t: "unsupported" })).toEqual(["unknown_kind", 0, 1, true, "server:unsupported", 1]);
+  // a stall is the caller's to inject: the object ignores it, and nothing is marked
+  expect(await injectedInto("server", { t: "stall" })).toEqual(["answered by 1", 1, 1, false, "", 0]);
+});
+
+test("a reply lost after the step was committed: an `add`, which is not idempotent, is still applied once, because the next attempt replays the reply", async () => {
+  // lost by the object after its commit, and lost on the way back to the caller: the same for the count
+  expect(await injectedInto("server", { t: "reply_lost" })).toEqual(["answered by 2", 1, 2, true, "server:thrown", 1]);
+  expect(await injectedInto("client", { t: "reply_lost" })).toEqual(["answered by 2", 1, 2, true, "client:reply_lost", 0]);
+  // the control: without a reply memory behind it, the same fault applies the message twice
+  const plain = { count: 0 };
+  const chaos = { faults: firstAttempt("server", { t: "reply_lost" }) };
+  const NAIVE: Protocol<Message, Reply> = { ...COUNTER, idempotency: { get: "natural", add: "natural" } };
+  const server = serverOf<Message, Reply, number>({ protocol: NAIVE, step, store: { transaction: (work) => work(), load: () => plain.count, save: ({ after }) => void (plain.count = after), statements: () => 0 }, replies: none, observe: () => none, faults: (attempt) => chaos.faults(attempt), build: () => "b", sink: () => none, now: Date.now });
+  const sent = await sendTo(world((_stub, call_) => server.handle(call_)), { t: "add", by: 1 });
+  expect([sent.t, plain.count]).toEqual(["answered", 2]);
 });

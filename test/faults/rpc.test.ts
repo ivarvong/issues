@@ -5,15 +5,17 @@ import { exports } from "cloudflare:workers";
 import { afterEach, expect, test, vi } from "vitest";
 import { int } from "../../src/core/decode.ts";
 import * as F from "../../src/core/flags.ts";
-import { none } from "../../src/core/option.ts";
+import { none, some } from "../../src/core/option.ts";
 import { ANYWHERE } from "../../src/core/token.ts";
-import { addressOf, door, send } from "../../src/rpc.ts";
+import { addressOf, door, faults, send } from "../../src/rpc.ts";
 import type { Namespace } from "../../src/rpc/client.ts";
 import { policy } from "../../src/rpc/policy.ts";
-import type { Protocol } from "../../src/rpc/protocol.ts";
+import type { Fault, Protocol } from "../../src/rpc/protocol.ts";
+import { noFaults } from "../../src/rpc/protocol.ts";
 import * as api from "../support/client.ts";
 
 afterEach(() => {
+  faults.decide = noFaults;
   vi.restoreAllMocks();
 });
 const logged = (): (() => readonly string[]) => {
@@ -79,4 +81,20 @@ test("the gateway says when it answered, every call is a line of its own, and an
   // config reads say which record they read
   expect(calls.filter((l) => l["site"] === "config").map((l) => l["kind"])).toContain("revocations");
   expect(said("entity.wake").map((l) => [l["cls"], l["outcome"]])).toEqual([["namespace", "absent"], ["issue", "absent"]]);
+});
+
+// ---- fault injection across a real wire -------------------------------------------------------------------
+const injecting = (side: "client" | "server", fault: Fault): void => {
+  faults.decide = (attempt) => (attempt.side === side && attempt.attempt === 1 && attempt.object === "FlagReplicaDO" ? some(fault) : none);
+};
+test("a fault injected at a real object reaches the caller as the real one would: classified, retried or not, and marked on both lines", async () => {
+  const lines = logged();
+  const read = async (fault: Fault): Promise<string> => {
+    injecting("server", fault);
+    const sent = await send({ protocol: F.REPLICA_PROTOCOL, address: replica, site: "flags.replica.0", message: { t: "read" }, policy: QUICK, operation_id: none });
+    return sent.t === "answered" ? `answered by ${sent.attempt}` : sent.t === "unsupported" ? sent.reason : sent.t === "error" ? sent.class : sent.ended;
+  };
+  expect([await read({ t: "transient" }), await read({ t: "reply_lost" }), await read({ t: "overloaded" }), await read({ t: "fatal" }), await read({ t: "unsupported" }), await read({ t: "delay", ms: 30 })]).toEqual(["answered by 2", "answered by 2", "overloaded", "fatal", "unknown_kind", "answered by 1"]);
+  const marked = (span: string): number => lines().filter((l) => l.includes(`"span":"${span}"`) && l.includes('"fault.injected":true')).length;
+  expect([marked("rpc.call"), marked("rpc.served")]).toEqual([6, 6]);
 });
