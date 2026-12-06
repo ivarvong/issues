@@ -43,6 +43,17 @@ export const accountName = (a: Account): string => `account:${EPOCH}/${a}`;
 export const issuePool = (a: Account, n: Namespace): string => `idx:${EPOCH}/${a}/${n}`;
 export const namespacePool = (a: Account): string => `idx:${EPOCH}/${a}`;
 export const shardName = (pool: string, n: number): string => `${pool}#${n}`;
+// From an object's name back to what it names: a shard's row is filed under its entity's object name, so a
+// walk over a shard (the export) reads names here. none: not a namespace of this account, or not an issue of
+// this account and namespace.
+export const namespaceIn = ({ account: a, name }: Readonly<{ account: Account; name: string }>): Option<Namespace> => {
+  const prefix = `namespace:${EPOCH}/${a}/`;
+  return andThen(when(name.startsWith(prefix), () => name.slice(prefix.length)), namespace);
+};
+export const keyIn = ({ account: a, namespace: n, name }: Readonly<{ account: Account; namespace: Namespace; name: string }>): Option<Key> => {
+  const prefix = `issue:${EPOCH}/${a}/${n}/`;
+  return andThen(when(name.startsWith(prefix), () => name.slice(prefix.length)), key);
+};
 
 // `idx:{account}/{namespace}#{n}` -> pool and shard number. Names cannot contain '#', so the last '#' is the separator.
 export type ShardRef = Readonly<{ pool: string; n: number }>;

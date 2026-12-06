@@ -20,6 +20,7 @@ export type Route =
   | Readonly<{ t: "faults_get" }>
   | Readonly<{ t: "faults_put" }>
   | Readonly<{ t: "faults_kill" }>
+  | Readonly<{ t: "account_export" }>
   | Readonly<{ t: "namespace_list" }>
   | Readonly<{ t: "namespace_create"; namespace: Namespace; display_name: string }>
   | Readonly<{ t: "namespace_get"; namespace: Namespace }>
@@ -61,6 +62,7 @@ const table: readonly Readonly<{ method: string; pattern: string; make: (vars: V
   { method: "DELETE", pattern: "/v1/faults", make: () => some({ t: "faults_kill" }) },
   { method: "GET", pattern: "/v1/accounts/:account/flags", make: (x) => some({ t: "overrides_get", account: v(x, "account") }) },
   { method: "PUT", pattern: "/v1/accounts/:account/flags", make: (x) => some({ t: "overrides_put", account: v(x, "account") }) },
+  { method: "GET", pattern: "/v1/export", make: () => some({ t: "account_export" }) },
   { method: "GET", pattern: "/v1/namespaces", make: () => some({ t: "namespace_list" }) },
   { method: "PUT", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_create", namespace, display_name: v(x, "namespace") })) },
   { method: "GET", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_get", namespace })) },
@@ -111,6 +113,7 @@ export type Op =
   | "namespace.patch"
   | "namespace.list"
   | "namespace.audit"
+  | "account.export"
   | "token.mint"
   | "token.revoke"
   | "flags.get"
@@ -147,6 +150,9 @@ export const need = (r: Route): Need => {
       return { op: "faults.put", action: "admin", resource: account };
     case "faults_kill":
       return { op: "faults.kill", action: "admin", resource: account };
+    // Everything the account owns: only a token that reads the whole account (scope `*`) covers it.
+    case "account_export":
+      return { op: "account.export", action: "read", resource: account };
     case "namespace_list":
       return { op: "namespace.list", action: "read", resource: account };
     case "namespace_create":
