@@ -5,7 +5,7 @@ Flags for this service's own behaviour, set by an operator and targeted at accou
 | Where | What |
 |---|---|
 | [`src/core/flags.ts`](../src/core/flags.ts) | the registry, the two records, evaluation, the replica's part in a write (`replicaStep`), validation. Pure |
-| [`src/do/flag-replica.ts`](../src/do/flag-replica.ts) | `FlagReplicaDO`: one replica of the global ruleset |
+| [`src/do/flag-replica.ts`](../src/do/flag-replica.ts) | `FlagReplicaDO`: one replica of the global ruleset, served through the RPC library ([rpc.md](rpc.md)): one wire method, the messages `read`, `prepare`, `accept`, `store` |
 | [`src/do/account-config.ts`](../src/do/account-config.ts) | the account's overrides, beside its pool and revocation records |
 | [`src/entry/flags.ts`](../src/entry/flags.ts) | asking the three replicas; the operator's read and write protocol |
 | [`src/entry/config.ts`](../src/entry/config.ts) | the two cached routes, and how a request loads the records |
@@ -193,7 +193,7 @@ An account's overrides are written by one object in one transaction, so that wri
 |---|---|---|
 | A request's wait for a flag record | 50 ms | `LIMITS.rpc_flags_ms` |
 | The read itself, behind the request | 1 s | `LIMITS.rpc_flags_fill_ms` |
-| One replica read, prepare, accept or store | 300 ms | `LIMITS.rpc_flag_replica_ms` |
+| One replica read, prepare, accept or store | 300 ms in all, with one more attempt on a new stub inside it if the first failed at once with a transient error | `LIMITS.rpc_flag_replica_ms`, `REPLICA_POLICY` in `src/entry/flags.ts` |
 | The overrides read behind the cache, and the operator's calls to the account object | 1 s | `LIMITS.rpc_config_source_ms` |
 | Global ruleset | 256 KiB | `FLAG_LIMITS.ruleset_bytes` |
 | Account overrides | 16 KiB, 100 issues per flag | `FLAG_LIMITS` |
