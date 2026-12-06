@@ -15,6 +15,7 @@ import type { Option } from "../core/option.ts";
 import { getOr, map, none, some, somes } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { Location } from "../core/token.ts";
+import { costIn, sum } from "../core/cost.ts";
 import type { Touched } from "../core/types.ts";
 import type { Asked, ReplicaSite } from "../rpc.ts";
 import { addressOf, ask, send } from "../rpc.ts";
@@ -47,10 +48,10 @@ type Telling = Readonly<{ ctx: Ctx; replica: Replica; site: ReplicaSite | "flags
 // The only way this file reaches a replica.
 const tell = async ({ ctx, replica, site, message }: Telling): Promise<Asked<Told>> => {
   const sent = await send({ protocol: F.REPLICA_PROTOCOL, address: addressOf({ namespace: ctx.exports.FlagReplicaDO, place: place(replica), name: replica.name }), site, message, policy: REPLICA_POLICY, operation_id: none });
-  const told = (reply: F.ReplicaReply): Asked<Told> => ({ t: "answered", value: { reply, touched: [{ cls: "config", name: replica.name, via: "direct" }] } });
   switch (sent.t) {
     case "answered":
-      return told(sent.reply);
+      // What the call cost: every attempt is a billed request, and the replica counted its own statements and rows.
+      return { t: "answered", value: { reply: sent.reply, touched: [{ cls: "config", name: replica.name, via: "direct", cost: { requests: sent.attempts, statements: sent.facts.sql_statements, rows_read: sent.facts.rows_read, rows_written: sent.facts.rows_written, alarms_set: 0 } }] } };
     case "unsupported":
       return { t: "error" };
     case "timeout":
@@ -115,7 +116,9 @@ const lagging = (answers: readonly ReplicaAnswer[], chosen: F.Ruleset): readonly
 // stored, so repair never spreads a ruleset that was not chosen.
 export const repair = (ctx: Ctx, answers: readonly ReplicaAnswer[], chosen: F.Ruleset): void => lagging(answers, chosen).forEach((replica) => ctx.waitUntil(storeTo(ctx, replica, chosen)));
 
-const distinct = (touched: Touched): Touched => touched.filter((t, i) => touched.findIndex((other) => other.name === t.name) === i);
+// One entry per object, carrying the cost of every call made to it.
+const distinct = (touched: Touched): Touched =>
+  touched.filter((t, i) => touched.findIndex((other) => other.name === t.name) === i).map((t) => ({ ...t, cost: sum(touched.filter((other) => other.name === t.name).map(costIn)) }));
 
 // ---- the operator's read and write -------------------------------------------------------------------
 

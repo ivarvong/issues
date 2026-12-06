@@ -736,7 +736,25 @@ Every RPC method returns `touched`. The gateway and `ListEntry` concatenate what
 
 ## Telemetry
 
-Use Workers Observability only. Tracing is automatic for RPC calls into Durable Objects, so a trace already shows which objects an operation touched. The work here is a small fixed vocabulary of attributes and a set of queries that must stay empty or under a bound.
+Use Workers Observability only. Tracing is automatic for RPC calls into Durable Objects, so a trace already shows which objects an operation touched. The work here is a small fixed vocabulary of attributes, one wide event per unit of work, and a set of queries that must stay empty or under a bound.
+
+### One wide event per unit of work
+
+A unit of work is one invocation: a gateway request, a run of a cached entrypoint, an object's method call or alarm. Each writes exactly one wide event, a log line that begins with every attribute set on its span while it ran and then states its own. [docs/internals.md](docs/internals.md), "Cost", lists every field with an example of each and says what is not captured.
+
+| Event (`span`) | Written | Carries |
+|---|---|---|
+| `gateway` | when the response is returned | identity (`op`, `account`, `namespace`, `token.id`), `outcome`, `status`, `build`, `answer_ms` and where it went (`authentication_ms`, `config_reads_ms`, `entity_ms`, `list_ms`, and the sums by site), `touch.*`, and the request's cost as its objects reported it back: `cost.do_requests`, `cost.statements`, `cost.rows_read`, `cost.rows_written`, `cost.alarms_set`, and `cost.<class>.requests`, `.rows_read`, `.rows_written` for each class reached |
+| `object` | when the invocation is over, the work behind its reply included | `object` (the class), `method` (or `alarm`), `outcome`, `build`, `jurisdiction`, `account` and `namespace` for an entity that exists, `ran_ms`, `downstream.count` and `downstream_ms` (calls it made), `background_ms`, and everything it used: `cost.statements`, `cost.rows_read`, `cost.rows_written`, `cost.alarms_set`, `cost.alarms_deleted`, `cost.active_ms` (wall time it kept the object active: the proxy for billed duration) |
+| `entry` | when `ListEntry` or `ConfigEntry` has run (a cache miss) | `entrypoint`, `read`, `outcome`, `status`, `build`, `took_ms`, `downstream.count`, `downstream_ms`, a list's statistics, and `cost.*` as on the gateway's event |
+
+Rules for cost:
+
+- **One counted port.** Every Durable Object class runs every SQL statement through `metered` (`src/do/sql.ts`). It runs the statement to its end before reading the cursor's `rowsRead` and `rowsWritten`, because the final value is the one billed. One statement per `exec`. No object uses the key-value API. `setAlarm` and `deleteAlarm` are called only through `src/do/invocation.ts`, which counts them.
+- **Every public method and alarm of every class runs inside `invoked`** (`src/do/invocation.ts`): that is what counts it and writes its event.
+- **Cost travels back on `touched`.** The first entry of a reply's `touched` is the object that replied, and carries its `cost` as of the reply. An object that calls another passes that entry's cost on. A library-based object reports through the library's facts (`rows_read`, `rows_written`).
+- **Additive across version skew.** An entry with no `cost`, or a cost or facts with a field missing, is read as one request that used nothing: read costs only through `costIn` (`src/core/cost.ts`).
+- **What happens after the reply does not travel back.** It is on the object's own event, and totals for reconciling with the bill come from `object` events, not from `gateway` events.
 
 ### Setup
 
@@ -764,12 +782,12 @@ Use Workers Observability only. Tracing is automatic for RPC calls into Durable 
 
 ### Attributes elsewhere
 
-- **`ListEntry` root span:** `pool.k`, `shards.read`, `rows.fetched`, `rows.returned`, `refills`, `pool.refetched`.
+- **`ListEntry` root span:** `pool.k`, `shards.read`, `rows.fetched`, `rows.returned`, `refills`, `pool.refetched` (also on its `entry` event).
 - **Each Durable Object method:** `method`, `outcome`, and for entities `revision` and `indexed_revision`.
 - **Each `put` and `remove`:** `id` and `revision`, so shard spans can be matched to an entity when they are not in the same trace.
-- **Every RPC is one `rpc.call` line of its own**, written by the caller and keyed by `call_id`, so several calls to one site in one request never overwrite each other. Every call has `site`, `object` and `kind` (empty for a call that is not yet on the RPC library, except a config read's kind), `outcome`, `took_ms`, `bound_ms`, `caller_build` and `server_build`. A call made through the library ([docs/rpc.md](docs/rpc.md)) adds: `ended` (which limit ended it), `attempts`, `answered_by`, `hedged`, `backoff_ms`, each attempt's `attempt.N.outcome` and `attempt.N.ms`, `skew` (the builds differ), the object's own facts `ran_ms`, `woke` (it loaded its state from storage for this call), `sql_statements`, `replayed`, and `transit_ms` (the answering attempt less `ran_ms`). A call that was not answered is also one `rpc.unanswered` line; a second send of a hedged call that is not on the library is one `rpc.hedged` line.
-- **Every RPC is also summed on the span it was made from,** by site: `rpc.<site>.count`, `rpc.<site>.total_ms`, `rpc.<site>.max_ms`. The sums are per invocation of an entrypoint (the gateway, `ListEntry`, `ConfigEntry`) and include what runs behind the answer. A call made from inside an object has its line and no sum.
-- **Each call served by a library-based object** is one `rpc.served` line, and the same fields on the object's span under `rpc.`: `call_id`, `attempt`, `object`, `kind`, `outcome` (`answered`, `unsupported` with a `reason`), both builds and `skew`, `ran_ms`, `woke`, `sql_statements`, `replayed`, `rerun` (the same attempt arrived twice: a retry by the runtime).
+- **Every RPC is one `rpc.call` line of its own**, written by the caller and keyed by `call_id`, so several calls to one site in one request never overwrite each other. Every call has `site`, `object` and `kind` (empty for a call that is not yet on the RPC library, except a config read's kind), `outcome`, `took_ms`, `bound_ms`, `caller_build` and `server_build`. A call made through the library ([docs/rpc.md](docs/rpc.md)) adds: `ended` (which limit ended it), `attempts`, `answered_by`, `hedged`, `backoff_ms`, each attempt's `attempt.N.outcome` and `attempt.N.ms`, `skew` (the builds differ), the object's own facts `ran_ms`, `woke` (it loaded its state from storage for this call), `sql_statements`, `rows_read`, `rows_written`, `replayed`, and `transit_ms` (the answering attempt less `ran_ms`). A call that was not answered is also one `rpc.unanswered` line; a second send of a hedged call that is not on the library is one `rpc.hedged` line.
+- **Every RPC is also summed on the span it was made from,** by site: `rpc.<site>.count`, `rpc.<site>.total_ms`, `rpc.<site>.max_ms`. The sums are per unit of work (a gateway request, a run of `ListEntry` or `ConfigEntry`, an object's invocation), include what runs behind the answer, and are on the unit's wide event.
+- **Each call served by a library-based object** is one `rpc.served` line, and the same fields on the object's span under `rpc.`: `call_id`, `attempt`, `object`, `kind`, `outcome` (`answered`, `unsupported` with a `reason`), both builds and `skew`, `ran_ms`, `woke`, `sql_statements`, `rows_read`, `rows_written`, `replayed`, `rerun` (the same attempt arrived twice: a retry by the runtime).
 - **The gateway's line and span carry `answer_ms`:** the time until the response was returned. The span's own duration also covers `waitUntil` work, so it is not what the client waited.
 - **An issue or namespace object that had to load its state from SQL** (a wake) marks its span `entity.woke` and writes one `entity.wake` line (`cls`, `outcome`: `live` or `absent`).
 - **Reads through the cache are summed by kind,** like calls: `read.cache.<kind>.count`, `.total_ms`, `.max_ms` on the caller's span (kinds `namespace`, `revocations`, `flags`, `overrides`, `pool`, `list`) and `read.origin.<kind>.*` on the entrypoint's. Each is also one `read` line.
@@ -794,6 +812,7 @@ Save these in the Query Builder. The first five must return zero rows.
 | Collapsing | `ListEntry` invocations divided by gateway spans with `op = issue.list` |
 | Visibility | `index_lag_ms` at p99 and maximum, and the count of `indexed = false` |
 | Pagination cost | `rows.fetched / rows.returned` |
+| Cost by operation and by object method | `node bin/cost.ts`: rows read, rows written, billed requests and active time, with an estimate per million at list prices |
 
 ### Canary and audit
 
@@ -808,6 +827,7 @@ All decision logic lives in pure functions under `src/core`. Durable Object clas
 src/
   core/                 no Cloudflare imports, no I/O, no clock, no randomness
     types.ts            Outcome, Row, Touched, PoolRecord, messages, effects
+    cost.ts             what a call to an object cost, and how it is read back across version skew
     names.ts            normalize, validate, Durable Object names
     token.ts            parse, verify, authorize, mint
     entity.ts           transitions for IssueDO and NamespaceDO, index sync, re-homing
@@ -817,6 +837,8 @@ src/
     merge.ts            top-k merge, dedupe, cursor, fetch size, ETag
   do/
     issue.ts  namespace.ts  shard.ts  account-config.ts  flag-replica.ts
+    sql.ts              the one counted SQL port every class uses, and decoded reads
+    invocation.ts       one object invocation as a unit of work: counted, cost on the reply, one wide event
   entry/
     gateway.ts  list.ts  config.ts  canary.ts
   rpc/                  the RPC library: protocol, policy, client, server (docs/rpc.md). Nothing in it knows this service

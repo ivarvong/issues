@@ -49,6 +49,7 @@ const namespaceRow = object({
 
 const kind: Kind = {
   cls: "namespace",
+  object: "NamespaceDO",
   ddl: DDL,
   selfName: (i) => andThen(names.account(i.account), (a) => map(names.namespace(i.namespace), (n) => names.namespaceName(a, n))),
   load: (sql, identity) =>
@@ -105,6 +106,9 @@ export class NamespaceDO extends EntityDO {
   }
 
   create(i: CreateNamespace): Promise<EntityReply> {
+    return this.served({ method: "create", work: () => this.creating(i) });
+  }
+  private creating(i: CreateNamespace): Promise<EntityReply> {
     const identity = { account: i.account, namespace: i.namespace, id: i.namespace, display: i.display_name, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
     const refusal = this.gate(this.createdWith(i.create_token, i.hash), false);
     return refusal.t === "some" ? Promise.resolve(this.refused(refusal.value)) : this.request({
@@ -117,10 +121,13 @@ export class NamespaceDO extends EntityDO {
   }
 
   get(): Promise<EntityReply> {
-    return this.request({ t: "get" }, true);
+    return this.served({ method: "get", work: () => this.request({ t: "get" }, true) });
   }
 
   patch(i: PatchNamespace): Promise<EntityReply> {
+    return this.served({ method: "patch", work: () => this.patching(i) });
+  }
+  private patching(i: PatchNamespace): Promise<EntityReply> {
     const seen = this.seen(i.op, i.hash);
     return seen === "different"
       ? Promise.resolve(this.refused("key_reused"))

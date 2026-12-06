@@ -13,9 +13,9 @@ import { buildId, injecting, sinkServed } from "../rpc.ts";
 import type { Wire } from "../rpc/protocol.ts";
 import type { Stepped as RpcStepped } from "../rpc/server.ts";
 import { serverOf } from "../rpc/server.ts";
-import { counted } from "../rpc/sqlite.ts";
 import { annotate } from "../telemetry.ts";
-import { hasTable, one } from "./sql.ts";
+import { invoked, uncarried } from "./invocation.ts";
+import { hasTable, metered, one } from "./sql.ts";
 
 const DDL = [
   "CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, change_id TEXT NOT NULL, flags TEXT NOT NULL)",
@@ -29,7 +29,8 @@ const proposalOf: Decoder<F.Proposal> = (u) => map(object({ version: int, promis
 type Stepped = RpcStepped<F.ReplicaMessage, F.ReplicaReply, F.Replica>;
 
 export class FlagReplicaDO extends DurableObject {
-  private readonly database = counted(this.ctx.storage.sql);
+  // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
+  private readonly database = metered(this.ctx.storage.sql);
   // The object as a server: one pure step (core/flags.ts `replicaStep`) between a load and a save, in one
   // transaction. Reading a replica that was never written writes nothing; the tables are made by its first change.
   private readonly server = serverOf<F.ReplicaMessage, F.ReplicaReply, F.Replica>({
@@ -51,7 +52,7 @@ export class FlagReplicaDO extends DurableObject {
           sql.exec("INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VALUES (1, ?, ?, ?)", proposal.version, JSON.stringify(proposal.promised), JSON.stringify(proposal.accepted.t === "some" ? [proposal.accepted.value] : [])),
         );
       },
-      statements: this.database.statements,
+      spent: this.database.spent,
     },
     replies: none, // every message is naturally idempotent
     observe: (stepped) => this.noted(stepped),
@@ -76,8 +77,10 @@ export class FlagReplicaDO extends DurableObject {
   }
 
   // The wire method: every message this object takes arrives here (src/rpc, docs/rpc.md).
+  // One invocation like every other object's: its cost travels back in the library's facts (`rpc.served`
+  // has the call's own fields), and its wide event is written by `invoked`.
   rpc(call: unknown): Promise<Wire> {
-    return this.server.handle(call);
+    return invoked({ ctx: this.ctx, object: "FlagReplicaDO", method: "rpc", work: () => this.server.handle(call), outcome: (wire) => wire.t, identity: () => ({}), carry: uncarried });
   }
 
   // The runtime may run `rpc` again when it cannot tell whether a call arrived. That is sound because every

@@ -1,22 +1,40 @@
-// The server's ports on a Durable Object's SQLite: statements counted, and the reply memory as a table.
+// The server's ports on a Durable Object's SQLite: statements and their rows counted, and the reply memory as a table.
 // `Sql` is the one method of SqlStorage this needs, so node's own SQLite can stand in for it in a test.
-import { int, object, str } from "../core/decode.ts";
-import { head, somes } from "../core/option.ts";
+import { int, num, object, str } from "../core/decode.ts";
+import { andThen, getOr, head, option, somes } from "../core/option.ts";
 import type { Replies } from "./server.ts";
 
 export type Sql = { exec(query: string, ...bindings: unknown[]): { toArray(): unknown[] } };
 
-// The same database, counting every statement run through it.
-export const counted = (sql: Sql): Readonly<{ sql: Sql; statements: () => number }> => {
-  const run = { statements: 0 };
+// What statements cost in storage: how many ran, and the rows they read and wrote as their cursors counted them.
+export type Spent = Readonly<{ statements: number; rows_read: number; rows_written: number }>;
+export const NOTHING_SPENT: Spent = { statements: 0, rows_read: 0, rows_written: 0 };
+// A cursor's own count (SqlStorageCursor: `rowsRead`, `rowsWritten`). A database that does not count (node's
+// own SQLite, in a test) reads as 0.
+const countOf = ({ cursor, name }: Readonly<{ cursor: object; name: string }>): number => getOr(andThen(option(Reflect.get(cursor, name) as unknown), num), 0);
+
+// The same database, counting every statement run through it and the rows each read and wrote.
+// Cloudflare: a cursor's counts "may increase as you iterate the cursor", and "the final value is used for SQL
+// billing". So every statement is run to its end HERE (`toArray`) before its counts are read, whatever the
+// caller does with the result: no cursor is ever left part-read, and what is counted is what is billed.
+// One statement per `exec`: for several in one string the cursor is the last one's, and the rest would go
+// uncounted. `spent`: the totals since this port was made. `tell`: told of each statement as it ends, so that
+// whoever wired the port can charge it to the invocation that ran it.
+export type Counted = Readonly<{ sql: Sql; spent: () => Spent }>;
+export const counted = ({ sql, tell }: Readonly<{ sql: Sql; tell: (statement: Spent) => void }>): Counted => {
+  const run = { spent: NOTHING_SPENT };
   return {
     sql: {
       exec: (query, ...bindings) => {
-        run.statements += 1;
-        return sql.exec(query, ...bindings);
+        const cursor = sql.exec(query, ...bindings);
+        const rows = cursor.toArray();
+        const statement: Spent = { statements: 1, rows_read: countOf({ cursor, name: "rowsRead" }), rows_written: countOf({ cursor, name: "rowsWritten" }) };
+        run.spent = { statements: run.spent.statements + 1, rows_read: run.spent.rows_read + statement.rows_read, rows_written: run.spent.rows_written + statement.rows_written };
+        tell(statement);
+        return { toArray: () => rows };
       },
     },
-    statements: () => run.statements,
+    spent: () => run.spent,
   };
 };
 

@@ -13,6 +13,7 @@ import * as M from "../core/merge.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, map, match, none, option, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
+import { ONE_CALL, costIn } from "../core/cost.ts";
 import type { Touch, Touched } from "../core/types.ts";
 import type { Place } from "../core/token.ts";
 import { bounded, hedged, origin, placeFrom, stubOf } from "../rpc.ts";
@@ -31,15 +32,16 @@ const read = <R>(work: () => R | Promise<R>): Promise<Option<R>> => hedged({ sit
 
 const perform = async ({ ctx, place, pool, effect: e }: Target & Readonly<{ effect: M.ListEffect }>): Promise<Answered> => {
   const shard = (name: string) => stubOf({ namespace: ctx.exports.IndexShard, place, name, bound_ms: LIMITS.rpc_shard_read_ms });
-  const touch = (name: string): Touched => [{ cls: "shard", name, via: "direct" }];
+  // What the read cost, as the shard said on its own entry (nothing said, or no answer: one call).
+  const touch = (name: string, answer: Option<Readonly<{ touched: Touched }>>): Touched => [{ cls: "shard", name, via: "direct", cost: getOr(map(answer, (a) => costIn(a.touched[0])), ONE_CALL) }];
   switch (e.t) {
     case "top": {
       const a = await read(() => shard(e.shard).top({ shard: e.shard, q: e.q }));
-      return { msg: { t: "read", shard: e.shard, result: a }, touched: touch(e.shard) };
+      return { msg: { t: "read", shard: e.shard, result: a }, touched: touch(e.shard, a) };
     }
     case "summary": {
       const a = await read(() => shard(e.shard).summary({ shard: e.shard }));
-      return { msg: { t: "read", shard: e.shard, result: map(a, (s) => ({ ...s, rows: [] })) }, touched: touch(e.shard) };
+      return { msg: { t: "read", shard: e.shard, result: map(a, (s) => ({ ...s, rows: [] })) }, touched: touch(e.shard, a) };
     }
     case "fetch_pool": {
       const r = await readPoolVersion({ ctx, place, pool, version: e.version, now: Date.now() });
@@ -124,7 +126,7 @@ const noStore = (status: number, code: string, touched: Touched): Response =>
 
 export class ListEntry extends WorkerEntrypoint {
   override fetch(request: Request): Promise<Response> {
-    return origin({ read: "list", place: placeFrom(new URL(request.url)), work: () => this.serve(request) });
+    return origin({ entrypoint: "ListEntry", read: "list", place: placeFrom(new URL(request.url)), work: () => this.serve(request) });
   }
 
   private async serve(request: Request): Promise<Response> {

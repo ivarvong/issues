@@ -61,6 +61,7 @@ const commentRow: Decoder<E.Comment> = object({ seq: int, op: str, hash: str, au
 
 const kind: Kind = {
   cls: "issue",
+  object: "IssueDO",
   ddl: DDL,
   selfName: (i) =>
     andThen(names.account(i.account), (a) => andThen(names.namespace(i.namespace), (n) => map(names.key(i.id), (k) => names.issueName(a, n, k)))),
@@ -134,10 +135,13 @@ export class IssueDO extends EntityDO {
   }
 
   private comment(seq: number): Option<E.Comment> {
-    return this.exists() ? one({ sql: this.ctx.storage.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE seq = ?", bindings: [seq] }) : none;
+    return this.exists() ? one({ sql: this.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE seq = ?", bindings: [seq] }) : none;
   }
 
   create(i: CreateIssue): Promise<EntityReply> {
+    return this.served({ method: "create", work: () => this.creating(i) });
+  }
+  private creating(i: CreateIssue): Promise<EntityReply> {
     const identity = { account: i.account, namespace: i.namespace, id: i.key, display: i.display_key, create_token: i.create_token, create_hash: i.hash, creator: i.creator };
     const refusal = this.gate(this.createdWith(i.create_token, i.hash), i.archived);
     return refusal.t === "some"
@@ -153,10 +157,13 @@ export class IssueDO extends EntityDO {
   }
 
   get(): Promise<EntityReply> {
-    return this.request({ t: "get" }, true);
+    return this.served({ method: "get", work: () => this.request({ t: "get" }, true) });
   }
 
   patch(i: PatchIssue): Promise<EntityReply> {
+    return this.served({ method: "patch", work: () => this.patching(i) });
+  }
+  private patching(i: PatchIssue): Promise<EntityReply> {
     const seen = this.seen(i.op, i.hash);
     const refusal = this.gate(seen, i.archived);
     return refusal.t === "some"
@@ -165,22 +172,30 @@ export class IssueDO extends EntityDO {
   }
 
   addComment(i: Readonly<{ op: string; hash: string; author: string; body: string; archived: boolean; await_index: boolean }>): Promise<CommentReply> {
-    const replay = this.exists() ? one({ sql: this.ctx.storage.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE op = ?", bindings: [i.op] }) : none;
-    return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, { archived: i.archived, await_index: awaitIndexOf(i) });
+    return this.served({
+      method: "addComment",
+      work: () => {
+        const replay = this.exists() ? one({ sql: this.sql, decoder: commentRow, query: "SELECT * FROM comment WHERE op = ?", bindings: [i.op] }) : none;
+        return this.commentRequest({ t: "comment_add", op: i.op, hash: i.hash, author: i.author, body: i.body, replay }, { archived: i.archived, await_index: awaitIndexOf(i) });
+      },
+    });
   }
 
   editComment(i: Readonly<{ op: string; seq: number; body: string; archived: boolean }>): Promise<CommentReply> {
-    return this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) }, { archived: i.archived, await_index: true });
+    return this.served({ method: "editComment", work: () => this.commentRequest({ t: "comment_edit", op: i.op, body: i.body, existing: this.comment(i.seq) }, { archived: i.archived, await_index: true }) });
   }
 
   removeComment(i: Readonly<{ op: string; seq: number; archived: boolean; await_index: boolean }>): Promise<CommentReply> {
-    return this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, { archived: i.archived, await_index: awaitIndexOf(i) });
+    return this.served({ method: "removeComment", work: () => this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, { archived: i.archived, await_index: awaitIndexOf(i) }) });
   }
 
   // One page: at most `limit` comments and at most LIMITS.comment_page_bytes of body text, and never fewer
   // than one comment when one follows `after`. The inner LIMIT bounds what is read; the running sum of body
   // bytes then cuts the page (the first row's sum is its own length, so it always passes).
-  listComments(i: Readonly<{ after: number; limit: number }>): CommentsReply {
+  listComments(i: Readonly<{ after: number; limit: number }>): Promise<CommentsReply> {
+    return this.served({ method: "listComments", work: () => this.commentsListed(i) });
+  }
+  private commentsListed(i: Readonly<{ after: number; limit: number }>): CommentsReply {
     const comments = this.comments(
       commentRow,
       `SELECT seq, op, hash, author, body, created_at, updated_at FROM (

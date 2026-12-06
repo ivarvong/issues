@@ -2,6 +2,7 @@
 // In test mode every response lists its touches in X-Touched. Only `via: "direct"` is counted: vitest does
 // not run Workers Cache, so every cached config read misses here and shows as `cache_miss`.
 import { expect, test } from "vitest";
+import { ONE_CALL } from "../../src/core/cost.ts";
 import { getOr, map, none } from "../../src/core/option.ts";
 import type { Touched } from "../../src/core/types.ts";
 import { call, get, header, idem, mint, send, world } from "../support/client.ts";
@@ -19,7 +20,7 @@ const direct = (got: Got): Counts => getOr(map(got.touched, count), MISSING);
 
 test("minting a token touches nothing, by any route", async () => {
   const minted = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "acme", scope: "*", actions: ["read"], ttl_seconds: 60 });
-  expect([minted.status, getOr(minted.touched, [{ cls: "config", name: "missing header", via: "direct" }])]).toEqual([201, []]);
+  expect([minted.status, getOr(minted.touched, [{ cls: "config", name: "missing header", via: "direct", cost: ONE_CALL }])]).toEqual([201, []]);
 });
 
 test("revoking a token touches the account config object once", async () => {

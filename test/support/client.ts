@@ -1,6 +1,7 @@
 // A client for the Worker under test: every call goes through the gateway's fetch, as a real request would.
 import { exports } from "cloudflare:workers";
-import { array, json, object, oneOf, str } from "../../src/core/decode.ts";
+import { touchedOf } from "../../src/core/cost.ts";
+import { json, object, str } from "../../src/core/decode.ts";
 import type { Decoder } from "../../src/core/decode.ts";
 import { andThen, getOr, map, none, option, some } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
@@ -11,7 +12,6 @@ import { TEST_MAGIC_TOKEN } from "./fixtures.ts";
 export type Got = Readonly<{ status: number; body: Option<unknown>; headers: Headers; touched: Option<Touched> }>;
 type Headers_ = Readonly<Record<string, string>>;
 
-const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "namespace", "shard", "config"]), name: str, via: oneOf(["direct", "cache_miss"]) }));
 
 export const call = async (token: string, method: string, path: string, body: Option<unknown>, headers: Headers_): Promise<Got> => {
   const init = { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers } };

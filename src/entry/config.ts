@@ -12,13 +12,14 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Aged, Memo } from "../cache.ts";
 import { memo, fresh } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, int, intOf, json, maybe, object, oneOf, str } from "../core/decode.ts";
+import { array, bool, int, intOf, json, maybe, object, str } from "../core/decode.ts";
 import * as F from "../core/flags.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, lookup, map, match, none, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import type { Revocations } from "../core/token.ts";
+import { touchedOf } from "../core/cost.ts";
 import type { Touched } from "../core/types.ts";
 import { poolRecordOf } from "../do/account-config.ts";
 import type { Place } from "../core/token.ts";
@@ -167,15 +168,15 @@ export class ConfigEntry extends WorkerEntrypoint {
     annotate("config.read", { route });
     switch (sound ? route : "") {
       case "GET pool":
-        return origin({ read: "pool", place, work: () => servePool({ ctx: this.ctx, place, pool: at("pool"), version: intOf(at("version")) }) });
+        return origin({ entrypoint: "ConfigEntry", read: "pool", place, work: () => servePool({ ctx: this.ctx, place, pool: at("pool"), version: intOf(at("version")) }) });
       case "GET namespace":
-        return origin({ read: "namespace", place, work: () => serveNamespace({ ctx: this.ctx, place, account: names.account(at("account")), namespace: names.namespace(at("namespace")) }) });
+        return origin({ entrypoint: "ConfigEntry", read: "namespace", place, work: () => serveNamespace({ ctx: this.ctx, place, account: names.account(at("account")), namespace: names.namespace(at("namespace")) }) });
       case "GET revocations":
-        return origin({ read: "revocations", place, work: () => serveRevocations(this.ctx, place, names.account(at("account"))) });
+        return origin({ entrypoint: "ConfigEntry", read: "revocations", place, work: () => serveRevocations(this.ctx, place, names.account(at("account"))) });
       case "GET flags":
-        return origin({ read: "flags", place, work: () => serveFlags(this.ctx) });
+        return origin({ entrypoint: "ConfigEntry", read: "flags", place, work: () => serveFlags(this.ctx) });
       case "GET overrides":
-        return origin({ read: "overrides", place, work: () => serveOverrides(this.ctx, place, names.account(at("account"))) });
+        return origin({ entrypoint: "ConfigEntry", read: "overrides", place, work: () => serveOverrides(this.ctx, place, names.account(at("account"))) });
       default: {
         annotate("config.bad_path", { outcome: "bad_path", names: given.join(",") });
         return new Response("{}", { status: 404, headers: { "cache-control": "no-store" } });
@@ -188,8 +189,7 @@ export class ConfigEntry extends WorkerEntrypoint {
 
 type Fetched<T> = Readonly<{ status: number; value: Option<T>; touched: Touched }>;
 // Whatever a config read touched, it touched because the cache missed.
-const touchOf: Decoder<Touched> = (u) =>
-  map(array(object({ cls: oneOf(["issue", "namespace", "shard", "config"]), name: str }))(u), (ts) => ts.map((t) => ({ ...t, via: "cache_miss" as const })));
+const touchOf: Decoder<Touched> = (u) => map(touchedOf(u), (ts) => ts.map((t) => ({ ...t, via: "cache_miss" as const })));
 
 // A response served from cache touched nothing: its recorded touches belong to the request that filled it.
 const CACHED = ["HIT", "STALE", "UPDATING"];

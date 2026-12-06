@@ -11,10 +11,13 @@ import type { Option } from "../core/option.ts";
 import { andThen, getOr, map, none, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import type { Revocations } from "../core/token.ts";
+import { ONE_CALL, costIn } from "../core/cost.ts";
 import type { Outcome, Touch, Touched } from "../core/types.ts";
 import { call, limitsOf, placeOf, stubOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
-import { all, hasTable, one } from "./sql.ts";
+import type { Sql } from "../rpc/sqlite.ts";
+import { carried, invoked } from "./invocation.ts";
+import { all, hasTable, metered, one } from "./sql.ts";
 
 const DDL = [
   "CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID",
@@ -62,19 +65,26 @@ const sameFlags = (a: F.Overrides["flags"], b: F.Overrides["flags"]): boolean =>
 type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;
 
 export class AccountConfigDO extends DurableObject {
+  // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
+  private readonly sql: Sql = metered(this.ctx.storage.sql).sql;
+  // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).
+  private served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R | Promise<R> }>): Promise<R> {
+    return invoked({ ctx: this.ctx, object: "AccountConfigDO", method, work, outcome: (reply) => reply.outcome, identity: () => ({}), carry: carried });
+  }
+
   private self(): Touch {
-    return { cls: "config", name: getOr(option(this.ctx.id.name), ""), via: "direct" };
+    return { cls: "config", name: getOr(option(this.ctx.id.name), ""), via: "direct", cost: ONE_CALL };
   }
 
   private stored(pool: string): P.PoolRecord {
-    const sql = this.ctx.storage.sql;
+    const sql = this.sql;
     const found = hasTable(sql, "pool") ? one({ sql, decoder: object({ record: jsonOf(poolRecordOf) }), query: "SELECT record FROM pool WHERE name = ?", bindings: [pool] }) : none;
     return getOr(map(found, (f) => f.record), P.defaultRecord(pool));
   }
 
   // Apply a step's effects: store version changes, send every setPool with a bound, feed the acks back.
   private async drive(pool: string, st: P.ConfigStep, touched: Touched): Promise<Run> {
-    const sql = this.ctx.storage.sql;
+    const sql = this.sql;
     this.ctx.storage.transactionSync(() =>
       st.effects.forEach((e) => {
         switch (e.t) {
@@ -91,7 +101,8 @@ export class AccountConfigDO extends DurableObject {
     const answers = await Promise.all(
       calls.map(async (c) => {
         const answer = await call("shard.pool", () => stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: c.shard, bound_ms: P.LIMITS.rpc_shard_write_ms }).setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable }), P.LIMITS.rpc_shard_write_ms);
-        return { call: c, acked: answer.t === "some" };
+        // What the call cost, as the shard said on its own entry (nothing said, or no answer: one call).
+        return { call: c, acked: answer.t === "some", cost: getOr(map(answer, (a) => costIn(a.touched[0])), ONE_CALL) };
       }),
     );
     // Fold every ack through the machine; a version change it produces is driven in turn.
@@ -107,7 +118,7 @@ export class AccountConfigDO extends DurableObject {
         // for nothing. From here to the store there is no await, so nothing can come between.
         { record: this.stored(pool), effects: [] },
       );
-    const all_touched = [...touched, ...calls.map((c): Touch => ({ cls: "shard", name: c.shard, via: "direct" }))];
+    const all_touched = [...touched, ...answers.map((a): Touch => ({ cls: "shard", name: a.call.shard, via: "direct", cost: a.cost }))];
     return folded.effects.length > 0 ? this.drive(pool, folded, all_touched) : { record: folded.record, touched: all_touched };
   }
 
@@ -119,19 +130,19 @@ export class AccountConfigDO extends DurableObject {
   }
 
   getPool(i: Readonly<{ pool: string }>): Promise<PoolReply> {
-    return this.step(i.pool, { t: "get" });
+    return this.served({ method: "getPool", work: () => this.step(i.pool, { t: "get" }) });
   }
 
   grow(i: Readonly<{ pool: string; seen_version: number }>): Promise<PoolReply> {
-    return this.step(i.pool, { t: "grow", seen_version: i.seen_version });
+    return this.served({ method: "grow", work: () => this.step(i.pool, { t: "grow", seen_version: i.seen_version }) });
   }
 
   seal(i: Readonly<{ pool: string; shard: string }>): Promise<PoolReply> {
-    return this.step(i.pool, { t: "seal", shard: i.shard });
+    return this.served({ method: "seal", work: () => this.step(i.pool, { t: "seal", shard: i.shard }) });
   }
 
   private revocations(): Revocations & Readonly<{ version: number }> {
-    const sql = this.ctx.storage.sql;
+    const sql = this.sql;
     const exists = hasTable(sql, "revoked");
     return {
       version: getOr(map(hasTable(sql, "revocation_version") ? one({ sql, decoder: object({ version: int }), query: "SELECT version FROM revocation_version", bindings: [] }) : none, (r) => r.version), 0),
@@ -141,12 +152,18 @@ export class AccountConfigDO extends DurableObject {
     };
   }
 
-  getRevocations(): RevocationsReply {
+  private revocationsHeld(): RevocationsReply {
     return { outcome: "ok", full: false, ...this.revocations(), touched: [this.self()] };
   }
+  getRevocations(): Promise<RevocationsReply> {
+    return this.served({ method: "getRevocations", work: () => this.revocationsHeld() });
+  }
 
-  revoke(i: Revoke): RevocationsReply {
-    const sql = this.ctx.storage.sql;
+  revoke(i: Revoke): Promise<RevocationsReply> {
+    return this.served({ method: "revoke", work: () => this.revoking(i) });
+  }
+  private revoking(i: Revoke): RevocationsReply {
+    const sql = this.sql;
     const now_s = Math.floor(Date.now() / 1000);
     const max = limitsOf(this.env).max_revoked;
     const full = this.ctx.storage.transactionSync(() => {
@@ -168,22 +185,25 @@ export class AccountConfigDO extends DurableObject {
       }
     });
     annotate("config.transition", { method: "revoke", jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome: full ? "full" : "ok" });
-    return { ...this.getRevocations(), full };
+    return { ...this.revocationsHeld(), full };
   }
 
   private overrides(): F.Overrides {
-    const sql = this.ctx.storage.sql;
+    const sql = this.sql;
     return getOr(hasTable(sql, "flag_overrides") ? one({ sql, decoder: overridesRow, query: "SELECT version, flags FROM flag_overrides", bindings: [] }) : none, F.NO_OVERRIDES);
   }
 
-  getFlagOverrides(): OverridesReply {
-    return { outcome: "ok", overrides: this.overrides(), touched: [this.self()] };
+  getFlagOverrides(): Promise<OverridesReply> {
+    return this.served({ method: "getFlagOverrides", work: (): OverridesReply => ({ outcome: "ok", overrides: this.overrides(), touched: [this.self()] }) });
   }
 
   // A whole-document replace, applied only on top of the version the caller read. The same write sent again
   // finds its own document already current and is answered ok, so a retry is exact.
-  setFlagOverrides(i: Readonly<{ if_version: number; flags: F.Overrides["flags"] }>): OverridesReply {
-    const sql = this.ctx.storage.sql;
+  setFlagOverrides(i: Readonly<{ if_version: number; flags: F.Overrides["flags"] }>): Promise<OverridesReply> {
+    return this.served({ method: "setFlagOverrides", work: () => this.overridesSet(i) });
+  }
+  private overridesSet(i: Readonly<{ if_version: number; flags: F.Overrides["flags"] }>): OverridesReply {
+    const sql = this.sql;
     const done = this.ctx.storage.transactionSync(() => {
       const held = this.overrides();
       const found = F.precondition({ if_version: i.if_version, held_version: held.version, same: sameFlags(held.flags, i.flags) });
