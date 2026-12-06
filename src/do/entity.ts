@@ -17,7 +17,8 @@ import type { Sql } from "../rpc/sqlite.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, line, mark, transition } from "../telemetry.ts";
 import { alarmAt, alarmOff, background, carried, invoked, uncarried } from "./invocation.ts";
-import { all, hasTable, metered, one } from "./sql.ts";
+import type { Tables } from "./sql.ts";
+import { all, metered, one, tablesOf } from "./sql.ts";
 
 export type EntityReply = Readonly<{
   outcome: Outcome;
@@ -33,20 +34,19 @@ export type CommentReply = Readonly<{ outcome: Outcome; comment: Option<E.Commen
 export type CommentsReply = Readonly<{ outcome: Outcome; comments: readonly E.Comment[]; more: boolean; touched: Touched }>;
 
 // What differs between an issue and a namespace: its table, its own name, and how its row is stored.
+// The entity is ONE row of ONE table (`table`, made by `ddl` in the transaction that creates the entity):
+// what never changes (its identity) and what does, together. Every table costs rows to make, and every
+// entity is its own object, so an entity that is only ever created pays for one table and no more.
 export type Kind = Readonly<{
   cls: "issue" | "namespace";
   object: "IssueDO" | "NamespaceDO"; // the class, as its wide event names it
-  ddl: readonly string[];
+  table: string;
+  ddl: string;
   selfName: (i: Omit<E.Identity, "created_at">) => Option<string>;
-  load: (sql: Sql, identity: E.Identity) => Option<E.Live>;
+  load: (sql: Sql) => Option<E.Live>;
   // `was`: the entity before this write, so a store can skip what did not change.
   save: (sql: Sql, live: E.Live, was: E.Entity) => void;
 }>;
-
-const IDENTITY_DDL = `CREATE TABLE IF NOT EXISTS identity (
-  one INTEGER PRIMARY KEY CHECK (one = 1),
-  account TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
-  create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL)`;
 
 export type AuditVerdict = "ok" | "absent" | "orphan" | "behind" | "ahead";
 export type AuditReply = Readonly<{ verdict: AuditVerdict; revision: number; indexed_revision: number }>;
@@ -93,8 +93,17 @@ const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
 // after it began; the reply to an earlier request's call, landing while this one waits, is not its touch.
 // The bounded log of applied patches: key, request hash and time. Kept for LIMITS.op_memory_ms, at most LIMITS.op_log rows.
 export type Seen = "new" | "same" | "different";
-const OP_DDL = "CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL)";
-const GONE_DDL = "CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY)";
+// The tables an entity may never need, each made by the first write that needs it (sql.ts `Tables`): the patch
+// log by the first patch, the comments by the first comment, the removed comments' ops by the first removal.
+const OP_DDL = ["CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL)"];
+const COMMENT_DDL = [
+  `CREATE TABLE IF NOT EXISTS comment (
+    seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  "CREATE INDEX IF NOT EXISTS comment_op ON comment (op)",
+];
+// Its key is all it holds: with no rowid the table is its own index (2 rows to make and 1 per op, not 3 and 2).
+const GONE_DDL = ["CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY) WITHOUT ROWID"];
 
 type Watch = { since: number; touched: Touch[]; pool_version: number };
 
@@ -105,7 +114,6 @@ export const awaitIndexOf = (i: unknown): boolean => getOr(andThen(object({ awai
 
 export abstract class EntityDO extends DurableObject {
   protected abstract kind(): Kind;
-  protected abstract identityOf(): Decoder<E.Identity>;
   protected abstract isSelf(name: string): boolean;
 
   private state: Option<E.State> = none;
@@ -114,6 +122,7 @@ export abstract class EntityDO extends DurableObject {
   private sent = 0;
   // Every statement of this object runs through this port, which counts it (sql.ts `metered`).
   protected readonly sql: Sql = metered(this.ctx.storage.sql).sql;
+  protected readonly tables: Tables = tablesOf(this.sql);
 
   // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).
   protected served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R | Promise<R> }>): Promise<R> {
@@ -131,8 +140,7 @@ export abstract class EntityDO extends DurableObject {
       some: (s) => s,
       none: () => {
         // A read of a missing name writes nothing: no table is created until a create succeeds.
-        const identity = hasTable(sql, "identity") ? one({ sql, decoder: this.identityOf(), query: "SELECT * FROM identity", bindings: [] }) : none;
-        const live = match(identity, { some: (i) => this.kind().load(sql, i), none: () => none });
+        const live = this.tables.has(this.kind().table) ? this.kind().load(sql) : none;
         const s = E.recover(getOr<E.Entity>(live, E.absent));
         // A wake: this call found the object without its state in memory and read it from SQL. On the span
         // (`entity.woke`) and as a line, so a slow call can be told from a call that had to wake its object.
@@ -144,36 +152,43 @@ export abstract class EntityDO extends DurableObject {
     });
   }
 
-  private persist(e: E.Effect): void {
+  // A table this effect needs and this object does not know it has: made here, inside the effect's transaction.
+  // The names it returns are remembered once that transaction has committed.
+  private make({ name, ddl }: Readonly<{ name: string; ddl: readonly string[] }>): readonly string[] {
+    const missing = this.tables.unknown(name);
+    (missing ? ddl : []).forEach((statement) => this.sql.exec(statement));
+    return missing ? [name] : [];
+  }
+
+  // Apply one effect. What it returns: the tables it made.
+  private persist(e: E.Effect): readonly string[] {
     const sql = this.sql;
     switch (e.t) {
-      case "store_identity": {
-        // The whole schema, once, in the transaction that creates the entity. No other statement creates a table.
-        [IDENTITY_DDL, ...this.kind().ddl, OP_DDL, GONE_DDL].forEach((ddl) => sql.exec(ddl));
-        const i = e.identity;
-        sql.exec(
-          "INSERT INTO identity (one, account, namespace, key, display_key, create_token, create_hash, creator, created_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
-          ...[i.account, i.namespace, i.id, i.display, i.create_token, i.create_hash, i.creator, i.created_at],
-        );
-        break;
-      }
+      case "store_identity":
+        // The entity's one table, in the transaction that creates the entity. Its row, identity included, is
+        // the `store` that follows in the same step.
+        return this.make({ name: this.kind().table, ddl: [this.kind().ddl] });
       case "store":
         this.kind().save(sql, e.live, this.current().entity);
-        break;
+        return [];
       case "store_comment": {
+        const made = this.make({ name: "comment", ddl: COMMENT_DDL });
         const c = e.comment;
         sql.exec(
           "INSERT OR REPLACE INTO comment (seq, op, hash, author, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
           ...[c.seq, c.op, c.hash, c.author, c.body, c.created_at, c.updated_at],
         );
-        break;
+        return made;
       }
-      case "delete_comment":
+      case "delete_comment": {
+        const made = this.make({ name: "gone", ddl: GONE_DDL });
         // Remember the op, so a retry of the add that made this comment does not add it again.
         sql.exec("INSERT OR IGNORE INTO gone (op) SELECT op FROM comment WHERE seq = ?", e.seq);
         sql.exec("DELETE FROM comment WHERE seq = ?", e.seq);
-        break;
-      case "store_op":
+        return made;
+      }
+      case "store_op": {
+        const made = this.make({ name: "op", ddl: OP_DDL });
         // REPLACE, not IGNORE: a key whose earlier row has expired but is not yet pruned must be recorded
         // again, or a retry of this write would be applied twice. A replaced row gets a new rowid, so
         // rowid order is time order, and both bounds are index seeks with no scan and no sort.
@@ -182,11 +197,12 @@ export abstract class EntityDO extends DurableObject {
         sql.exec("DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?", LIMITS.op_log);
         // By age: collect up to four expired rows from the old end. `seen` ignores expired rows either way.
         sql.exec("DELETE FROM op WHERE rowid IN (SELECT rowid FROM op ORDER BY rowid LIMIT 4) AND at < ?", Date.now() - LIMITS.op_memory_ms);
-        break;
+        return made;
+      }
       case "call_shard":
       case "retry_at":
       case "retry_cancel":
-        break;
+        return [];
     }
   }
 
@@ -194,7 +210,7 @@ export abstract class EntityDO extends DurableObject {
   // runtime retried, which is worth seeing.
   protected seen(op: string, hash: string): Seen {
     const sql = this.sql;
-    const held = this.exists() ? one({ sql, decoder: object({ hash: str }), query: "SELECT hash FROM op WHERE key = ? AND at >= ?", bindings: [op, Date.now() - LIMITS.op_memory_ms] }) : none;
+    const held = this.tables.has("op") ? one({ sql, decoder: object({ hash: str }), query: "SELECT hash FROM op WHERE key = ? AND at >= ?", bindings: [op, Date.now() - LIMITS.op_memory_ms] }) : none;
     // The key this entity was created with names that create. A patch carrying it is a different request.
     const entity = this.current().entity;
     const creates = entity.t === "live" && entity.identity.create_token === op;
@@ -228,7 +244,7 @@ export abstract class EntityDO extends DurableObject {
     const was = this.current();
     const before = was.entity;
     const step = E.step(was, m, { now: Date.now() });
-    this.ctx.storage.transactionSync(() => step.effects.forEach((e) => this.persist(e)));
+    this.tables.made(this.ctx.storage.transactionSync(() => step.effects.flatMap((e) => this.persist(e))));
     this.state = some(step.state);
     step.effects.forEach((e) => {
       switch (e.t) {
@@ -387,7 +403,7 @@ export abstract class EntityDO extends DurableObject {
 
   // The op of a comment that was added and later removed. A retry of that add must not add it again.
   protected removedOp(op: string): boolean {
-    return this.sql.exec("SELECT 1 FROM gone WHERE op = ?", op).toArray().length > 0;
+    return this.tables.has("gone") && this.sql.exec("SELECT 1 FROM gone WHERE op = ?", op).toArray().length > 0;
   }
 
   // `archived`: the namespace takes no new writes. A replay is still answered: it changes nothing.
@@ -397,7 +413,7 @@ export abstract class EntityDO extends DurableObject {
     // A remove of a comment that was already removed is a replay too: answered as removed, nothing changes.
     const replayed = (m.t === "comment_add" && m.replay.t === "some") || (m.t === "comment_remove" && E.removedBefore(this.current(), m));
     const reused = m.t === "comment_add" && m.replay.t === "some" && m.replay.value.hash !== m.hash;
-    const gone = m.t === "comment_add" && !replayed && this.exists() && this.removedOp(m.op);
+    const gone = m.t === "comment_add" && !replayed && this.removedOp(m.op);
     (replayed || gone ? [m.t] : []).forEach((method) => annotate("idempotency.replay", { method, outcome: gone ? "removed" : reused ? "key_reused" : "replayed" }));
     const base = { replayed, touched: [this.self()] };
     const refusal: Option<Fail> = reused ? some("key_reused") : gone ? some("conflict") : archived && !replayed ? some("archived") : none;
@@ -425,6 +441,6 @@ export abstract class EntityDO extends DurableObject {
   }
 
   protected comments(d: Decoder<E.Comment>, query: string, ...bindings: readonly SqlStorageValue[]): readonly E.Comment[] {
-    return this.exists() ? all({ sql: this.sql, decoder: d, query, bindings }) : [];
+    return this.tables.has("comment") ? all({ sql: this.sql, decoder: d, query, bindings }) : [];
   }
 }

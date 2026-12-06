@@ -78,17 +78,17 @@ const ownCost = (line: Line): readonly number[] => ["cost.statements", "cost.row
 type Pin = readonly [number, number, number, number, number];
 type Pinned = Readonly<Record<"create" | "patch" | "patch_again" | "patch_put" | "comment" | "comment_again" | "comments_page" | "namespace_create" | "revoke_first" | "revoke", Pin>> & Readonly<{ first_put: readonly Pin[]; list_miss_statements: readonly number[] }>;
 const PINNED: Pinned = {
-  create: [12, 13, 19, 1, 1],
+  create: [4, 4, 4, 1, 1],
   // The put of a new row: into a shard that holds rows already, or into one that makes its tables now.
   first_put: [[4, 2, 5, 0, 0], [12, 18, 14, 0, 0]],
-  patch: [6, 7, 4, 1, 1],
+  patch: [7, 10, 7, 1, 1],
   patch_again: [6, 10, 4, 1, 1],
   // The put of a row the shard holds: a patch's, and a comment's.
   patch_put: [6, 5, 6, 0, 0],
-  comment: [5, 3, 4, 1, 1],
-  comment_again: [5, 3, 4, 1, 1],
+  comment: [7, 14, 7, 1, 1],
+  comment_again: [4, 3, 4, 1, 1],
   comments_page: [2, 10, 0, 0, 0],
-  namespace_create: [8, 8, 13, 1, 1],
+  namespace_create: [4, 4, 4, 1, 1],
   revoke_first: [14, 22, 12, 0, 0],
   revoke: [14, 17, 2, 0, 0],
   // Every statement a list's two shard reads run: two, or three when one shard has no tables yet (it is asked for its schema twice).

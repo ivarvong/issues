@@ -6,44 +6,53 @@ Query plans were checked with `EXPLAIN QUERY PLAN` on SQLite 3.51 against 200,00
 
 ## Schema
 
-### Every issue and namespace object (`src/do/entity.ts`)
-
-```sql
-CREATE TABLE IF NOT EXISTS identity (
-  one INTEGER PRIMARY KEY CHECK (one = 1),
-  account TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
-  create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY);
-```
-
 ### Issue object (`src/do/issue.ts`)
+
+The whole issue is one row of one table: its identity (the first line of columns, written at create and never changed) and its state. An issue that is created and never patched or commented on has this table and no other.
 
 ```sql
 CREATE TABLE IF NOT EXISTS issue (
   one INTEGER PRIMARY KEY CHECK (one = 1),
-  updated_at INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
+  account TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
+  create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT, state TEXT NOT NULL,
   labels TEXT NOT NULL, assignee TEXT,
-  comment_count INTEGER NOT NULL DEFAULT 0, next_comment_seq INTEGER NOT NULL DEFAULT 1,
-  revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
+  comment_count INTEGER NOT NULL, next_comment_seq INTEGER NOT NULL,
+  revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL,
   last_op TEXT NOT NULL);
+-- Made by the first write of a body longer than 4,096 characters (LIMITS.inline_body_characters):
 CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 1), body TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS comment (
-  seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS comment_op ON comment (op);
 ```
+
+`issue.body` is the body itself while it is at most 4,096 characters, and `NULL` once it is longer: then it is the one row of `body`. The issue row is rewritten on every write and again when the index confirms, so a long body is kept out of it; a short one rides in it and costs no table and no row.
 
 ### Namespace object (`src/do/namespace.ts`)
 
 ```sql
 CREATE TABLE IF NOT EXISTS namespace (
   one INTEGER PRIMARY KEY CHECK (one = 1),
+  account TEXT NOT NULL, namespace TEXT NOT NULL, display_key TEXT NOT NULL,
+  create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL, archived INTEGER NOT NULL,
   jurisdiction TEXT NOT NULL, location_hint TEXT NOT NULL,
-  revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL,
   last_op TEXT NOT NULL);
 ```
+
+### Tables an issue or namespace object may never need (`src/do/entity.ts`)
+
+Each is made by the first write that needs it, in that write's transaction: `op` by the first patch, `comment` and its index by the first comment, `gone` by the first comment removed. A statement on a table that may not exist asks `sqlite_master` first, once per table for as long as the object is in memory (`Tables` in `src/do/sql.ts`).
+
+```sql
+CREATE TABLE IF NOT EXISTS op (key TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS comment (
+  seq INTEGER PRIMARY KEY, op TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS comment_op ON comment (op);
+CREATE TABLE IF NOT EXISTS gone (op TEXT PRIMARY KEY) WITHOUT ROWID;
+```
+
+Why this shape (rows written, as the counted port reports them in the local runtime; `test/ledger/cost.test.ts`): making a table is 2 rows written, 3 when it has a text primary key and a rowid (the key is then an index of its own), and an index is 1. Every issue is its own object, so every create paid for every table: 15 rows of schema before this (epoch 8: `identity`, `issue`, `body`, `comment`, `comment_op`, `op`, `gone`), 2 now. `gone` holds nothing but its key, so `WITHOUT ROWID` makes the table its own index: 2 rows to make and 1 per removed comment, not 3 and 2.
 
 ### Index shard (`src/do/shard.ts`)
 
@@ -86,7 +95,7 @@ CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (one = 1), ve
 
 Three objects (`flags-0`, `flags-1`, `flags-2`) each hold this one row: see [flags.md](flags.md). Their names carry no epoch.
 
-An issue or namespace object creates its whole schema once, in the transaction that creates the entity. A shard creates its schema on its first write. A read of a name that was never written creates nothing.
+An issue or namespace object creates its one table in the transaction that creates the entity, and each further table in the first write that needs it. A shard creates its schema on its first write. A read of a name that was never written creates nothing.
 
 ## Queries
 
@@ -94,12 +103,12 @@ An issue or namespace object creates its whole schema once, in the transaction t
 
 | When | Query | How it is answered |
 |---|---|---|
-| Cold start | `SELECT * FROM identity` | one row |
-| Cold start (issue) | `SELECT issue.*, body.body FROM issue JOIN body ON body.one = issue.one` | one row each |
+| Cold start | `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?` | is there an entity at all (and later, once per table: is there a patch log, are there comments) |
+| Cold start (issue) | `SELECT * FROM issue`, and `SELECT body FROM body` when the row holds no body | one row each |
 | Cold start (namespace) | `SELECT * FROM namespace` | one row |
-| Create | `INSERT INTO identity ...` | 1 row |
-| Every write, and again when the index confirms | `INSERT OR REPLACE INTO issue ...` (or `namespace`) | 1 row; the body is not in it |
-| A write that changes the body | `INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)` | 1 row, up to 1 MiB |
+| Every write (the create too), and again when the index confirms | `INSERT OR REPLACE INTO issue ...` (or `namespace`) | 1 row: identity, state, and a body of at most 4,096 characters |
+| A write that changes a long body | `INSERT OR REPLACE INTO body (one, body) VALUES (1, ?)` | 1 row, up to 65,536 characters |
+| A write that makes a long body short | `DELETE FROM body` | 1 row |
 | Patch with a key: seen before? | `SELECT hash FROM op WHERE key = ? AND at >= ?` | primary key seek |
 | Patch with a key: remember it | `INSERT OR REPLACE INTO op (key, hash, at) VALUES (?, ?, ?)` | 1 row |
 | ... bound by count | `DELETE FROM op WHERE rowid <= (SELECT max(rowid) FROM op) - ?` | rowid seek |

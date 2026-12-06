@@ -384,6 +384,15 @@ test("the body survives writes that do not touch it, and an eviction", async () 
   await send(w.token, "PATCH", at, { body: "second" }, idem("p2"));
   await evictAllDurableObjects();
   expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: "second", revision: 4 });
+  // A long body is stored apart from the issue's row: it survives the same things, and the way back to a short one.
+  const long = "long ".repeat(2_000);
+  await send(w.token, "PATCH", at, { body: long }, idem("p3"));
+  await send(w.token, "PATCH", at, { labels: [] }, idem("p4"));
+  await evictAllDurableObjects();
+  expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: long, revision: 6 });
+  await send(w.token, "PATCH", at, { body: "third" }, idem("p5"));
+  await evictAllDurableObjects();
+  expect(getOr(read(await get(w.token, at), body), { body: "", revision: 0 })).toEqual({ body: "third", revision: 7 });
 });
 
 // ---- jurisdiction and location hint ----

@@ -857,7 +857,7 @@ wrangler.jsonc
 - **TypeScript, strict mode.** No classes in `core`. Use plain data and functions.
 - **Transitions:** `step(state, message, env) -> { state, effects, reply }`, where `env` supplies `now` and random values. Core code never calls `Date.now()` or `Math.random()`.
 - **Effects are data:** `call_shard`, `store`, `reply`, `log`. Shells execute them. The checker interprets them.
-- **Storage:** SQLite through `ctx.storage.sql`, with schemas created on the first successful create, never in the constructor and never on a read. Use `new_sqlite_classes` migrations.
+- **Storage:** SQLite through `ctx.storage.sql`. An entity's table is created by its first successful create and every other table by the first write that needs it (making a table is billed as rows written), never in the constructor and never on a read. Use `new_sqlite_classes` migrations.
 - **RPC only** between Workers and Durable Objects. No `fetch` to a Durable Object.
 - **Every method returns `outcome` and `touched`.** No free-text errors across a boundary.
 - No alarm other than the entity's index retry (rule 11), no `setTimeout` used for correctness.
