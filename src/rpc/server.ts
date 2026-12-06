@@ -47,14 +47,13 @@ export type Serving<M extends Tagged, R, S> = Readonly<{
   sink: Sink;
   now: () => number;
 }>;
-// `handle`: the body of the wire method. `apply`: a message from the object itself (or from a method that
-// predates the wire method), through the same state and the same transaction.
-export type Server<M, R, S> = Readonly<{ handle: (call: unknown) => Promise<Wire>; apply: (message: M) => Stepped<M, R, S> }>;
+// `handle`: the body of the wire method.
+export type Server = Readonly<{ handle: (call: unknown) => Promise<Wire> }>;
 
 // How many (operation, attempt) pairs an object remembers having seen, in memory, to tell a runtime retry.
 const SEEN = 64;
 
-export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replies, observe, faults, build, sink, now }: Serving<M, R, S>): Server<M, R, S> => {
+export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replies, observe, faults, build, sink, now }: Serving<M, R, S>): Server => {
   // A protocol is checked where its server is made: a kind that needs the reply memory needs one to exist.
   if (replies.t === "none" && Object.values(protocol.idempotency).includes("memory")) {
     throw new Error(`rpc server ${protocol.object}: a message kind needs the reply memory and none was given`);
@@ -80,7 +79,6 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
     observe(stepped);
     return stepped;
   };
-  const apply = (message: M): Stepped<M, R, S> => keep(store.transaction(() => advance(message)));
 
   type Ran = Readonly<{ reply: unknown; replayed: boolean; stepped: Option<Stepped<M, R, S>> }>;
   const run = ({ message, memory, operation_id }: Readonly<{ message: M; memory: Option<Replies>; operation_id: string }>): Ran => {
@@ -156,5 +154,5 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
     }
     return wire;
   };
-  return { handle, apply };
+  return { handle };
 };

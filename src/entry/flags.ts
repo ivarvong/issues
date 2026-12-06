@@ -17,7 +17,7 @@ import { LIMITS } from "../core/pool.ts";
 import type { Location } from "../core/token.ts";
 import type { Touched } from "../core/types.ts";
 import type { Asked, ReplicaSite } from "../rpc.ts";
-import { addressOf, ask, send, stubOf } from "../rpc.ts";
+import { addressOf, ask, send } from "../rpc.ts";
 import { policy } from "../rpc/policy.ts";
 import type { Attrs } from "../telemetry.ts";
 
@@ -40,38 +40,19 @@ const place = (replica: Replica) => ({ jurisdiction: "", location_hint: replica.
 // A replica that answered: its reply, and the touch it was.
 type Told = Readonly<{ reply: F.ReplicaReply; touched: Touched }>;
 type Telling = Readonly<{ ctx: Ctx; replica: Replica; site: ReplicaSite | "flags.store"; message: F.ReplicaMessage }>;
-// The fallback for `unsupported`: the replica runs code from before the wire method `rpc` (the deploy that
-// added `rpc` did not reach it, or was never made). It still has the four methods that `rpc` replaces, so
-// the same message is sent as one of those, on a stub of its own and under the same bound. Both the
-// unsupported call and this one are `rpc.call` lines. This goes when the four methods do.
-const byOldMethod = async ({ ctx, replica, site, message }: Telling): Promise<Asked<F.ReplicaReply>> => {
-  const stub = () => stubOf({ namespace: ctx.exports.FlagReplicaDO, place: place(replica), name: replica.name, bound_ms: LIMITS.rpc_flag_replica_ms });
-  const named = { replica: replica.name };
-  const bare = (old: Readonly<{ ruleset: F.Ruleset; promised: F.Ballot }>): F.ReplicaReply => ({ ruleset: old.ruleset, promised: old.promised, granted: true, accepted: none });
-  const agreed = (old: F.ReplicaReply): F.ReplicaReply => ({ ruleset: old.ruleset, promised: old.promised, granted: old.granted, accepted: old.accepted });
-  switch (message.t) {
-    case "read":
-      return ask(site, async () => bare(await stub().read(named)), LIMITS.rpc_flag_replica_ms);
-    case "prepare":
-      return ask(site, async () => agreed(await stub().prepare({ ...named, version: message.version, ballot: message.ballot })), LIMITS.rpc_flag_replica_ms);
-    case "accept":
-      return ask(site, async () => agreed(await stub().accept({ ...named, ballot: message.ballot, ruleset: message.ruleset })), LIMITS.rpc_flag_replica_ms);
-    case "store":
-      return ask(site, async () => bare(await stub().store({ ...named, ruleset: message.ruleset })), LIMITS.rpc_flag_replica_ms);
-  }
-};
+// `unsupported` is a replica whose code and this caller's do not agree on the protocol (version skew). Its
+// named fallback: that replica has not answered, exactly as if it had failed, and the other two decide: a
+// read is served by two of three, a write needs two of three. It is counted as `unsupported` on the call's
+// `rpc.call` line, so `node bin/bounds.ts` shows it apart from a failure.
 // The only way this file reaches a replica.
-const tell = async (telling: Telling): Promise<Asked<Told>> => {
-  const { ctx, replica, site, message } = telling;
+const tell = async ({ ctx, replica, site, message }: Telling): Promise<Asked<Told>> => {
   const sent = await send({ protocol: F.REPLICA_PROTOCOL, address: addressOf({ namespace: ctx.exports.FlagReplicaDO, place: place(replica), name: replica.name }), site, message, policy: REPLICA_POLICY, operation_id: none });
   const told = (reply: F.ReplicaReply): Asked<Told> => ({ t: "answered", value: { reply, touched: [{ cls: "config", name: replica.name, via: "direct" }] } });
   switch (sent.t) {
     case "answered":
       return told(sent.reply);
-    case "unsupported": {
-      const old = await byOldMethod(telling);
-      return old.t === "answered" ? told(old.value) : old;
-    }
+    case "unsupported":
+      return { t: "error" };
     case "timeout":
       return { t: "timeout" };
     case "error":

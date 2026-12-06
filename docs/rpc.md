@@ -262,11 +262,11 @@ The object gives the server its storage and exposes the one method:
 export class CounterDO extends DurableObject {
   private readonly database = counted(this.ctx.storage.sql);
   private readonly server = serverOf({
-    protocol: COUNTER, step: counterStep, build: buildId, sink: sinkServed, now: Date.now,
+    protocol: COUNTER, step: counterStep, observe: () => none, faults: injecting, build: buildId, sink: sinkServed, now: Date.now,
     store: { transaction: (work) => this.ctx.storage.transactionSync(work), load: () => readCount(this.database.sql), save: ({ before, after }) => writeCount(this.database.sql, before, after), statements: this.database.statements },
     replies: some(sqlReplies({ sql: this.database.sql, max_count: 1_000, max_age_ms: 600_000 })),
   });
-  rpc(call: unknown): Wire { return this.server.handle(call).wire; }
+  rpc(call: unknown): Promise<Wire> { return this.server.handle(call); }
   static { retryable(this.prototype.rpc); }
 }
 ```
@@ -289,9 +289,11 @@ Each is shipped with `bin/ship.sh`, which records `rpc.lock`; commit the lock, a
 |---|---|---|---|
 | A, expand | serve `rpc` and still serve `read`, `prepare`, `accept`, `store`; all five run the same step on the same state | unchanged: the four old methods | new callers are old callers. Nothing new is called |
 | B, use | unchanged | every call goes through `send` (`tell` in [`src/entry/flags.ts`](../src/entry/flags.ts)); on `unsupported` the same message is sent as the old method it replaces | a B caller that reaches an object from before A is answered `no_method` and falls back, so the call still succeeds, at the cost of a second send inside a second 300 ms. That only happens if A did not reach that object; after A's 330 s it does not happen at all. `node bin/bounds.ts` shows it as `unsupported` for `FlagReplicaDO` |
-| C, contract | the four old methods are removed | the fallback is removed; `unsupported` then counts as that replica not answering, and the other two decide | a caller from B that lingers for seconds only calls an old method after an `unsupported`, which no object gives any more |
+| C, contract (the code as it is now) | the four old methods are removed | the fallback is removed; `unsupported` then counts as that replica not answering, and the other two decide | a caller from B that lingers for seconds only calls an old method after an `unsupported`, which no object gives any more |
 
-The fallback in B is tested against real replicas whose `rpc` fails as a missing method does (`test/faults/flags.test.ts`): a whole operator write and read complete through the old methods, and the wire method carries on from the state they left.
+B's fallback was tested, in that commit, against real replicas whose `rpc` fails as a missing method does: a whole operator write and read completed through the old methods. C's is tested the same way with one such replica (`test/faults/flags.test.ts`): the other two serve the write and the read, the five calls to it are `unsupported` lines, and the next write brings it level.
+
+`rpc.lock` does not stop C from being shipped before B has replaced every caller: it checks that callers do not run ahead of objects, not that objects keep what older callers use. Here that is covered by B's own shape (it calls an old method only after an `unsupported`), and by waiting.
 
 ## Not established
 

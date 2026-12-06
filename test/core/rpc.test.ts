@@ -25,7 +25,7 @@ const step = ({ state, message }: Readonly<{ state: number; message: Message }>)
   return { state: count, reply: { count } };
 };
 
-type Counter = Readonly<{ server: Server<Message, Reply, number>; stored: () => number; loads: () => number; lines: Fields[]; clock: { now: number }; chaos: { faults: Faults } }>;
+type Counter = Readonly<{ server: Server; stored: () => number; loads: () => number; lines: Fields[]; clock: { now: number }; chaos: { faults: Faults } }>;
 const counter = (replies: (clock: { now: number }) => Option<Replies>): Counter => {
   const disk = { count: 0, loads: 0 };
   const clock = { now: 1_000 };

@@ -8,9 +8,7 @@ import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
 import { array, int, jsonOf, object, str } from "../core/decode.ts";
 import * as F from "../core/flags.ts";
-import type { Option } from "../core/option.ts";
-import { getOr, head, map, none, option } from "../core/option.ts";
-import type { Outcome, Touch, Touched } from "../core/types.ts";
+import { getOr, head, map, none } from "../core/option.ts";
 import { buildId, injecting, sinkServed } from "../rpc.ts";
 import type { Wire } from "../rpc/protocol.ts";
 import type { Stepped as RpcStepped } from "../rpc/server.ts";
@@ -27,10 +25,6 @@ const DDL = [
 ];
 const rowOf: Decoder<F.Ruleset> = object({ version: int, change_id: str, flags: jsonOf(F.rulesOf) });
 const proposalOf: Decoder<F.Proposal> = (u) => map(object({ version: int, promised: jsonOf(F.ballotOf), accepted: jsonOf(array(F.acceptedOf)) })(u), (row) => ({ ...row, accepted: head(row.accepted) }));
-
-// The replies of the four methods that predate the wire method `rpc`. They go when those methods do.
-export type ReplicaReply = Readonly<{ outcome: Outcome; ruleset: F.Ruleset; promised: F.Ballot; touched: Touched }>;
-export type AgreementReply = ReplicaReply & Readonly<{ granted: boolean; accepted: Option<F.Accepted> }>;
 
 type Stepped = RpcStepped<F.ReplicaMessage, F.ReplicaReply, F.Replica>;
 
@@ -86,37 +80,9 @@ export class FlagReplicaDO extends DurableObject {
     return this.server.handle(call);
   }
 
-  // ---- the four methods from before `rpc`: the same step, for callers that still run the code before it ----
-  private self(replica: string): Touch {
-    return { cls: "config", name: getOr(option(this.ctx.id.name), replica), via: "direct" };
-  }
-  private old(replica: string, message: F.ReplicaMessage): AgreementReply {
-    const { reply } = this.server.apply(message);
-    return { outcome: "ok", ruleset: reply.ruleset, promised: reply.promised, granted: reply.granted, accepted: reply.accepted, touched: [this.self(replica)] };
-  }
-
-  read(i: Readonly<{ replica: string }>): ReplicaReply {
-    const { outcome, ruleset, promised, touched } = this.old(i.replica, { t: "read" });
-    return { outcome, ruleset, promised, touched };
-  }
-
-  prepare(i: Readonly<{ replica: string; version: number; ballot: F.Ballot }>): AgreementReply {
-    return this.old(i.replica, { t: "prepare", version: i.version, ballot: i.ballot });
-  }
-
-  accept(i: Readonly<{ replica: string; ballot: F.Ballot; ruleset: F.Ruleset }>): AgreementReply {
-    return this.old(i.replica, { t: "accept", ballot: i.ballot, ruleset: i.ruleset });
-  }
-
-  store(i: Readonly<{ replica: string; ruleset: F.Ruleset }>): ReplicaReply {
-    const { outcome, ruleset, promised, touched } = this.old(i.replica, { t: "store", ruleset: i.ruleset });
-    return { outcome, ruleset, promised, touched };
-  }
-
-  // Every method is idempotent, so the runtime may run one again when it cannot tell whether a call arrived.
-  // For `rpc` that holds because every message kind of this protocol is naturally idempotent (docs/rpc.md).
+  // The runtime may run `rpc` again when it cannot tell whether a call arrived. That is sound because every
+  // message kind of this protocol is naturally idempotent (docs/rpc.md).
   static {
-    const p = this.prototype;
-    retryable(p.rpc, p.read, p.prepare, p.accept, p.store);
+    retryable(this.prototype.rpc);
   }
 }

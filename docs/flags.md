@@ -30,7 +30,7 @@ Adding a flag: add it to `REGISTRY`, `FLAG_NAMES`, `decideAll` and `DEFAULT_DECI
 { "version": 7, "change_id": "…", "flags": { "index_await_put": { "percentage": 25, "salt": "a" } } }
 ```
 
-`percentage` is 0 to 100 with at most two decimals. At most 256 KiB encoded. It is held by three Durable Objects of class `FlagReplicaDO`, named `flags-0`, `flags-1` and `flags-2`, outside any jurisdiction, with location hints `wnam`, `weur` and `apac`. Each holds the ruleset, and its part in the agreement on the next one. It has four methods, all idempotent and safe to retry:
+`percentage` is 0 to 100 with at most two decimals. At most 256 KiB encoded. It is held by three Durable Objects of class `FlagReplicaDO`, named `flags-0`, `flags-1` and `flags-2`, outside any jurisdiction, with location hints `wnam`, `weur` and `apac`. Each holds the ruleset, and its part in the agreement on the next one. It takes four messages, all idempotent and safe to send again, through the one wire method of the RPC library ([rpc.md](rpc.md)):
 
 - `read` answers the ruleset held: version 0 and no flags when the replica was never written, which is every flag at its default.
 - `prepare` and `accept` are the two steps by which the replicas agree on which ruleset becomes the next version ([the write protocol](#the-write-protocol-for-the-global-ruleset)). What a replica has accepted is not what it holds, and `read` never shows it.
