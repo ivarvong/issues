@@ -76,7 +76,7 @@ const ownCost = (line: Line): readonly number[] => ["cost.statements", "cost.row
 // What each operation costs, pinned: an object's own event as [statements, rows read, rows written, alarms set,
 // alarms deleted]. These are the numbers of docs/internals.md "What the main operations cost".
 type Pin = readonly [number, number, number, number, number];
-type Pinned = Readonly<Record<"create" | "patch" | "patch_again" | "patch_put" | "woken_put" | "comment" | "comment_again" | "comments_page" | "namespace_create" | "revoke_first" | "revoke", Pin>> & Readonly<{ first_put: readonly Pin[]; list_miss_statements: readonly number[] }>;
+type Pinned = Readonly<Record<"create" | "patch" | "patch_again" | "patch_put" | "woken_put" | "comment" | "comment_again" | "comments_page" | "namespace_create" | "revoke_first" | "revoke", Pin>> & Readonly<{ first_put: readonly Pin[]; list_miss_statements: readonly number[]; flags_put_first: readonly number[]; flags_put: readonly number[] }>;
 const PINNED: Pinned = {
   create: [4, 4, 4, 1, 1],
   // The put of a new row: into a shard that holds rows already, or into one that makes its tables now.
@@ -95,6 +95,9 @@ const PINNED: Pinned = {
   revoke: [7, 7, 2, 0, 0],
   // Every statement a list's two shard reads run: two, or three when one shard has no tables yet (it is asked for its schema twice).
   list_miss_statements: [2, 3],
+  // A replace of the flags, on the gateway's event: [statements, rows read, rows written] of its twelve calls.
+  flags_put_first: [15, 15, 21],
+  flags_put: [9, 9, 9],
 };
 
 test("each operation's cost is on the gateway's wide event by class, and on each object's own wide event in full", async () => {
@@ -175,5 +178,9 @@ test("each operation's cost is on the gateway's wide event by class, and on each
   const flags = await measure({ work: () => get(TEST_MAGIC_TOKEN, "/v1/flags"), objects: [] });
   const version = getOr(map(read(await get(TEST_MAGIC_TOKEN, "/v1/flags"), object({ version: int })), (body) => body.version), -1);
   const written = await measure({ work: () => send(TEST_MAGIC_TOKEN, "PUT", "/v1/flags", { flags: { index_await_put: { percentage: 100 } } }, { "if-match": `"${version}"` }), objects: [] });
-  expect([numberAt(flags.gateway, "cost.do_requests"), numberAt(written.gateway, "cost.do_requests"), numberAt(written.gateway, "cost.config.rows_written") >= 9]).toEqual([3, 12, true]);
+  expect([numberAt(flags.gateway, "cost.do_requests"), numberAt(written.gateway, "cost.do_requests")]).toEqual([3, 12]);
+  // The replicas' first write (each makes its two tables: 12 of the rows written), then one more.
+  const gatewayCost = (line: Line): readonly number[] => ["cost.statements", "cost.rows_read", "cost.rows_written"].map((key) => numberAt(line, key));
+  const rewritten = await measure({ work: () => send(TEST_MAGIC_TOKEN, "PUT", "/v1/flags", { flags: { index_await_put: { percentage: 50 } } }, { "if-match": `"${version + 1}"` }), objects: [] });
+  expect([gatewayCost(written.gateway), gatewayCost(rewritten.gateway)]).toEqual([PINNED.flags_put_first, PINNED.flags_put]);
 });
