@@ -27,7 +27,7 @@ import { annotate, touchCounts } from "../telemetry.ts";
 import type { Authn, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
-import { followPool, locateNamespace, noteNamespace, noteRevocations, readNamespace, readPool, readPoolVersion } from "./config.ts";
+import { followPool, forget, locateNamespace, namespaceTag, noteNamespace, noteRevocations, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
 import { commentJson, errorJson, issueJson, namespaceJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
@@ -639,6 +639,7 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
           andThen(answer, (r) => r.entity),
           (live) => (live.data.t === "namespace" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place }, now: c.now }) : none),
         );
+        await (answer.t === "some" ? forget(c.ctx, namespaceTag(c.account, namespace)) : Promise.resolve());
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
@@ -664,6 +665,7 @@ const patchNamespace = async (c: Call, namespace: Namespace): Promise<Answer> =>
               ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place }, now: c.now })
               : none,
         );
+        await (answer.t === "some" ? forget(c.ctx, namespaceTag(c.account, namespace)) : Promise.resolve());
         return showEntity(c, answer, { noun: "namespace", created_status: 200, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
@@ -728,6 +730,7 @@ const revokeToken = async (c: Call): Promise<Answer> => {
               ? some({ t: "before", before: Math.min(b.before.value, Math.floor(c.now / 1000)) }) // a fast client clock revokes up to now, never ahead
               : none)(body.value[1]);
   const answer = revoke.t === "some" ? await call("config.source", () => config.revoke(revoke.value), P.LIMITS.rpc_config_ms) : none;
+  await (answer.t === "some" ? forget(c.ctx, revocationsTag(c.account)) : Promise.resolve());
   return body.t === "err"
     ? invalid(body.error)
     : revoke.t === "none"

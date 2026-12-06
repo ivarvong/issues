@@ -11,8 +11,8 @@ import type { Decoder } from "../src/core/decode.ts";
 import { andThen, getOr, map, option } from "../src/core/option.ts";
 
 const DIR = ".cloudflare/state/v3/observability/miniflare-wobs-trace-store";
-const files = readdirSync(DIR).filter((name) => name.endsWith(".sqlite") && name !== "metadata.sqlite");
-const db = new DatabaseSync(`${DIR}/${getOr(option(files[0]), "missing.sqlite")}`, { readOnly: true });
+const file = readdirSync(DIR).find((name) => name.endsWith(".sqlite") && name !== "metadata.sqlite");
+const db = new DatabaseSync(`${DIR}/${getOr(option(file), "missing.sqlite")}`, { readOnly: true });
 const rows = <T>(sql: string, decoder: Decoder<T>, bindings: readonly (string | number)[]): readonly T[] => getOr(array(decoder)(db.prepare(sql).all(...bindings)), []);
 
 const TROUBLE = ["rpc.unanswered", "rpc.hedged", "storage.undecodable", "index.behind", "index.retry", "list.bad_path", "config.bad_path"];
@@ -23,7 +23,7 @@ const since = Date.now() - minutes * 60_000;
 // A log line is console.log's arguments as a JSON array; the service logs one JSON object per line.
 const lineOf = (message: string): readonly unknown[] => getOr(andThen(json(message), array(str)), []).flatMap((text) => getOr(map(json(text), (u) => [u]), []));
 const lines = rows("SELECT message FROM logs WHERE ts_ms >= ? ORDER BY ts_ms", object({ message: str }), [since]).flatMap((l) => lineOf(l.message));
-const field = <T>(u: unknown, name: string, decoder: Decoder<T>): readonly T[] => getOr(map(andThen(option(Object(u)[name]), decoder), (v) => [v]), []);
+const field = <T>(u: unknown, name: string, decoder: Decoder<T>): readonly T[] => getOr(map(andThen(option<unknown>(Reflect.get(Object(u), name)), decoder), (v) => [v]), []);
 const named = (span: string): readonly unknown[] => lines.filter((l) => field(l, "span", str).includes(span));
 const tally = (keys: readonly string[]): string => [...new Set(keys)].toSorted().map((k) => `${k} x${keys.filter((x) => x === k).length}`).join("   ");
 const at = (sorted: readonly number[], q: number): number => getOr(option(sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]), -1);

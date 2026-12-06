@@ -33,7 +33,7 @@ export const bounded = async <T>(work: Promise<T>, ms: number): Promise<Option<T
 // Every call that leaves an object goes through `door.pass`, named by what it is. In production the door
 // does nothing. Tests replace `door.pass` (vi.spyOn) to make a named call fail, lose its answer, or stall:
 // that is how every trouble branch gets a positive and a negative control.
-export type Site = "shard.put" | "shard.read" | "shard.pool" | "entity" | "config" | "config.source" | "config.ask" | "stream.send" | "list";
+export type Site = "shard.put" | "shard.read" | "shard.pool" | "entity" | "config" | "config.source" | "config.ask" | "config.purge" | "stream.send" | "list";
 export const door = { pass: <T>(_site: Site, work: () => Promise<T>): Promise<T> => work() };
 // A named call with its bound. `work` is started inside the door, so a fault can stop it from being sent.
 // A call that is not answered is always reported: which call, whether it failed or outlived its bound, how

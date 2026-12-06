@@ -58,7 +58,7 @@ const serveNamespace = async ({ ctx, place, account, namespace }: Readonly<{ ctx
     name.t === "some"
       ? await call("config.source", () => stubOf({ namespace: ctx.exports.NamespaceDO, place, name: name.value, bound_ms: P.LIMITS.rpc_entity_ms }).get(), P.LIMITS.rpc_entity_ms)
       : none;
-  const tag = `namespace:${getOr(name, "")}`;
+  const tag = getOr(map(name, tagOf), "");
   return match(answer, {
     none: unavailable,
     some: (a) =>
@@ -72,7 +72,7 @@ const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Ac
   const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getRevocations(), P.LIMITS.rpc_config_ms) : none;
   return match(answer, {
     none: unavailable,
-    some: (a) => reply({ status: 200, body: { revoked_before: a.revoked_before, revoked: a.revoked }, cache: cachePolicy("CACHE_REVOCATIONS"), tag: `revocations:${getOr<string>(account, "")}`, touched: a.touched }),
+    some: (a) => reply({ status: 200, body: { revoked_before: a.revoked_before, revoked: a.revoked }, cache: cachePolicy("CACHE_REVOCATIONS"), tag: revocationsTag(getOr<string>(account, "")), touched: a.touched }),
   });
 };
 
@@ -80,7 +80,28 @@ const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Ac
 // spelling, so a name this code does not know, a missing one or a repeated one is a path it cannot read.
 const TAKES: Readonly<Record<string, readonly string[]>> = { pool: ["pool", "version"], namespace: ["account", "namespace"], revocations: ["account"] };
 
+// ---- purge on write -------------------------------------------------------------------------------------
+// A cached record is purged by its tag when its object changes, so how long it may be cached is not how long
+// a change takes to show: a revocation or an archive is in force once the purge has spread (and this
+// isolate's memo has run out), whatever max-age says. A purge reaches only the entrypoint that asks for it,
+// so the gateway asks ConfigEntry. A purge that fails or is rate-limited is reported and the write still
+// stands: the change then shows when the cached copy runs out, as it would without purging.
+const tagOf = (name: string): string => `namespace:${name}`;
+export const namespaceTag = (account: names.Account, namespace: names.Namespace): string => tagOf(names.namespaceName(account, namespace));
+export const revocationsTag = (account: string): string => `revocations:${account}`;
+export const forget = async (ctx: Ctx, tag: string): Promise<void> => {
+  const started = Date.now();
+  const purged = await call("config.purge", () => ctx.exports.ConfigEntry.forget({ tags: [tag] }), P.LIMITS.rpc_config_ms);
+  annotate("config.purge", { "purge.kind": getOr(option(tag.split(":")[0]), ""), "purge.success": getOr(purged, false), "purge.took_ms": Date.now() - started });
+};
+
 export class ConfigEntry extends WorkerEntrypoint {
+  async forget({ tags }: Readonly<{ tags: readonly string[] }>): Promise<boolean> {
+    // No cache context (the local runtime has none): nothing is cached there, so nothing is purged.
+    const purging = match(option(this.ctx.cache), { none: () => Promise.resolve(false), some: (held) => held.purge({ tags: [...tags] }).then((result) => result.success) });
+    return getOr(await bounded(purging, P.LIMITS.rpc_config_ms), false);
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const place = placeFrom(url);
