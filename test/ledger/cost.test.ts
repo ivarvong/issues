@@ -131,6 +131,12 @@ test("each operation's cost is on the gateway's wide event by class, and on each
   expect([textAt(created.gateway, "build") !== "", numberAt(created.gateway, "answer_ms") >= numberAt(created.gateway, "entity_ms"), numberAt(created.gateway, "authentication_ms") >= 0]).toEqual([true, true, true]);
   expect(map(option(event), (o) => [textAt(o, "account"), textAt(o, "namespace"), textAt(o, "outcome"), numberAt(o, "cost.active_ms") >= numberAt(o, "ran_ms"), numberAt(o, "downstream.count") >= 1])).toEqual({ t: "some", value: ["acme", "cost-ops", "ok", true, true] });
 
+  // The write's event row rode the reply: the issue's object called its shard and nothing else (it does not wait
+  // on the event stream), and the gateway sent the row behind its answer.
+  const own = getOr(option(event), {});
+  const streamed = await eventually({ find: () => lines().filter((line) => textAt(line, "span") === "stream.send" && textAt(line, "sender") === "gateway"), tries: 200 });
+  expect([numberAt(own, "downstream.count"), numberAt(own, "rpc.stream.send.count"), streamed.length >= 3, streamed.map((line) => numberAt(line, "rows")).every((rows) => rows === 1)]).toEqual([1, 0, true, true]);
+
   // A read of an object that holds its state in memory runs no statement at all.
   const got = await measure({ work: () => get(w.token, issue), objects: ["IssueDO.get"] });
   expect([classCost(got.gateway, "issue"), classCost(got.gateway, "shard"), got.objects.map(ownCost)]).toEqual([[1, 0, 0], [0, 0, 0], [[0, 0, 0, 0, 0]]]);

@@ -22,7 +22,8 @@ import type { Refusal } from "./check.ts";
 import { chars, clearable, fields, optional, orNull, params, required } from "./check.ts";
 import type { Revoke } from "../do/account-config.ts";
 import type { CommentReply, EntityReply } from "../do/entity.ts";
-import { bounded, buildId, cachedFetch, call, hedged, named, stubOf } from "../rpc.ts";
+import { eventsOf } from "../do/entity.ts";
+import { bounded, buildId, cachedFetch, call, hedged, named, sendEvents, stubOf } from "../rpc.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, costAttrs, noted, scoped, summed, touchCounts } from "../telemetry.ts";
 import type { Authn, FlagRecords, Principal } from "./auth.ts";
@@ -164,7 +165,12 @@ const namespaceStub = (c: Call, namespace: Namespace) => stubOf({ namespace: c.c
 // Every call to an issue or namespace object is sent once more when it is late, and the first answer wins.
 // A write: within rpc_entity_ms in all, the second send after rpc_hedge_ms. Both sends carry the same
 // operation id (`Call.op`, or the create's Idempotency-Key), so the object does the work once.
-const writeEntity = <R>(work: () => R | Promise<R>): Promise<Option<R>> => hedged({ site: "entity", work, bound_ms: P.LIMITS.rpc_entity_ms, hedge_ms: P.LIMITS.rpc_hedge_ms });
+// The answer that is used carries the event rows of the write, and they are sent from here, behind the answer.
+const writeEntity = async <R>(work: () => R | Promise<R>): Promise<Option<R>> => {
+  const answer = await hedged({ site: "entity", work, bound_ms: P.LIMITS.rpc_entity_ms, hedge_ms: P.LIMITS.rpc_hedge_ms });
+  sendEvents(getOr(map(answer, eventsOf), []));
+  return answer;
+};
 // A read waits for no index and is normally answered in a few milliseconds: a shorter bound, an earlier second send.
 const readEntity = <R>(work: () => R | Promise<R>): Promise<Option<R>> => hedged({ site: "entity", work, bound_ms: P.LIMITS.rpc_entity_read_ms, hedge_ms: P.LIMITS.rpc_read_hedge_ms });
 // A read of an issue object: hedged unless the hedge_entity_reads flag says otherwise for this request.

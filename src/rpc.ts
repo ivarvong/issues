@@ -118,6 +118,13 @@ export const noteRead = (read: ReadLine): void => {
   tally({ key: `read.${read.layer}.${read.read}`, took_ms: read.took_ms });
   waitUntil(call("stream.send", () => bindings.READS.send([{ ts: new Date().toISOString(), ...read, memo_ms: memoMs() }]), LIMITS.rpc_stream_ms));
 };
+// The event rows a write's reply carried (do/entity.ts "the event"), sent to the stream behind the gateway's
+// answer: a Worker waiting on the stream is not billed for the wait, and the object that made the rows is.
+// Best effort and bounded like every send; what became of it is one `stream.send` line.
+export const sendEvents = (rows: readonly Readonly<Record<string, string | number | boolean>>[]): void =>
+  (rows.length > 0 ? [rows] : []).forEach((sending) =>
+    waitUntil(ask("stream.send", () => bindings.EVENTS.send(sending), LIMITS.rpc_stream_ms).then((sent) => line("stream.send", { method: "send", outcome: sent.t === "answered" ? "ok" : sent.t, rows: sending.length, sender: "gateway" }))),
+  );
 // A fetch through Workers Cache to one of this Worker's own cached entrypoints, measured. The answer's body is
 // read inside the same bound: `bound_ms` is the caller's whole wait.
 export type Fetched = Readonly<{ response: Response; text: string }>;
