@@ -43,6 +43,17 @@ const writeEvery = Number(getOr(option(process.env["WRITE_EVERY_MS"]), "5000"));
 const listEvery = Number(getOr(option(process.env["LIST_EVERY_MS"]), "2000"));
 const listBurst = Number(getOr(option(process.env["LIST_BURST"]), "20"));
 const state = { running: allowed };
+// The wait between two rounds of the writer or the lister: over when its time is up, or as soon as the readers
+// have finished, so a long WRITE_EVERY_MS or LIST_EVERY_MS does not keep the run going after them.
+const finished = Promise.withResolvers<boolean>();
+const rest = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    void finished.promise.then(() => {
+      clearTimeout(timer);
+      return resolve();
+    });
+  });
 const readPause = Number(getOr(option(process.env["READ_PAUSE_MS"]), "0"));
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 // One write: mint a token, revoke it, and time how long it keeps working. That is how long a change to the
@@ -56,7 +67,7 @@ const dead = async (victim: string, started: number): Promise<number> => {
   return got.status === 401 ? Math.round(waited) : waited > 30_000 ? -1 : dead(victim, started);
 };
 const writer = async (delays: readonly number[]): Promise<readonly number[]> => {
-  await pause(writeEvery);
+  await rest(writeEvery);
   const fresh = state.running ? await send({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "internal-sweep", scope: "*", actions: ["read"], ttl_seconds: 120 }), key: "" }) : minted;
   const victim = andThen(option(JSON.parse(fresh.text)), tokenOf);
   const revoked = state.running && victim.t === "some" ? [await send({ token, method: "POST", path: "/v1/tokens/revoke", body: JSON.stringify({ token_id: victim.value.token_id }), key: "" })] : [];
@@ -66,7 +77,7 @@ const writer = async (delays: readonly number[]): Promise<readonly number[]> => 
 };
 type Seen = readonly Readonly<{ status: number; ms: number }>[];
 const lister = async (seen: Seen): Promise<Seen> => {
-  await pause(listEvery);
+  await rest(listEvery);
   const burst = state.running ? await Promise.all(Array.from({ length: listBurst }, () => send({ token, method: "GET", path: "/v1/namespaces/sweep/issues", body: "", key: "" }))) : [];
   return state.running ? lister([...seen, ...burst.map((b) => ({ status: b.status, ms: b.ms }))]) : seen;
 };
@@ -74,6 +85,7 @@ const began = performance.now();
 const sides = Promise.all([writer([]), lister([])]);
 const all = allowed ? (await Promise.all(Array.from({ length: concurrency }, () => worker(Math.ceil(requests / concurrency))))).flat() : [];
 state.running = false;
+finished.resolve(true);
 const [writes, lists] = await sides;
 const listTimes = lists.map((l) => l.ms).toSorted((x, y) => x - y);
 const listAt = (q: number): number => Math.round(getOr(option(listTimes[Math.min(listTimes.length - 1, Math.floor(q * listTimes.length))]), -1));
