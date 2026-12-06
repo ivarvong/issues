@@ -219,7 +219,7 @@ Checks to add to the phases:
 
 ## Auth tokens
 
-Tokens are stateless signed bearer tokens. Verifying one on a warm isolate performs no I/O. Revocation is the only stale part, and it takes effect within about 10 seconds while its record can be read (up to 2 hours when it cannot: see below).
+Tokens are stateless signed bearer tokens. Verifying one on a warm isolate performs no I/O. Revocation is the only stale part, and it takes effect within about 30 seconds while its record can be read (up to 2 hours when it cannot: see below).
 
 ### Format
 
@@ -276,7 +276,7 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 - `{before}` is an ISO 8601 timestamp with a zone, read to the millisecond; a number is `400`, as is a time more than 60 seconds ahead; a time slightly ahead is taken as now. It covers every token whose `root_issued_at` is strictly before it. Rotation: mint a replacement root, revoke `before` its `issued_at` (returned at mint). The replacement's family lives and every family rooted earlier ends. Two roots issued in the same millisecond are not separated by time: revoke one by `token_id`.
 - The mint response carries `issued_at` and `expires_at`, and the revoke response `revoked_before`, as ISO 8601 timestamps.
 - `AccountConfigDO` stores `revoked_before` (milliseconds, only ever raised) and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes.
-- The gateway reads the record through a cached entrypoint with `max-age=2, stale-while-revalidate=3, stale-if-error=3600` (`CACHE_REVOCATIONS` in `src/settings.ts`), and also keeps it in isolate memory for 5 seconds (`MEMO_MS`): 10 seconds in all. When the record cannot be read, `stale-if-error` serves the last copy for an hour and an isolate uses its own last copy for up to an hour after that, so a revocation that had not spread can stay out of force for up to 2 hours.
+- The gateway reads the record through a cached entrypoint with `max-age=2, stale-while-revalidate=3, stale-if-error=3600` (`CACHE_REVOCATIONS` in `src/settings.ts`), and also decides by its own copy for up to 25 seconds (`LIMITS.trust_ms`), reading it again behind the answer once it is 1 second old: 30 seconds in all, and about 6 on a busy isolate. When the record cannot be read, `stale-if-error` serves the last copy for an hour and an isolate uses its own last copy for up to an hour after that, so a revocation that had not spread can stay out of force for up to 2 hours.
 - After a revoke, purge the record's cache tag, best effort.
 
 ### When the revocation record cannot be read
@@ -607,9 +607,9 @@ Base64url of `[sort value, id]` for the last row returned. Shards continue stric
 | List, `k > 8` | `max-age=5, stale-while-revalidate=5, stale-if-error=60` | At most 20 seconds behind: 10 to compute, 10 in the cache |
 | Pool record, current | `max-age=3600, stale-while-revalidate=86400, stale-if-error=604800` | Corrected by version echo |
 | Pool record, by version | `max-age=31536000, immutable` | Never changes |
-| Namespace record | `max-age=2, stale-while-revalidate=3, stale-if-error=3600` | About 10 seconds with the 5-second isolate memo; up to 2 hours while the record cannot be read |
+| Namespace record | `max-age=2, stale-while-revalidate=3, stale-if-error=3600` | About 30 seconds with the 25-second isolate copy; up to 2 hours while the record cannot be read |
 | Namespace record, not found | `max-age=5` | About 10 seconds with the 5-second isolate memo |
-| Revocation record | `max-age=2, stale-while-revalidate=3, stale-if-error=3600` | About 10 seconds with the 5-second isolate memo; up to 2 hours while the record cannot be read |
+| Revocation record | `max-age=2, stale-while-revalidate=3, stale-if-error=3600` | About 30 seconds with the 25-second isolate copy; up to 2 hours while the record cannot be read |
 
 - Use `max-age`, never `s-maxage`, `must-revalidate` or `proxy-revalidate`.
 - A list's `ETag` is a hash of every shard's `version` plus the pool version. On a conditional request, `ListEntry` calls `summary` on each shard and returns `304` when the hash matches.
@@ -715,7 +715,7 @@ This table is the contract. An operation may make Durable Object calls only as l
 
 Reads through `ConfigEntry` that are served from cache count as zero. A miss is one call to `NamespaceDO` or `AccountConfigDO`, bounded by the cache lifetime per key per data center.
 
-Every authenticated request also reads two feature-flag records ([docs/flags.md](docs/flags.md)): the global ruleset and its account's overrides. Both are config reads through the cache, exactly like revocations: an isolate decides by its copy for up to `LIMITS.flags_trust_ms` (25 s) and refreshes it behind the answer once it is 1 s old, the cache behind it for `CACHE_FLAGS` and `CACHE_OVERRIDES`, and only a miss reaches an object. A miss on the overrides is one call to `AccountConfigDO`; a miss on the ruleset is three calls at once, one to each `FlagReplicaDO` (`flags-0`, `flags-1`, `flags-2`). A flag replica reports itself as class `config` in `touched`, so `touch.config` counts it when it is called directly, which only the operator's flag endpoints do. No request path calls a flag replica or reads overrides directly, and no Durable Object evaluates a flag: the gateway decides once per request and passes plain decisions down. In vitest (no Workers Cache) these reads show as `via: "cache_miss"`, as revocations do.
+Every authenticated request also reads two feature-flag records ([docs/flags.md](docs/flags.md)): the global ruleset and its account's overrides. Both are config reads through the cache, exactly like revocations: an isolate decides by its copy for up to `LIMITS.trust_ms` (25 s) and refreshes it behind the answer once it is 1 s old, the cache behind it for `CACHE_FLAGS` and `CACHE_OVERRIDES`, and only a miss reaches an object. A miss on the overrides is one call to `AccountConfigDO`; a miss on the ruleset is three calls at once, one to each `FlagReplicaDO` (`flags-0`, `flags-1`, `flags-2`). A flag replica reports itself as class `config` in `touched`, so `touch.config` counts it when it is called directly, which only the operator's flag endpoints do. No request path calls a flag replica or reads overrides directly, and no Durable Object evaluates a flag: the gateway decides once per request and passes plain decisions down. In vitest (no Workers Cache) these reads show as `via: "cache_miss"`, as revocations do.
 
 ### Rate bounds
 
@@ -889,7 +889,7 @@ Write `do/account-config.ts`, placement, growth, sealing and re-homing. Add revo
 - [ ] With `AccountConfigDO` made unavailable, creates, edits, reads and lists still pass on cached and default records.
 - [ ] A shard at its row cap seals, and new issues land elsewhere.
 - [ ] An edit whose home shard fails re-homes, and `pending_remove` clears once the old shard returns.
-- [ ] A revoked token is rejected within 10 seconds. With the revocation record unreachable and nothing cached, requests return `503`.
+- [ ] A revoked token is rejected within 30 seconds. With the revocation record unreachable and nothing cached, requests return `503`.
 
 ### Phase 5: verification in production
 

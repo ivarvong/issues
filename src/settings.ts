@@ -19,7 +19,7 @@ const DEFAULTS = {
   CACHE_REVOCATIONS: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
   // A list of a narrow pool: always revalidated, and everyone asking at that moment shares the one fan-out.
   CACHE_LIST: "max-age=0, stale-if-error=60",
-  // The two flag records (docs/flags.md): a change shows within LIMITS.flags_trust_ms + max-age + stale-while-revalidate (30 s).
+  // The two flag records (docs/flags.md): a change shows within LIMITS.trust_ms + max-age + stale-while-revalidate (30 s).
   CACHE_FLAGS: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
   CACHE_OVERRIDES: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
 } as const;

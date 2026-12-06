@@ -418,7 +418,7 @@ Tokens come in **families**: a token minted by the operator, and every token min
 - **To rotate:** have the operator mint a replacement, then revoke `before` the replacement's `issued_at`. The replacement and everything minted from it keep working; every older family stops. The replacement must come from the operator: a token minted from the one being replaced is in its family and stops with it. `{"before": <now>}` revokes every token of the account, the caller's included.
 - Two operator-minted tokens issued in the very same millisecond cannot be told apart by time: `before` that millisecond keeps both. Revoke the unwanted one by `token_id`.
 - The answer is the account's revocation state after the call: the `before` mark in force (`1970-01-01T00:00:00.000Z` when none was ever set), and how many single tokens are revoked. It does not say whether the `token_id` named a real token.
-- **A revocation is in force everywhere within about 10 seconds** while the service is healthy. Until then the token may be refused on one request and accepted on the next.
+- **A revocation is in force everywhere within about 30 seconds** while the service is healthy. Until then the token may be refused on one request and accepted on the next.
 - **During an outage a revoked token can keep working for longer.** If the record cannot be read at all (an outage of the object that holds it), the service keeps working from the last copy it read instead of refusing every request, for up to 2 hours: 1 hour in the cache, then 1 hour in each server's memory. A revocation that had not yet spread when the outage began is not in force until the outage ends or that time runs out. With no copy left, requests are refused with `503`.
 - **Revoking a token by `token_id` revokes every token minted from it,** and from those, at any depth, whenever they were or will be minted. Tokens it was minted from, and their other children, are not affected. A token can be at most 8 generations from an operator-minted one; a mint past that is `403`.
 
@@ -506,7 +506,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 
 Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
 
-- **Revocation and archiving are not instant:** up to about 10 seconds, and up to 2 hours if the record that holds them cannot be read during that time (see [Tokens](#tokens) and [Namespaces](#namespaces)).
+- **Revocation and archiving are not instant:** up to about 30 seconds for a revocation and 10 for archiving, and up to 2 hours if the record that holds them cannot be read during that time (see [Tokens](#tokens) and [Namespaces](#namespaces)).
 - **A patch retried more than 24 hours later** is applied as a new change.
 - **`counts.total` is an estimate** and ignores filters.
 - **`labels` filters on one label.** There is no filter for unassigned issues and no text search.

@@ -240,7 +240,9 @@ const inPlace = (place: Place, key: string): string => `${place.jurisdiction}|${
 // MEMO_MS, and waits on the cache only when the isolate holds nothing that recent (it is new, or was idle).
 // Once the copy is LIMITS.refresh_after_ms old, the request that notices reads the record again after
 // answering (waitUntil, LIMITS.rpc_flags_fill_ms at most), one read at a time per record. The staleness
-// promise holds: no copy older than `trust_ms` is trusted (MEMO_MS; for flag records LIMITS.flags_trust_ms).
+// promise holds: no copy older than `trust_ms` is trusted (LIMITS.trust_ms; for the namespace record MEMO_MS).
+// MEMO_MS=0 (the measuring setting) still asks the cache every time.
+const trustMs = (): number => (memoMs() === 0 ? 0 : P.LIMITS.trust_ms);
 const refreshes = memo<true>({ budget_bytes: 256 * 1024, weigh: () => 64 });
 type Behind = Readonly<{ ctx: Ctx; record: string; age_ms: number; trust_ms: number; now: number; refresh: () => Promise<unknown> }>;
 const behind = ({ ctx, record, age_ms, trust_ms, now, refresh }: Behind): void => {
@@ -343,7 +345,7 @@ const revocations = memo<Revocations>({ budget_bytes: 16 * 1024 * 1024, weigh: (
 const revocationRecord: Decoder<Revocations> = object({ revoked_before: int, revoked: array(str) });
 export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ ctx: Ctx; place: Place; account: names.Account; now: number }>): Promise<Option<Read<Revocations>>> => {
   const held = revocations.get(inPlace(place, account), now);
-  const recent = fresh(held, memoMs());
+  const recent = fresh(held, trustMs());
   const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "revocations", account }, decoder: revocationRecord });
   const value = andThen(fetched, (f) => f.value);
   map(value, (r) => revocations.set(inPlace(place, account), r, now));
@@ -351,7 +353,7 @@ export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ c
     ctx,
     record: `revocations:${inPlace(place, account)}`,
     age_ms: ageOf(held),
-    trust_ms: memoMs(),
+    trust_ms: trustMs(),
     now,
     refresh: async () => {
       const again = await readAt({ ctx, place, asked: { read: "revocations", account }, decoder: revocationRecord, site: "config", bound_ms: P.LIMITS.rpc_flags_fill_ms });
@@ -375,7 +377,7 @@ export const noteRevocations = ({ place, account, record, now }: Readonly<{ plac
 
 // ---- feature-flag records (core/flags.ts, docs/flags.md) ---------------------------------------------------
 // Read on every authenticated request, so they never fail one and never hold one up for long:
-//   this isolate's copy, when it is at most LIMITS.flags_trust_ms old       "fresh"
+//   this isolate's copy, when it is at most LIMITS.trust_ms old       "fresh"
 //     (and once it is LIMITS.refresh_after_ms old it is read again behind the answer: see `behind`)
 //   else the cached entrypoint, waited for LIMITS.rpc_flags_ms at most      "cache"
 //   else this isolate's copy, however old                                    "stale"
@@ -383,15 +385,13 @@ export const noteRevocations = ({ place, account, record, now }: Readonly<{ plac
 // A read the request stopped waiting for carries on behind the answer (waitUntil, LIMITS.rpc_flags_fill_ms
 // at most) and fills this isolate's copy for the next request. An isolate never replaces what it holds with
 // an older version: the cache may briefly answer with less than an isolate has already seen.
-// MEMO_MS=0 (the measuring setting) still asks the cache every time.
-const flagsTrustMs = (): number => (memoMs() === 0 ? 0 : P.LIMITS.flags_trust_ms);
 type Missed = "timeout" | "error" | "undecodable";
 type Held<T> = Readonly<{ t: "held"; value: T; source: "fresh" | "cache" | "stale"; touched: Touched }> | Readonly<{ t: "missed"; reason: Missed; touched: Touched }>;
 const misses = memo<Missed>({ budget_bytes: 256 * 1024, weigh: () => 64 });
 type Loading<T> = Readonly<{ ctx: Ctx; place: Place; asked: Asked; decoder: Decoder<T>; site: Site; held: Memo<T>; key: string; newest: (held: T, read: T) => T; now: number }>;
 const load = async <T>({ ctx, place, asked, decoder, site, held: memory, key, newest: keep, now }: Loading<T>): Promise<Held<T>> => {
   const held = memory.get(key, now);
-  const recent = fresh(held, flagsTrustMs());
+  const recent = fresh(held, trustMs());
   // Filled inside the read itself, so a read nobody waits for (any longer) still leaves its answer behind.
   const fill = () =>
     readAt({ ctx, place, asked, decoder, site, bound_ms: P.LIMITS.rpc_flags_fill_ms }).then((fetched) => {
@@ -399,7 +399,7 @@ const load = async <T>({ ctx, place, asked, decoder, site, held: memory, key, ne
       map(kept, (value) => memory.set(key, value, now));
       return { fetched, kept };
     });
-  behind({ ctx, record: `${asked.read}:${key}`, age_ms: ageOf(held), trust_ms: flagsTrustMs(), now, refresh: fill });
+  behind({ ctx, record: `${asked.read}:${key}`, age_ms: ageOf(held), trust_ms: trustMs(), now, refresh: fill });
   const reading = async (): Promise<Held<T>> => {
     const filling = fill();
     const waited = await bounded(filling, P.LIMITS.rpc_flags_ms);
