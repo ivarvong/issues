@@ -258,7 +258,7 @@ code { font-family: var(--mono); font-size: 0.88em; }
         <li>The gateway turns the query into one canonical URL. That URL is the cache key.</li>
         <li>On a miss, the list route reads a page from every shard of the namespace and merges them.</li>
         <li>If any shard does not answer, the list is refused whole. It is never partial.</li>
-        <li>A list sent with <code>X-Read-Token</code> has its own cache entry, so it includes the write that returned the token.</li>
+        <li>A write that answered <code>X-Indexed: true</code> is in every list sent 10 seconds or more after it (20 on a pool of more than 8 shards): a list can share the answer of one that was already being computed, and computing is cut off at 10 seconds.</li>
       </ol>
     </section>
     <section>

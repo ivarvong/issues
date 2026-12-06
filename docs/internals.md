@@ -74,7 +74,7 @@ The state machines themselves are checked separately by the model checker, where
 
 ## Read-your-writes, measured
 
-A customer measured this independently on 2026-12-05: 4,999 creates at about 14 per second, each followed at once by a list of the namespace, across 20 new namespaces and several established ones. Half of the lists carried `X-Read-Token`. The service's own traces for that run agree with their figures.
+A customer measured this independently on 2026-12-05: 4,999 creates at about 14 per second, each followed at once by a list of the namespace, across 20 new namespaces and several established ones. Half of the lists carried `X-Read-Token`, a header that gave a list its own cache entry. It has since been removed, so the rows without it are the ones that describe the service now. The service's own traces for that run agree with their figures.
 
 | | Result |
 |---|---|
@@ -89,7 +89,7 @@ The service's traces show 14 creates in that run that answered `X-Indexed: false
 - 13 of the index writes completed within 0.4 seconds of the response, most of them before the response had reached the client.
 - 1 completed 4.7 seconds after the request: the index object stalled, the issue's 2-second bound on that call expired, and the write finished late. The next touch of that issue confirmed it.
 
-In short: read `X-Indexed`, send `X-Read-Token`, and a list that follows a write includes it. A client that does neither sees its own write about 996 times in 1,000 (customer measurement, 500 creates at 5-way concurrency, 2026-12-05, before the create path waited 500 ms), and the rest within a second. Re-measured after that change (version 7eb446ca, 200 creates at 5-way concurrency into a new namespace, each followed at once by a list with no read token): 200 of 200 listed at once, 0 `X-Indexed: false`; create took p50 271 ms, p99 518 ms from the client. 200 is too few to claim better than about 99%.
+In short: a write that answered `X-Indexed: true` is in every list sent 10 seconds or more after it (the README gives the derivation), and nearly always in the next one. A client that lists at once sees its own write about 996 times in 1,000 (customer measurement, 500 creates at 5-way concurrency, 2026-12-05, before the create path waited 500 ms), and the rest within a second. Re-measured after that change (version 7eb446ca, 200 creates at 5-way concurrency into a new namespace, each followed at once by a list with no read token): 200 of 200 listed at once, 0 `X-Indexed: false`; create took p50 271 ms, p99 518 ms from the client. 200 is too few to claim better than about 99%.
 
 ## Developing
 

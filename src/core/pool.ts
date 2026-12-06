@@ -51,6 +51,10 @@ export const LIMITS = {
   // The most bytes of request body that are read. The largest body the API accepts is about 1 MiB of text,
   // which JSON escaping can inflate twelvefold; anything larger is refused before it is held in memory.
   body_bytes: 512 * 1024,
+  // The most comment text one page of comments carries, in UTF-8 bytes of the bodies. A page ends before the
+  // comment that would pass it, and always holds at least one comment. Without it a page of 100 comments of
+  // 65,536 four-byte characters is 26 MB.
+  comment_page_bytes: 1024 * 1024,
 } as const;
 export type Limits = Readonly<Record<keyof typeof LIMITS, number>>;
 

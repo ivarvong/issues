@@ -6,13 +6,13 @@ import { andThen, getOr, map, option } from "../src/core/option.ts";
 
 const base = getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787");
 const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
-const SHOWN = ["etag", "x-indexed", "x-read-token", "link", "allow", "www-authenticate", "cache-control"];
+const SHOWN = ["etag", "x-indexed", "link", "allow", "www-authenticate", "cache-control"];
 type Got = Readonly<{ status: number; text: string; headers: Headers }>;
 
 const call = async ({ token, method, path, body, headers, show }: Readonly<{ token: string; method: string; path: string; body: string; headers: Readonly<Record<string, string>>; show: boolean }>): Promise<Got> => {
   const res = await fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, ...(body === "" ? {} : { "content-type": "application/json" }), ...headers }, ...(body === "" ? {} : { body }) });
   const text = await res.text();
-  const scrub = (s: string): string => s.replaceAll(/"token":"[^"]+"/g, '"token":"<token>"').replaceAll(/[0-9a-f]{32}/g, "<32 hex>");
+  const scrub = (s: string): string => s.replaceAll(/"token":"[^"]+"/g, '"token":"<token>"');
   const sent = Object.entries(headers).map(([k, v]) => `${k}: ${scrub(v)}`);
   const back = SHOWN.flatMap((h) => getOr(map(option(res.headers.get(h)), (v) => [`${h}: ${scrub(v)}`]), []));
   const lines = [`${method} ${path}`, ...sent, ...(body === "" ? [] : [body]), "", String(res.status), ...back, ...(text === "" ? [] : [scrub(text)]), "----"];
@@ -60,16 +60,23 @@ await call({ token: t, method: "DELETE", path: `${namespace}/issues/fix-login/co
 
 // lists
 await call({ token: t, method: "PUT", path: `${namespace}/issues/second`, body: J({ title: "Second", labels: ["bug"] }), headers: { "idempotency-key": "s" }, show: false });
-const third = await call({ token: t, method: "PUT", path: `${namespace}/issues/third`, body: J({ title: "Third" }), headers: { "idempotency-key": "t" }, show: false });
-const fresh = { "x-read-token": h(third, "x-read-token") };
-const page = await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&per_page=2`, body: "", headers: fresh, show: true });
+await call({ token: t, method: "PUT", path: `${namespace}/issues/third`, body: J({ title: "Third" }), headers: { "idempotency-key": "t" }, show: false });
+// What a client does to list its own write: ask until the list has it, for at most the 10 seconds the README promises.
+const settled = async (attempts: number): Promise<boolean> => {
+  const seen = (await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&per_page=2`, body: "", headers: {}, show: false })).text.includes('"key":"third"');
+  const wait = !seen && attempts > 1;
+  await new Promise((done) => setTimeout(done, wait ? 1_000 : 0));
+  return wait ? settled(attempts - 1) : seen;
+};
+console.log(`(the list has the last write: ${String(await settled(11))})`);
+const page = await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&per_page=2`, body: "", headers: {}, show: true });
 const link = h(page, "link");
 const next = new URL(link.slice(1, link.indexOf(">")));
-await call({ token: t, method: "GET", path: `${next.pathname}${next.search}`, body: "", headers: fresh, show: true });
-const bug = await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&labels=bug`, body: "", headers: fresh, show: true });
-await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&labels=bug`, body: "", headers: { ...fresh, "if-none-match": h(bug, "etag") }, show: true });
-await call({ token: t, method: "GET", path: `${namespace}/issues?state=closed`, body: "", headers: { ...fresh, "if-none-match": h(bug, "etag") }, show: true });
-await call({ token: t, method: "GET", path: `${namespace}/issues?per_page=0`, body: "", headers: fresh, show: true });
+await call({ token: t, method: "GET", path: `${next.pathname}${next.search}`, body: "", headers: {}, show: true });
+const bug = await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&labels=bug`, body: "", headers: {}, show: true });
+await call({ token: t, method: "GET", path: `${namespace}/issues?state=all&labels=bug`, body: "", headers: { "if-none-match": h(bug, "etag") }, show: true });
+await call({ token: t, method: "GET", path: `${namespace}/issues?state=closed`, body: "", headers: { "if-none-match": h(bug, "etag") }, show: true });
+await call({ token: t, method: "GET", path: `${namespace}/issues?per_page=0`, body: "", headers: {}, show: true });
 
 // namespaces
 await call({ token: t, method: "PATCH", path: namespace, body: J({ archived: false }), headers: {}, show: true });

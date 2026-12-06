@@ -16,7 +16,7 @@ const send = async ({ token, method, path, body, key }: Readonly<{ token: string
   const res = await fetch(`${base}${path}`, body === "" ? { method, headers } : { method, headers, body });
   return { status: res.status, text: await res.text(), ms: performance.now() - started };
 };
-const minted = await send({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "sweep", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 900 }), key: "" });
+const minted = await send({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "internal-sweep", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 900 }), key: "" });
 const token = getOr(map(andThen(option(JSON.parse(minted.text)), object({ token: str })), (b) => b.token), "");
 const made = [
   await send({ token, method: "PUT", path: "/v1/namespaces/sweep", body: "", key: "sweep" }),
@@ -57,7 +57,7 @@ const dead = async (victim: string, started: number): Promise<number> => {
 };
 const writer = async (delays: readonly number[]): Promise<readonly number[]> => {
   await pause(writeEvery);
-  const fresh = state.running ? await send({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "sweep", scope: "*", actions: ["read"], ttl_seconds: 120 }), key: "" }) : minted;
+  const fresh = state.running ? await send({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "internal-sweep", scope: "*", actions: ["read"], ttl_seconds: 120 }), key: "" }) : minted;
   const victim = andThen(option(JSON.parse(fresh.text)), tokenOf);
   const revoked = state.running && victim.t === "some" ? [await send({ token, method: "POST", path: "/v1/tokens/revoke", body: JSON.stringify({ token_id: victim.value.token_id }), key: "" })] : [];
   const started = performance.now();

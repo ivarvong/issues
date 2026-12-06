@@ -7,3 +7,4 @@ dist/
 *.log
 .cloudflare/
 .dev.vars
+.claude/

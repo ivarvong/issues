@@ -16,7 +16,7 @@ const width = Number(getOr(option(process.argv[4]), "50"));
 const call = ({ token, method, path, body, headers }: Readonly<{ token: string; method: string; path: string; body: string; headers: Readonly<Record<string, string>> }>): Promise<Response> =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, ...(body === "" ? {} : { body }) });
 
-const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }), headers: {} });
+const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "internal-smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }), headers: {} });
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
 await call({ token, method: "PUT", path: `/v1/namespaces/${namespace}`, body: "", headers: { "idempotency-key": namespace } });
 

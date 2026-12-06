@@ -30,7 +30,7 @@ const behind = async (): Promise<readonly string[]> => {
 const call = ({ token, method, path, body }: Readonly<{ token: string; method: string; path: string; body: string }>): Promise<Response> =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(body === "" ? {} : { body }) });
 
-const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }) });
+const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "internal-smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }) });
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
 
 const keys = await behind();

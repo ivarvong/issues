@@ -31,8 +31,8 @@ const heal = (): void => {
 afterEach(heal);
 
 const keys = (got: Got): readonly string[] => getOr(map(read(got, object({ items: array(object({ key: str })) })), (b) => b.items.map((i) => i.key)), []);
-const fresh = (write: Got): Readonly<Record<string, string>> => ({ "x-read-token": header(write, "x-read-token") });
-const listed = async (w: Readonly<{ token: string; namespace: string }>, after: Got): Promise<readonly string[]> => keys(await get(w.token, `${w.namespace}/issues?state=all`, fresh(after)));
+// No Workers Cache under vitest: every list is its own fan-out.
+const listed = async (w: Readonly<{ token: string; namespace: string }>): Promise<readonly string[]> => keys(await get(w.token, `${w.namespace}/issues?state=all`));
 // Fire the issue's retry timer now, as the runtime would when it comes due. true: a timer was armed.
 const stubOf = (namespace: string, key: string): Option<DurableObjectStub> =>
   andThen(names.account("acme"), (a) => andThen(names.namespace(namespace), (n) => map(names.key(key), (k) => exports.IssueDO.getByName(names.issueName(a, n, k)))));
@@ -44,7 +44,7 @@ test("control: with no fault a create is indexed, listed, and its timer is cance
   const w = await world("f-control");
   const made = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
   expect([made.status, header(made, "x-indexed")]).toEqual([201, "true"]);
-  expect(await listed(w, made)).toEqual(["a"]);
+  expect(await listed(w)).toEqual(["a"]);
   expect(await alarm(w.name, "a")).toBe(false);
 });
 
@@ -55,16 +55,16 @@ test("index write dropped: the write succeeds unlisted, and the retry timer list
   // fault: committed and readable, honestly reported as not listed, and in fact not listed
   expect([made.status, header(made, "x-indexed")]).toEqual([201, "false"]);
   expect((await get(w.token, `${w.namespace}/issues/a`)).status).toBe(200);
-  expect(await listed(w, made)).toEqual([]);
+  expect(await listed(w)).toEqual([]);
   // the fault persists: the timer fires, the put fails again, and the timer is armed again
   expect(await alarm(w.name, "a")).toBe(true);
   await settle();
-  expect(await listed(w, made)).toEqual([]);
+  expect(await listed(w)).toEqual([]);
   // recovery: the next firing gets through
   heal();
   expect(await alarm(w.name, "a")).toBe(true);
   await settle();
-  expect(await listed(w, made)).toEqual(["a"]);
+  expect(await listed(w)).toEqual(["a"]);
   expect(await alarm(w.name, "a")).toBe(false);
 });
 
@@ -76,10 +76,10 @@ test("the issue's object is evicted with its index write unconfirmed: the timer 
   heal();
   // everything the object held in memory is gone; what it stored, and its timer, are not
   await match(stubOf(w.name, "a"), { some: (stub) => evictDurableObject(stub), none: () => Promise.resolve() });
-  expect(await listed(w, made)).toEqual([]);
+  expect(await listed(w)).toEqual([]);
   expect(await alarm(w.name, "a")).toBe(true);
   await settle();
-  expect(await listed(w, made)).toEqual(["a"]);
+  expect(await listed(w)).toEqual(["a"]);
 });
 
 test("index answer lost: the row is listed although the issue could not know, and the timer settles it", async () => {
@@ -87,7 +87,7 @@ test("index answer lost: the row is listed although the issue could not know, an
   inject("shard.put", "lose_reply");
   const made = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
   expect([made.status, header(made, "x-indexed")]).toEqual([201, "false"]);
-  expect(await listed(w, made)).toEqual(["a"]);
+  expect(await listed(w)).toEqual(["a"]);
   heal();
   // recovery: the retry is answered "already have it", which the issue takes as confirmed
   expect(await alarm(w.name, "a")).toBe(true);
@@ -98,7 +98,7 @@ test("index answer lost: the row is listed although the issue could not know, an
 
 test("a body-only edit that cannot reach the index is retried like any other change", async () => {
   const w = await world("f-body");
-  const made = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
   inject("shard.put", "drop");
   const edited = await send(w.token, "PATCH", `${w.namespace}/issues/a`, { body: "new" }, idem("p"));
   expect([edited.status, header(edited, "x-indexed")]).toEqual([200, "false"]);
@@ -106,7 +106,7 @@ test("a body-only edit that cannot reach the index is retried like any other cha
   expect(await alarm(w.name, "a")).toBe(true);
   await settle();
   const revision = object({ items: array(object({ revision: (u) => (Number.isInteger(u) ? { t: "some", value: Number(u) } : { t: "none" }) })) });
-  expect(getOr(map(read(await get(w.token, `${w.namespace}/issues?state=all`, fresh(made)), revision), (b) => b.items.map((i) => i.revision)), [])).toEqual([2]);
+  expect(getOr(map(read(await get(w.token, `${w.namespace}/issues?state=all`), revision), (b) => b.items.map((i) => i.revision)), [])).toEqual([2]);
 });
 
 test("issue unreachable: 503 and nothing happened; the same key then creates it", async () => {
@@ -143,12 +143,13 @@ test("issue's answer lost: 503 although it happened; the same key returns it, on
 
 test("a shard unreadable: the list is refused whole, never partial", async () => {
   const w = await world("f-read");
-  const made = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
+  await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
   inject("shard.read", "drop");
-  const refused = await get(w.token, `${w.namespace}/issues?state=all`, fresh(made));
+  const refused = await get(w.token, `${w.namespace}/issues?state=all`);
   expect([refused.status, errorCode(refused)]).toEqual([503, "list_unavailable"]);
   heal();
-  expect(await listed(w, await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "b" }, idem("p")))).toEqual(["a"]);
+  await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "b" }, idem("p"));
+  expect(await listed(w)).toEqual(["a"]);
 });
 
 test("config unreadable: an unknown namespace takes no writes and an unknown account is refused (fail closed)", async () => {
@@ -172,7 +173,7 @@ test("event stream down: writes are unaffected", async () => {
   inject("stream.send", "drop");
   const made = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
   expect([made.status, header(made, "x-indexed")]).toEqual([201, "true"]);
-  expect(await listed(w, made)).toEqual(["a"]);
+  expect(await listed(w)).toEqual(["a"]);
 });
 
 // ---- telemetry: trouble must be findable -------------------------------------------------------------

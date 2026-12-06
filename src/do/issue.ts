@@ -6,7 +6,8 @@ import { array, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts
 import type * as E from "../core/entity.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, map, match, none, nullable } from "../core/option.ts";
+import { andThen, getOr, last, map, match, none, nullable } from "../core/option.ts";
+import { LIMITS } from "../core/pool.ts";
 import type { CommentReply, CommentsReply, EntityReply, Kind } from "./entity.ts";
 import { EntityDO } from "./entity.ts";
 import { placeOf, spaceOf } from "../rpc.ts";
@@ -172,13 +173,28 @@ export class IssueDO extends EntityDO {
   }
 
   removeComment(i: Readonly<{ op: string; seq: number; archived: boolean }>): Promise<CommentReply> {
-    return this.commentRequest({ t: "comment_remove", op: i.op, existing: this.comment(i.seq) }, i.archived);
+    return this.commentRequest({ t: "comment_remove", op: i.op, seq: i.seq, existing: this.comment(i.seq) }, i.archived);
   }
 
+  // One page: at most `limit` comments and at most LIMITS.comment_page_bytes of body text, and never fewer
+  // than one comment when one follows `after`. The inner LIMIT bounds what is read; the running sum of body
+  // bytes then cuts the page (the first row's sum is its own length, so it always passes).
   listComments(i: Readonly<{ after: number; limit: number }>): CommentsReply {
+    const comments = this.comments(
+      commentRow,
+      `SELECT seq, op, hash, author, body, created_at, updated_at FROM (
+         SELECT *, length(CAST(body AS BLOB)) AS bytes, sum(length(CAST(body AS BLOB))) OVER (ORDER BY seq) AS bytes_through
+         FROM (SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT ?)
+       ) WHERE bytes_through <= ? OR bytes_through = bytes ORDER BY seq`,
+      i.after,
+      i.limit,
+      LIMITS.comment_page_bytes,
+    );
+    const through = getOr(map(last(comments), (c) => c.seq), i.after);
     return {
       outcome: this.exists() ? "ok" : "not_found",
-      comments: this.comments(commentRow, "SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT ?", i.after, i.limit),
+      comments,
+      more: this.comments(commentRow, "SELECT * FROM comment WHERE seq > ? ORDER BY seq LIMIT 1", through).length > 0,
       touched: [this.self()],
     };
   }

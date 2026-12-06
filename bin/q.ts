@@ -86,11 +86,15 @@ const broken = zero.map(([claim, filters]) => {
 const SLO = 0.999;
 const DAY = 1440;
 const REQUESTS: readonly Filter[] = [{ key: "status", operation: "exists", type: "number" }, { key: "op", operation: "exists", type: "string" }];
-const sli = (mins: number): Readonly<{ all: number; bad: number; burn: number }> => {
+// Tooling (smoke, canary, sweeps) runs under accounts named internal-*. The SLO is judged on everything; the
+// customer line leaves those accounts out, so a quiet customer is not hidden behind healthy canary traffic.
+const INTERNAL = f("account", "starts_with", "internal-");
+const tally = (filters: readonly Filter[], since: number): number => total(run({ filters, calculations: [count], groupBy: [], since }));
+const sli = (mins: number): Readonly<{ all: number; bad: number; burn: number; internal: number; internal_bad: number }> => {
   const since = to - mins * 60_000;
-  const all = total(run({ filters: REQUESTS, calculations: [count], groupBy: [], since }));
-  const bad = total(run({ filters: [...REQUESTS, f("status", "gte", 500)], calculations: [count], groupBy: [], since }));
-  return { all, bad, burn: all === 0 ? 0 : bad / all / (1 - SLO) };
+  const all = tally(REQUESTS, since);
+  const bad = tally([...REQUESTS, f("status", "gte", 500)], since);
+  return { all, bad, burn: all === 0 ? 0 : bad / all / (1 - SLO), internal: tally([...REQUESTS, INTERNAL], since), internal_bad: tally([...REQUESTS, INTERNAL, f("status", "gte", 500)], since) };
 };
 const week = sli(7 * DAY);
 const budget = week.all * (1 - SLO);
@@ -108,6 +112,7 @@ const availability = week.all === 0 ? 1 : 1 - week.bad / week.all;
 const by = run({ filters: [...REQUESTS, f("status", "gte", 500)], calculations: [count], groupBy: ["op"], since: to - 7 * DAY * 60_000 });
 console.log(`
 ${week.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% over 7 days: ${(availability * 100).toFixed(4)}%   ${week.bad} bad of ${week.all}   budget ${budget.toFixed(1)}, ${((week.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent
+     customer traffic: ${week.bad - week.internal_bad} bad of ${week.all - week.internal}   internal (accounts internal-*): ${week.internal_bad} bad of ${week.internal}
      bad by op: ${[...by].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}`);
 
 const lag = run({

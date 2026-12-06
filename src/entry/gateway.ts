@@ -5,7 +5,7 @@
 // the one IssueDO by name. Nothing here calls NamespaceDO or AccountConfigDO on an issue path.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, canonical, hexOf, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
+import { array, bool, canonical, int, intOf, intText, json, object, oneOf, shallow, soundText, str, utf8 } from "../core/decode.ts";
 import type { IssueChange } from "../core/entity.ts";
 import { decodeCursor, encodeCursor, noFilter } from "../core/merge.ts";
 import { cursorOf } from "../core/query.ts";
@@ -122,7 +122,6 @@ const failed = (o: Outcome, touched: Touched, noun: Noun): Answer => jsonOk({ st
 const unavailable = (touched: Touched): Answer => refuse({ status: 503, code: "unavailable", message: "the object did not answer in time", touched });
 
 const header = (c: Call, name: string): Option<string> => option(c.request.headers.get(name));
-const randomHex = (bytes: number): string => hexOf(crypto.getRandomValues(new Uint8Array(bytes)));
 const quoted = (revision: number): string => `"${revision}"`;
 // The edge may weaken an ETag (W/"1") when it compresses a response. Validators compare weakly.
 const strong = (etag: string): string => etag.replace(/^W\//, "");
@@ -130,10 +129,6 @@ const sameTag = (c: Call, etag: string): boolean => {
   const sent = getOr(header(c, "if-none-match"), "").trim();
   return etag !== "" && (sent === "*" || strong(sent) === strong(etag));
 };
-
-// Every write returns a random 128-bit read token: sent on the next list, it gives that list its own
-// cache key and its own fan-out (read-your-writes).
-const readToken = (): Headers_ => ({ "x-read-token": randomHex(16) });
 
 // ---- placement ---------------------------------------------------------------------------------------
 
@@ -176,7 +171,7 @@ const showEntity = (c: Call, answer: Option<EntityReply>, shown: Shown): Answer 
             : jsonOk({
                 status: r.created ? shown.created_status : 200,
                 body: live.data.t === "issue" ? issueJson(live) : namespaceJson(live),
-                headers: { etag, ...(shown.write === "write" ? { "x-indexed": String(r.indexed), ...readToken() } : {}) },
+                headers: { etag, ...(shown.write === "write" ? { "x-indexed": String(r.indexed) } : {}) },
                 outcome: "ok",
                 touched,
                 attrs,
@@ -196,7 +191,7 @@ const showComment = ({ answer, status, touched, listed }: Readonly<{ answer: Opt
             match(r.comment, {
               some: (comment) => jsonOk({ status, body: commentJson(comment), headers, outcome: "ok", touched: [...touched, ...r.touched], attrs: { indexed: r.indexed } }),
               none: (): Answer => ({ status: 204, body: none, headers, outcome: "ok", touched: [...touched, ...r.touched], attrs: { indexed: r.indexed } }),
-            }))({ ...(listed ? { "x-indexed": String(r.indexed) } : {}), ...readToken() })
+            }))(listed ? { "x-indexed": String(r.indexed) } : {})
         : failed(r.outcome, [...touched, ...r.touched], "comment"),
   });
 
@@ -484,8 +479,9 @@ const removeComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: 
     : showComment({ answer: await hedged("entity", () => Promise.resolve(issueStub(c, namespace, key).removeComment({ op: opOf(c), seq, archived: gated.archived })), P.LIMITS.rpc_entity_ms), status: 204, touched: gated.touched, listed: true });
 };
 
-// Comments page by sequence number. One more than the page is read, so `Link: rel="next"` appears exactly
-// when there is a next page.
+// Comments page by sequence number. The issue cuts the page (by count, and by bytes of body text: see
+// LIMITS.comment_page_bytes) and says whether more follow, so `Link: rel="next"` appears exactly when there
+// is a next page.
 const listComments = async (c: Call, namespace: Namespace, key: Key): Promise<Answer> => {
   const q = commentQuery(c.url.searchParams);
   return q.t === "err"
@@ -493,17 +489,16 @@ const listComments = async (c: Call, namespace: Namespace, key: Key): Promise<An
     : (async () => {
         const limit = getOr(q.value.per_page, 30);
         const answer = await hedged("entity",
-          () => Promise.resolve(issueStub(c, namespace, key).listComments({ after: getOr(q.value.after, 0), limit: limit + 1 })),
+          () => Promise.resolve(issueStub(c, namespace, key).listComments({ after: getOr(q.value.after, 0), limit })),
           P.LIMITS.rpc_entity_ms,
         );
         return match(answer, {
           none: () => unavailable([]),
           some: (r) => {
-            const page = r.comments.slice(0, limit);
             const next = new URL(c.url);
-            next.searchParams.set("after", String(getOr(map(last(page), (x) => x.seq), 0)));
-            const link: Headers_ = r.comments.length > limit ? { link: `<${next.toString()}>; rel="next"` } : {};
-            return r.outcome === "ok" ? jsonOk({ status: 200, body: { items: page.map(commentJson) }, headers: link, outcome: "ok", touched: r.touched, attrs: {} }) : failed(r.outcome, r.touched, "issue");
+            next.searchParams.set("after", String(getOr(map(last(r.comments), (x) => x.seq), 0)));
+            const link: Headers_ = r.more ? { link: `<${next.toString()}>; rel="next"` } : {};
+            return r.outcome === "ok" ? jsonOk({ status: 200, body: { items: r.comments.map(commentJson) }, headers: link, outcome: "ok", touched: r.touched, attrs: {} }) : failed(r.outcome, r.touched, "issue");
           },
         });
       })();
@@ -517,39 +512,35 @@ const listComments = async (c: Call, namespace: Namespace, key: Key): Promise<An
 type Listing = Readonly<{ path: string; filter: string; page: string }>;
 const listing = async ({ call: c, pool, kind, default_state, max_age }: Readonly<{ call: Call; pool: string; kind: "issues" | "namespaces"; default_state: string; max_age: number }>): Promise<Result<Listing, Refusal>> => {
   const q = listQuery(kind, c.url.searchParams);
-  const sent = header(c, "x-read-token");
-  const token = andThen(sent, (t) => (/^[0-9a-f]{1,64}$/.test(t) ? some(t) : none));
   return q.t === "err"
     ? q
-    : sent.t === "some" && token.t === "none"
-      ? err({ reason: "X-Read-Token malformed", message: "the X-Read-Token header must be the value a write returned in X-Read-Token" })
-      : (async (): Promise<Result<Listing, Refusal>> => {
-          const v = q.value;
-          const state = getOr(v.state, default_state);
-          const order = getOr(v.sort, "created");
-          const dir = getOr(v.direction, "desc");
-          const since = map(v.since, (t) => String(Date.parse(t)));
-          const asked: readonly (readonly [string, Option<string>])[] = [
-            ["pool", some(pool)],
-            ["sort", some(order)],
-            ["direction", some(dir)],
-            ["state", state === "all" ? none : some(state)],
-            ["labels", v.labels],
-            ["assignee", v.assignee],
-            ["creator", v.creator],
-            ["since", since],
-          ];
-          const filter = (await sha256Hex(named(asked))).slice(0, 8);
-          // A cursor is `<filter>.<position>`: refused when it came from another query.
-          const cursor = map(v.after, (a) => a.split("."));
-          const position = andThen(cursor, (p) => (p.length === 2 && p[0] === filter ? option(p[1]) : none));
-          const per_page = String(getOr(v.per_page, 30));
-          const paged: typeof asked = [...asked, ["per_page", some(per_page)], ["after", position]];
-          const page = (await sha256Hex(named(paged))).slice(0, 8);
-          return v.after.t === "some" && getOr(map(position, (x) => decodeCursor(x).t === "none"), true)
-            ? err({ reason: "cursor from another query", message: "`after` must be the cursor from the Link header of this same query" })
-            : ok({ path: `/list?${named([...paged, ["read", token], ["max_age", some(String(max_age))], ["jurisdiction", some(c.where.jurisdiction)], ["location_hint", some(c.where.location_hint)]])}`, filter, page });
-        })();
+    : (async (): Promise<Result<Listing, Refusal>> => {
+        const v = q.value;
+        const state = getOr(v.state, default_state);
+        const order = getOr(v.sort, "created");
+        const dir = getOr(v.direction, "desc");
+        const since = map(v.since, (t) => String(Date.parse(t)));
+        const asked: readonly (readonly [string, Option<string>])[] = [
+          ["pool", some(pool)],
+          ["sort", some(order)],
+          ["direction", some(dir)],
+          ["state", state === "all" ? none : some(state)],
+          ["labels", v.labels],
+          ["assignee", v.assignee],
+          ["creator", v.creator],
+          ["since", since],
+        ];
+        const filter = (await sha256Hex(named(asked))).slice(0, 8);
+        // A cursor is `<filter>.<position>`: refused when it came from another query.
+        const cursor = map(v.after, (a) => a.split("."));
+        const position = andThen(cursor, (p) => (p.length === 2 && p[0] === filter ? option(p[1]) : none));
+        const per_page = String(getOr(v.per_page, 30));
+        const paged: typeof asked = [...asked, ["per_page", some(per_page)], ["after", position]];
+        const page = (await sha256Hex(named(paged))).slice(0, 8);
+        return v.after.t === "some" && getOr(map(position, (x) => decodeCursor(x).t === "none"), true)
+          ? err({ reason: "cursor from another query", message: "`after` must be the cursor from the Link header of this same query" })
+          : ok({ path: `/list?${named([...paged, ["max_age", some(String(max_age))], ["jurisdiction", some(c.where.jurisdiction)], ["location_hint", some(c.where.location_hint)]])}`, filter, page });
+      })();
 };
 
 const CACHED = ["HIT", "STALE", "UPDATING"];
@@ -563,7 +554,7 @@ const touchedOf: Decoder<Touched> = array(object({ cls: oneOf(["issue", "namespa
 //     which is a fan-out to every shard. Stretching the lifetime sheds that load exactly when it hurts;
 //   - the two mistakes are not equal: too long costs staleness inside a stated bound, too short adds load
 //     to a system that is already failing;
-//   - a client that needs its own write still gets it: a list sent with X-Read-Token has its own cache entry.
+//   - a client that needs its own write still gets it: a GET of the issue is never served from this cache.
 // Lists of namespaces have no namespace record to read and ask for 0.
 const list = async ({ call: c, pool, kind, default_state, of }: Readonly<{ call: Call; pool: string; kind: "issues" | "namespaces"; default_state: string; of: Option<Namespace> }>): Promise<Answer> => {
   const view = of.t === "some" ? some(await readNamespace({ ctx: c.ctx, place: c.home, account: c.account, namespace: of.value, now: c.now })) : none;
@@ -642,7 +633,7 @@ const createNamespace = async (c: Call, namespace: Namespace, display_name: stri
           andThen(answer, (r) => r.entity),
           (live) => (live.data.t === "namespace" ? noteNamespace({ place: c.home, account: c.account, namespace, view: { status: live.data.archived ? "archived" : "active", place: live.data.place }, now: c.now }) : none),
         );
-        // No purge here: purges are scarce (5 a minute, see config.ts) and a cached "missing" lasts 5 s at most.
+        // No purge here: purges are scarce (5 a minute, see config.ts) and a cached "missing" lasts 5 s at most (and 5 s more in an isolate's memo).
         return showEntity(c, answer, { noun: "namespace", created_status: 201, write: "write", touched: placed.touched, attrs: placed.attrs });
       })();
 };
@@ -813,11 +804,23 @@ type Handled = Readonly<{ answer: Answer; attrs: Attrs }>;
 //   GET /v1/namespaces/{namespace}/audit?shard=0&after=<cursor>&limit=100   (see bin/audit.ts)
 const AUDIT_PAGE = 100;
 
-const audit = async (c: Call, namespace: Namespace): Promise<Answer> => {
-  const q = (name: string): Option<string> => option(c.url.searchParams.get(name));
-  const index = getOr(andThen(q("shard"), intOf), 0);
-  const limit = Math.min(AUDIT_PAGE, Math.max(1, getOr(andThen(q("limit"), intOf), AUDIT_PAGE)));
-  const after = andThen(q("after"), decodeCursor);
+// Strict like every other query: an unknown name, a name given twice or a value outside its rule is a 400.
+const auditQuery = params({
+  shard: optional(intText, "must be a whole number, 0 or more", (n) => n >= 0),
+  limit: optional(intText, `must be a whole number from 1 to ${AUDIT_PAGE}`, (n) => n >= 1 && n <= AUDIT_PAGE),
+  after: optional(str, "must be the `next_after` of the previous page", (a) => decodeCursor(a).t === "some"),
+});
+type AuditAsked = Readonly<{ shard: Option<number>; limit: Option<number>; after: Option<string> }>;
+
+const audit = (c: Call, namespace: Namespace): Promise<Answer> => {
+  const q = auditQuery(c.url.searchParams);
+  return q.t === "err" ? Promise.resolve(invalid(q.error)) : auditPage(c, namespace, q.value);
+};
+
+const auditPage = async (c: Call, namespace: Namespace, asked: AuditAsked): Promise<Answer> => {
+  const index = getOr(asked.shard, 0);
+  const limit = getOr(asked.limit, AUDIT_PAGE);
+  const after = andThen(asked.after, decodeCursor);
   const pool = names.issuePool(c.account, namespace);
   // Shard 0 always exists and echoes the pool's version: follow it, so the walk covers shards added by growth.
   const first = await readPool({ place: c.where, pool, now: c.now });

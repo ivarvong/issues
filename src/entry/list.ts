@@ -1,7 +1,7 @@
 // ListEntry: the cached fan-out (scatter-gather) for one canonical list request. The path IS the cache
 // key: the gateway builds it, there is no query string and no Authorization header.
 //
-//   /list?pool=…&sort=…&direction=…[&state][&labels][&assignee][&creator][&since]&per_page=…[&after][&read]&max_age=…&jurisdiction=…&location_hint=…
+//   /list?pool=…&sort=…&direction=…[&state][&labels][&assignee][&creator][&since]&per_page=…[&after]&max_age=…&jurisdiction=…&location_hint=…
 //
 // A shell over the machine in core/merge.ts: each round performs the machine's reads in parallel, each
 // with its own bound, and feeds the answers back. One failed shard fails the request (never a partial
@@ -63,7 +63,7 @@ const run = async ({ ctx, place, pool, step: st, touched }: Target & Readonly<{ 
 
 // The gateway's list URL (see `listing` there): named parameters, unset ones absent. Strict: a name this
 // code does not know means the gateway is on another version, and guessing would serve the wrong list.
-const NAMES = ["pool", "sort", "direction", "state", "labels", "assignee", "creator", "since", "per_page", "after", "read", "max_age", "jurisdiction", "location_hint"];
+const NAMES = ["pool", "sort", "direction", "state", "labels", "assignee", "creator", "since", "per_page", "after", "max_age", "jurisdiction", "location_hint"];
 const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; max_age: number }>> => {
   const at = (name: string): Option<string> => option(p.get(name));
   const pool = at("pool");
@@ -99,7 +99,11 @@ const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; 
     : none;
 };
 
-// Stated bound: a list is at most `age` seconds behind (plus as long again while it revalidates).
+// Stated bound (README, "Seeing your own write"): a write the index holds is in every list sent
+// list_ms + 2 * `age` or more after it. list_ms: a request can share the answer of a run that began before
+// the write, and a run is cut off at list_ms. `age`: the answer is then stored for `age`, and served for as
+// long again while it revalidates. On top of that, stale-if-error: while this entrypoint fails, the last
+// good page is served for up to 60 s past `age`.
 // `age` is 0 while a pool is narrow and 5 s once it is wide (k > 8), where every fan-out is expensive, and
 // never less than the gateway asks for in the path (more than 0 only when it could not read the namespace's
 // state). At 0 the entry is always revalidated: one fan-out shared by everyone asking at that moment.

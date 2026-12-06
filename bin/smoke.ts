@@ -24,11 +24,26 @@ const call = async ({ token, method, path, body, headers, want }: Readonly<{ tok
   return { status: res.status, body: json(text), headers: res.headers, ms };
 };
 
-const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: some({ account: "smoke", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), headers: {}, want: 201 });
+// What a client does to list its own write (README, "Seeing your own write"): a write that answered
+// X-Indexed: true is in every list sent 10 seconds or more after its response, so ask at once, then every 2
+// seconds, six asks at most. The last is sent 10 seconds or more after the write and must have it.
+type Listed = Readonly<{ got: Got; keys: readonly string[]; asks: number }>;
+const listOf = object({ items: array(object({ key: str, revision: int })) });
+const listUntil = async ({ token, path, after, has, ask }: Readonly<{ token: string; path: string; after: Got; has: (keys: readonly string[]) => boolean; ask: number }>): Promise<Listed> => {
+  const got = await call({ token, method: "GET", path, body: none, headers: {}, want: 200 });
+  const keys = getOr(map(andThen(got.body, listOf), (b) => b.items.map((i) => `${i.key}@${i.revision}`)), []);
+  const indexed = after.headers.get("x-indexed") === "true";
+  const again = !has(keys) && indexed && ask < 6;
+  await new Promise((done) => setTimeout(done, again ? 2_000 : 0));
+  failures += !has(keys) && indexed && !again ? 1 : 0;
+  return again ? listUntil({ token, path, after, has, ask: ask + 1 }) : { got, keys, asks: ask };
+};
+
+const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: some({ account: "internal-smoke", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), headers: {}, want: 201 });
 const token = getOr(map(andThen(minted.body, object({ token: str })), (b) => b.token), "");
 const namespace = `/v1/namespaces/${run}`;
 
-// A namespace that is never created. Not `namespace`: a "missing" answer is remembered for up to 5 s per isolate
+// A namespace that is never created. Not `namespace`: a "missing" answer is remembered for up to 10 s (5 in the cache, 5 per isolate)
 // (the stated bound), so probing `namespace` before creating it makes the writes below fail from other isolates.
 const never = `/v1/namespaces/${run}-never`;
 await call({ token, method: "GET", path: `${never}/issues/nope`, body: none, headers: {}, want: 404 });
@@ -51,10 +66,9 @@ await call({ token, method: "POST", path: `${namespace}/issues/fix-login/comment
 await call({ token, method: "PATCH", path: `${namespace}/issues/fix-login/comments/1`, body: some({ body: "first, edited" }), headers: {}, want: 200 });
 await call({ token, method: "GET", path: `${namespace}/issues/fix-login/comments`, body: none, headers: {}, want: 200 });
 const posted = await call({ token, method: "POST", path: `${namespace}/issues`, body: some({ title: "Generated key" }), headers: { "idempotency-key": `${run}-2` }, want: 201 });
-const read_token = getOr(option(posted.headers.get("x-read-token")), "");
-const listed = await call({ token, method: "GET", path: `${namespace}/issues?per_page=10`, body: none, headers: { "x-read-token": read_token }, want: 200 });
-const keys = getOr(map(andThen(listed.body, object({ items: array(object({ key: str, revision: int })) })), (b) => b.items.map((i) => `${i.key}@${i.revision}`)), []);
-console.log(`     listed: ${keys.join(", ")}`);
+const generated = getOr(map(andThen(posted.body, object({ key: str })), (b) => b.key), "");
+const { got: listed, keys, asks } = await listUntil({ token, path: `${namespace}/issues?per_page=10`, after: posted, has: (found) => found.includes(`${generated}@1`), ask: 1 });
+console.log(`     listed after ${asks} ask(s): ${keys.join(", ")}`);
 await call({ token, method: "GET", path: `${namespace}/issues?per_page=0&state=all`, body: none, headers: {}, want: 200 });
 await call({ token, method: "GET", path: `${namespace}/issues?per_page=10`, body: none, headers: { "if-none-match": getOr(option(listed.headers.get("etag")), "") }, want: 304 });
 await call({ token, method: "DELETE", path: `${namespace}/issues/fix-login/comments/1`, body: none, headers: {}, want: 204 });
@@ -63,7 +77,7 @@ await call({ token, method: "GET", path: "/v1/namespaces", body: none, headers: 
 await call({ token, method: "PATCH", path: namespace, body: some({ list_max_age_seconds: 30 }), headers: {}, want: 400 });
 await call({ token, method: "PATCH", path: namespace, body: some({ archived: true }), headers: {}, want: 200 });
 // Not asserted here: a create right after the archive. Each gateway isolate remembers a namespace's status for
-// up to 60 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.
+// up to 10 s (the stated bound), so the answer depends on which isolate serves it. test/api covers the refusal.
 await call({ token: "garbage", method: "GET", path: `${namespace}/issues/fix-login`, body: none, headers: {}, want: 401 });
 const narrow = await call({ token, method: "POST", path: "/v1/tokens", body: some({ scope: `${run}/fix-login`, actions: ["read"], ttl_seconds: 60 }), headers: {}, want: 201 });
 const narrowToken = getOr(map(andThen(narrow.body, object({ token: str })), (b) => b.token), "");
@@ -77,17 +91,14 @@ await call({ token, method: "POST", path: "/v1/tokens", body: some({ scope: "*",
 // accounts, and inside the EU one the issue, its shard, the pool record and the revocations must find each
 // other: created, indexed, listed by label, archived, revoked.
 const placed = (extra: Readonly<Record<string, string>>) =>
-  call({ token: magic, method: "POST", path: "/v1/tokens", body: some({ account: "smoke-resident", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600, ...extra }), headers: {}, want: 201 });
+  call({ token: magic, method: "POST", path: "/v1/tokens", body: some({ account: "internal-smoke-resident", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600, ...extra }), headers: {}, want: 201 });
 const tokenIn = async (extra: Readonly<Record<string, string>>): Promise<string> => getOr(map(andThen((await placed(extra)).body, object({ token: str })), (b) => b.token), "");
 const eu = await tokenIn({ jurisdiction: "eu", location_hint: "weur" });
 const plain = await tokenIn({});
 const home = `/v1/namespaces/${run}-eu`;
 await call({ token: eu, method: "PUT", path: home, body: none, headers: { "idempotency-key": run }, want: 201 });
 const resident = await call({ token: eu, method: "PUT", path: `${home}/issues/resident`, body: some({ title: "Lives in the EU", labels: ["eu"] }), headers: { "idempotency-key": run }, want: 201 });
-const readEu = { "x-read-token": getOr(option(resident.headers.get("x-read-token")), "") };
-const euList = await call({ token: eu, method: "GET", path: `${home}/issues?labels=eu`, body: none, headers: readEu, want: 200 });
-const euKeys = getOr(map(andThen(euList.body, object({ items: array(object({ key: str })) })), (b) => b.items.map((i) => i.key)), []);
-failures += euKeys.join() === "resident" ? 0 : 1;
+const euKeys = (await listUntil({ token: eu, path: `${home}/issues?labels=eu`, after: resident, has: (found) => found.join() === "resident@1", ask: 1 })).keys;
 console.log(`     eu listed: ${euKeys.join(", ")}`);
 await call({ token: eu, method: "PATCH", path: `${home}/issues/resident`, body: some({ state: "closed" }), headers: {}, want: 200 });
 await call({ token: eu, method: "GET", path: `${home}/audit?shard=0`, body: none, headers: {}, want: 200 });
@@ -100,9 +111,7 @@ await call({ token: eu, method: "PATCH", path: home, body: some({ archived: true
 const pinned = `/v1/namespaces/${run}-pinned`;
 await call({ token: plain, method: "PUT", path: pinned, body: some({ jurisdiction: "eu", location_hint: "weur" }), headers: { "idempotency-key": run }, want: 201 });
 const pinnedIssue = await call({ token: plain, method: "PUT", path: `${pinned}/issues/resident`, body: some({ title: "Namespace in the EU" }), headers: { "idempotency-key": run }, want: 201 });
-const pinnedList = await call({ token: plain, method: "GET", path: `${pinned}/issues`, body: none, headers: { "x-read-token": getOr(option(pinnedIssue.headers.get("x-read-token")), "") }, want: 200 });
-const pinnedKeys = getOr(map(andThen(pinnedList.body, object({ items: array(object({ key: str })) })), (b) => b.items.map((i) => i.key)), []);
-failures += pinnedKeys.join() === "resident" ? 0 : 1;
+const pinnedKeys = (await listUntil({ token: plain, path: `${pinned}/issues`, after: pinnedIssue, has: (found) => found.join() === "resident@1", ask: 1 })).keys;
 console.log(`     pinned namespace listed: ${pinnedKeys.join(", ")}`);
 await call({ token: plain, method: "GET", path: `${pinned}/issues/resident`, body: none, headers: {}, want: 200 });
 await call({ token: plain, method: "GET", path: `${pinned}/audit?shard=0`, body: none, headers: {}, want: 200 });

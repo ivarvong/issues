@@ -61,7 +61,7 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 |---|---|---|---|
 | `PUT /v1/namespaces/{namespace}` | `admin` | required | Create a namespace. Optional body: where its data lives |
 | `GET /v1/namespaces/{namespace}` | `read` | | Read a namespace |
-| `GET /v1/namespaces/{namespace}/audit` | `admin` | not taken (`400`) | Operations: compare one index shard with its issues. Its answer names internal objects and may change without notice |
+| `GET /v1/namespaces/{namespace}/audit` | `admin` | not taken (`400`) | Operations: compare one index shard with its issues. Takes `shard`, `limit` (1 to 100) and `after`; any other parameter is a `400`. Its answer names internal objects and may change without notice |
 | `PATCH /v1/namespaces/{namespace}` | `admin` | optional | Archive, un-archive |
 | `GET /v1/namespaces` | `read` on scope `*` | | List namespaces |
 | `PUT /v1/namespaces/{namespace}/issues/{key}` | `write` | required | Create an issue under your key |
@@ -92,7 +92,7 @@ Use a fresh key (1 to 128 characters, a UUID is ideal) for each logical write, a
 | Add a comment | `200` and that comment as it is now. If the comment has since been removed: `409`, and nothing is added | for ever |
 | Patch an issue or namespace | `200` and the thing as it is now. Nothing changes | for 24 hours (and at most its 1,024 most recent patches) |
 
-Editing or removing a comment is idempotent as it is: an edit sets the body, so sending it twice leaves the same comment, and a remove retried after it succeeded is a `404`: the comment is gone, which is what was asked for. Neither takes an `Idempotency-Key`: sending one is a `400`.
+Editing or removing a comment is idempotent as it is: an edit sets the body, so sending it twice leaves the same comment, and a remove retried after it succeeded is a `204` again and changes nothing (a `seq` is never reused, so the issue knows the comment was there). Removing a `seq` that was never given is a `404`. Neither takes an `Idempotency-Key`: sending one is a `400`.
 
 - A key belongs to the thing it was sent to. The same key on two issues is two writes.
 - A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request. That includes a patch sent with the key the issue was created with. Comments have their own keys: a comment add may reuse a create or patch key. Bodies are compared as JSON values, so key order and spacing do not matter; `{"labels":["a","b"]}` and `{"labels":["b","a"]}` are different bodies.
@@ -115,22 +115,35 @@ A create of an issue or a namespace takes no `If-Match`: there is nothing yet to
 
 A header that an endpoint does not use is refused, not ignored. `If-Match` is taken only by the `PATCH` of an issue or a namespace: on any other write it is a `400` ("this endpoint takes no If-Match header"). `If-None-Match` is taken by a `GET` and by a create: on any other write it is a `400`. Comments have no revision and no `ETag`, so a comment add, edit or remove cannot be conditional: an edit is always last write wins.
 
-### Seeing your own write: `X-Indexed` and `X-Read-Token`
+### Seeing your own write: `X-Indexed`
 
-A list is built from an index that each issue updates right after it commits. A write tells you where that stands:
+A `GET` of an issue or a namespace always returns the latest committed write. A list is built from an index that each issue updates right after it commits, and a write tells you where that stands:
 
 | Response header | Meaning |
 |---|---|
 | `X-Indexed: true` | The index had this write before the response was sent |
 | `X-Indexed: false` | The write is committed and a `GET` returns it, but it is not in lists yet |
-| `X-Read-Token` | Send it back as an `X-Read-Token` request header on your next list: that list is computed fresh, never served from cache |
 
-**If `X-Indexed` was `true` and you send the read token, the list includes that write.**
+**A write that answered `X-Indexed: true` is in every list request sent 10 seconds or more after that write's response.** Once a namespace's index has more than 8 shards, the figure is 20 seconds.
 
-- `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item: its response carries `X-Read-Token` and no `X-Indexed`.
+In practice the next list nearly always has it. Where the 10 seconds come from:
+
+- While the index has 8 shards or fewer, no list is answered from a stored copy: every list request reads the index. The one exception is a request that arrives while an identical list (same query, same page) is already being computed: it shares that answer, and that answer may have read the index just before your write. Computing a list normally takes about 30 ms, and it is cut off at 10 seconds, so a list request sent 10 seconds after your write cannot share an answer that began before it.
+- Past 8 shards a computed list is also reused for 5 seconds, and for up to 5 more while a fresh one is computed behind it: 10 seconds to compute plus 10 of reuse.
+- So to list what you just wrote: list, and if the write is not there, list again, until 10 seconds (or 20) have passed since the write answered. To read one issue you just wrote, `GET` it: that is never stale.
+
+When the service is failing, the bound is longer and a list can be older than that:
+
+- If part of the index does not answer, a list is answered from the last complete copy for up to 60 seconds instead of failing: such a list can be 70 seconds behind (75 past 8 shards). After that it is a `503 list_unavailable`.
+- If the service cannot read a namespace's state, it reuses that namespace's lists for 60 seconds, and for up to 60 more while a fresh one is computed or while the index does not answer: such a list can be 130 seconds behind.
+- 130 seconds is the most in any combination. The response does not say that it was answered from a copy.
+
+Details:
+
+- `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item, and carries no `X-Indexed`.
 - Issue and comment writes apply to the namespace's issue list. Namespace writes apply to `GET /v1/namespaces`.
-- `X-Indexed: false` means the index did not confirm in time: about 500 ms for a create, 200 ms for any other write. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 3 seconds, then at doubling intervals for up to an hour. You do not need to do anything.
-- The read token is a freshness hint, not a credential. It grants nothing.
+- `X-Indexed: false` means the index did not confirm in time: about 500 ms for a create, 200 ms for any other write. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 3 seconds, then at doubling intervals for up to an hour. You do not need to do anything, and the 10 seconds then count from when the index has the write, which no header reports.
+- `X-Read-Token` is gone. Responses do not carry it, and a request that sends it is treated as if it had not.
 
 ## Issues
 
@@ -144,7 +157,6 @@ Idempotency-Key: k1
 201
 ETag: "1"
 X-Indexed: true
-X-Read-Token: <32 hex>
 {"key":"Fix-Login","namespace":"docs","title":"Fix login","body":"It is broken.","state":"open",
  "labels":["bug","p1"],"assignee":"sam","creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","comment_count":0,
  "created_at":"2026-12-05T19:07:36.770Z","updated_at":"2026-12-05T19:07:36.770Z","revision":1}
@@ -186,7 +198,6 @@ Idempotency-Key: p1
 200
 ETag: "2"
 X-Indexed: true
-X-Read-Token: <32 hex>
 {"key":"Fix-Login","namespace":"docs","title":"Fix login","body":"It is broken.","state":"closed",
  "labels":["bug","p1"],"assignee":null,"creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","comment_count":0,
  "created_at":"2026-12-05T19:07:36.770Z","updated_at":"2026-12-05T19:07:37.391Z","revision":2}
@@ -209,7 +220,6 @@ Idempotency-Key: c1
 
 201
 X-Indexed: true
-X-Read-Token: <32 hex>
 {"seq":1,"author":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","body":"hello",
  "created_at":"2026-12-05T19:07:39.256Z","updated_at":"2026-12-05T19:07:39.256Z"}
 ```
@@ -224,7 +234,7 @@ X-Read-Token: <32 hex>
 - `body` is 1 to 65,536 characters. `author` is optional (1 to 128 characters), defaults to your token's id, and cannot be changed later.
 - `seq` counts up from 1 within an issue and is never reused. In a path it is written in plain digits: a sign, a leading zero, a fraction, an exponent or `0` (`-1`, `+1`, `01`, `1.0`, `1e0`) is a `400`.
 - Edit and remove take no `Idempotency-Key`, `If-Match` or `If-None-Match` (`400`): both are idempotent as they are, and an edit is last write wins. Add takes `Idempotency-Key` only.
-- **Paging:** `per_page` is 1 to 100 (default 30), `after` is the last `seq` you have. Follow `Link: <...>; rel="next"` until a response has no `Link` header.
+- **Paging:** `per_page` is 1 to 100 (default 30), `after` is the last `seq` you have. Follow `Link: <...>; rel="next"` until a response has no `Link` header. A page also ends once it holds 1 MiB of comment text (1,048,576 bytes of bodies in UTF-8), so it can hold fewer than `per_page` comments and still have a next page; it always holds at least one. Go by the `Link` header, not by the count.
 - Adding or removing a comment changes the issue's `comment_count`, `revision` and `updated_at`. Editing one changes none of them.
 - Comments cannot be added, edited or removed in an archived namespace (`409 archived`).
 
@@ -232,7 +242,6 @@ X-Read-Token: <32 hex>
 
 ```
 GET /v1/namespaces/docs/issues?state=all&per_page=2
-X-Read-Token: <32 hex>
 
 200
 ETag: "9459f170.f622fb00"
@@ -285,7 +294,6 @@ Idempotency-Key: namespace-1
 201
 ETag: "1"
 X-Indexed: true
-X-Read-Token: <32 hex>
 {"name":"Docs","state":"active","jurisdiction":null,"location_hint":null,
  "creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
  "created_at":"2026-12-05T19:07:36.473Z","updated_at":"2026-12-05T19:07:36.473Z","revision":1}
@@ -299,9 +307,10 @@ X-Read-Token: <32 hex>
 |---|---|---|
 | `archived` | `true` or `false` | Archived: issue creates, patches and all comment writes answer `409 archived`. Reads and lists keep working |
 
-- **List freshness is the service's business, not a setting.** While a namespace's index has 8 shards or fewer, every list is revalidated against the index. Past that, a list can be up to 5 seconds old, and up to 10 while a fresh copy is being fetched. A list sent with `X-Read-Token` is always computed fresh.
-- An archive or un-archive applies everywhere within about 10 seconds. Until then a write may be refused on one request and accepted on the next. A new namespace is usable at once from the connection that created it, and within about 5 seconds everywhere.
-- If the service cannot read a namespace's state, it serves that namespace's lists from cache for up to 60 seconds (up to 120 while a fresh copy is being fetched) until it can.
+- **List freshness is the service's business, not a setting.** A write that answered `X-Indexed: true` is in every list sent 10 seconds or more after it (20 seconds once the index has more than 8 shards), and nearly always in the next one. See [Seeing your own write](#seeing-your-own-write-x-indexed).
+- An archive or un-archive applies everywhere within about 10 seconds. Until then a write may be refused on one request and accepted on the next. A new namespace is usable everywhere within about 10 seconds: until then a request may answer `404` "no such namespace" (a namespace that was just asked for and did not exist is remembered as missing for up to 5 seconds in the cache and 5 more in each server's memory).
+- The 10 seconds hold while the service is healthy. If the record cannot be read at all (an outage of the object that holds it), the service keeps working from the last copy it read instead of refusing every request, for up to 2 hours: 1 hour in the cache, then 1 hour in each server's memory. A change that had not yet spread when the outage began is not in force until the outage ends or that time runs out. With no copy left, requests are refused with `503`.
+- If the service cannot read a namespace's state, it reuses that namespace's lists for up to 60 seconds (up to 120 while a fresh one is computed) until it can.
 
 `GET /v1/namespaces` lists them:
 
@@ -409,7 +418,8 @@ Tokens come in **families**: a token minted by the operator, and every token min
 - **To rotate:** have the operator mint a replacement, then revoke `before` the replacement's `issued_at`. The replacement and everything minted from it keep working; every older family stops. The replacement must come from the operator: a token minted from the one being replaced is in its family and stops with it. `{"before": <now>}` revokes every token of the account, the caller's included.
 - Two operator-minted tokens issued in the very same millisecond cannot be told apart by time: `before` that millisecond keeps both. Revoke the unwanted one by `token_id`.
 - The answer is the account's revocation state after the call: the `before` mark in force (`1970-01-01T00:00:00.000Z` when none was ever set), and how many single tokens are revoked. It does not say whether the `token_id` named a real token.
-- **A revocation is in force everywhere within about 10 seconds.** Until then the token may be refused on one request and accepted on the next.
+- **A revocation is in force everywhere within about 10 seconds** while the service is healthy. Until then the token may be refused on one request and accepted on the next.
+- **During an outage a revoked token can keep working for longer.** If the record cannot be read at all (an outage of the object that holds it), the service keeps working from the last copy it read instead of refusing every request, for up to 2 hours: 1 hour in the cache, then 1 hour in each server's memory. A revocation that had not yet spread when the outage began is not in force until the outage ends or that time runs out. With no copy left, requests are refused with `503`.
 - **Revoking a token by `token_id` revokes every token minted from it,** and from those, at any depth, whenever they were or will be minted. Tokens it was minted from, and their other children, are not affected. A token can be at most 8 generations from an operator-minted one; a mint past that is `403`.
 
 ## Errors
@@ -462,6 +472,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | `assignee`, `creator`, `author` | 128 characters |
 | Request body | 512 KiB, refused with `400` before it is parsed |
 | `per_page` | 100 |
+| Comment text in one page of comments | 1 MiB (1,048,576 bytes of bodies in UTF-8); a page ends early and `Link` gives the next |
 | Token lifetime | 90 days |
 | Patch replay memory | 24 hours, at most 1,024 patches per issue |
 | Single-token revocations held at once | 1,000 per account; each is held for 90 days, the longest a token can live |
@@ -484,7 +495,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 - **One fresh UUID per logical write** as `Idempotency-Key`, on every write, re-sent on every retry of that write.
 - **`409 conflict` on create means it already exists.** Read it and carry on. It is not a failure of your run.
 - **To change an issue based on what it says:** `GET`, then `PATCH` with `If-Match` set to its `ETag`. On `412`, start again from the `GET`.
-- **Before listing what you just wrote,** send the last write's `X-Read-Token`. If any write answered `X-Indexed: false`, `GET` that issue once first.
+- **To list what you just wrote,** list, and if the write is missing list again, until 10 seconds have passed since the write answered (20 once the index has more than 8 shards). It is nearly always in the first list. To check one write, `GET` the issue: that is always current. If a write answered `X-Indexed: false`, `GET` that issue once first: any request to an issue makes it send its index entry again.
 - **Read the `message` of a `400`.** It names what to fix, and lists the names the endpoint accepts.
 - **The `message` of a `404` says what is missing:** "no such namespace" when the namespace does not exist, "no such issue in this namespace" when it does and the issue does not.
 - **Size of a namespace:** `per_page=0`. Exact counts: page through.
@@ -494,7 +505,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 
 Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
 
-- **Revocation and archiving are not instant:** up to about 10 seconds.
+- **Revocation and archiving are not instant:** up to about 10 seconds, and up to 2 hours if the record that holds them cannot be read during that time (see [Tokens](#tokens) and [Namespaces](#namespaces)).
 - **A patch retried more than 24 hours later** is applied as a new change.
 - **`counts.total` is an estimate** and ignores filters.
 - **`labels` filters on one label.** There is no filter for unassigned issues and no text search.
