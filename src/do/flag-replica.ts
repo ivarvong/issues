@@ -6,7 +6,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
-import { array, int, jsonOf, object, str } from "../core/decode.ts";
+import { anything, array, int, jsonOf, object, str } from "../core/decode.ts";
 import * as F from "../core/flags.ts";
 import { getOr, head, map, none } from "../core/option.ts";
 import { buildId, injecting, sinkServed } from "../rpc.ts";
@@ -22,8 +22,12 @@ const DDL = [
   // The replica's part in the agreement on one version: the ballot it promised, and what it accepted (a JSON
   // list of none or one). Added inside epoch 8, like flag_overrides: a replica written before it has promised nothing.
   "CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, promised TEXT NOT NULL, accepted TEXT NOT NULL)",
+  // The ruleset's fault rules (docs/chaos.md), a JSON list written with the ruleset row. Added inside epoch 8
+  // too: a replica written before it holds a ruleset with no fault rules.
+  "CREATE TABLE IF NOT EXISTS fault_rules (one INTEGER PRIMARY KEY CHECK (one = 1), rules TEXT NOT NULL)",
 ];
-const rowOf: Decoder<F.Ruleset> = object({ version: int, change_id: str, flags: jsonOf(F.rulesOf) });
+const rowOf = object({ version: int, change_id: str, flags: jsonOf(F.rulesOf) });
+const faultsOf = object({ rules: jsonOf(array(anything)) });
 const proposalOf: Decoder<F.Proposal> = (u) => map(object({ version: int, promised: jsonOf(F.ballotOf), accepted: jsonOf(array(F.acceptedOf)) })(u), (row) => ({ ...row, accepted: head(row.accepted) }));
 
 type Stepped = RpcStepped<F.ReplicaMessage, F.ReplicaReply, F.Replica>;
@@ -40,14 +44,19 @@ export class FlagReplicaDO extends DurableObject {
       transaction: (work) => this.ctx.storage.transactionSync(work),
       load: () => {
         const sql = this.database.sql;
-        const held = getOr(hasTable(sql, "ruleset") ? one({ sql, decoder: rowOf, query: "SELECT version, change_id, flags FROM ruleset", bindings: [] }) : none, F.EMPTY_RULESET);
+        const row = hasTable(sql, "ruleset") ? one({ sql, decoder: rowOf, query: "SELECT version, change_id, flags FROM ruleset", bindings: [] }) : none;
+        const faults = row.t === "some" && hasTable(sql, "fault_rules") ? one({ sql, decoder: faultsOf, query: "SELECT rules FROM fault_rules", bindings: [] }) : none;
+        const held = getOr(map(row, (ruleset): F.Ruleset => ({ ...ruleset, faults: getOr(map(faults, (section) => section.rules), []) })), F.EMPTY_RULESET);
         const proposal = getOr(hasTable(sql, "proposal") ? one({ sql, decoder: proposalOf, query: "SELECT version, promised, accepted FROM proposal", bindings: [] }) : none, F.NEW_REPLICA.proposal);
         return { held, proposal: F.openProposal({ held, proposal }) };
       },
       save: ({ before, after }) => {
         const sql = this.database.sql;
         (after === before ? [] : DDL).forEach((ddl) => sql.exec(ddl));
-        (after.held === before.held ? [] : [after.held]).forEach((held) => sql.exec("INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES (1, ?, ?, ?)", held.version, held.change_id, JSON.stringify(held.flags)));
+        (after.held === before.held ? [] : [after.held]).forEach((held) => {
+          sql.exec("INSERT OR REPLACE INTO ruleset (one, version, change_id, flags) VALUES (1, ?, ?, ?)", held.version, held.change_id, JSON.stringify(held.flags));
+          sql.exec("INSERT OR REPLACE INTO fault_rules (one, rules) VALUES (1, ?)", JSON.stringify(held.faults));
+        });
         (after.proposal === before.proposal ? [] : [after.proposal]).forEach((proposal) =>
           sql.exec("INSERT OR REPLACE INTO proposal (one, version, promised, accepted) VALUES (1, ?, ?, ?)", proposal.version, JSON.stringify(proposal.promised), JSON.stringify(proposal.accepted.t === "some" ? [proposal.accepted.value] : [])),
         );

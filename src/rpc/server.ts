@@ -8,7 +8,7 @@
 // Every call is reported through the sink: one `rpc.served` line. docs/rpc.md is the manual.
 import { json } from "../core/decode.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, map, none, some } from "../core/option.ts";
+import { andThen, getOr, map, none, orElse, some } from "../core/option.ts";
 import type { Call, Facts, Faults, Protocol, Sink, Tagged, Unsupported, Wire } from "./protocol.ts";
 import { METHOD, injectedError, pause, receive } from "./protocol.ts";
 import type { Spent } from "./sqlite.ts";
@@ -109,8 +109,9 @@ export const serverOf = <M extends Tagged, R, S>({ protocol, step, store, replie
     const rerun = key !== "" && seen.includes(key);
     seen.push(key);
     seen.splice(0, Math.max(0, seen.length - SEEN));
-    // A fault to inject, for a message that was understood. A stall is the caller's to inject, not the object's.
-    const asked = received.t === "message" ? faults({ side: "server", object: protocol.object, message_kind: received.message.t, attempt: received.call.attempt, operation_id: received.call.operation_id }) : none;
+    // A fault to inject, for a message that was understood: what this object's own `faults` says, and failing
+    // that what the caller sent along in the envelope. A stall is the caller's to inject, not the object's.
+    const asked = received.t === "message" ? orElse(faults({ side: "server", object: protocol.object, message_kind: received.message.t, attempt: received.call.attempt, operation_id: received.call.operation_id }), () => received.call.fault) : none;
     const fault = asked.t === "some" && asked.value.t !== "stall" ? asked.value.t : "";
     await (asked.t === "some" && asked.value.t === "delay" ? pause(asked.value.ms) : Promise.resolve());
     const runs = received.t === "message" && !["transient", "overloaded", "fatal", "unsupported"].includes(fault);

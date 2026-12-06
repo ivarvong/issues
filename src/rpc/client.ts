@@ -135,7 +135,7 @@ export const send = async <M extends Tagged, R>({ client, protocol, address, sit
     const attempt = run.made;
     const began = client.now();
     starts.push(began);
-    const call: Call = { message, call_id, operation_id: getOr(operation_id, call_id), attempt, caller_build };
+    const call: Call = { message, call_id, operation_id: getOr(operation_id, call_id), attempt, caller_build, fault: none };
     const fault = client.faults({ side: "client", object: protocol.object, message_kind: message.t, attempt, operation_id: call.operation_id });
     map(fault, (f) => injected.set(attempt, `client:${f.t}`));
     // The stub is made inside the door, for this attempt alone, and is dropped with it.

@@ -29,7 +29,7 @@ import type { Authn, FlagRecords, Principal } from "./auth.ts";
 import { authenticate, sha256Hex, sign } from "./auth.ts";
 import { runCanary } from "./canary.ts";
 import { FLAGS_TAG, followPool, forget, locateNamespace, namespaceTag, noteNamespace, noteOverrides, noteRevocations, noteRuleset, overridesTag, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
-import { readRuleset, writeRuleset } from "./flags.ts";
+import { flagsChange, readRuleset, writeRuleset } from "./flags.ts";
 import { commentJson, errorJson, iso, issueJson, namespaceJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
@@ -1021,7 +1021,7 @@ const putFlags = async ({ ctx, request, url, now, sent }: Readonly<{ ctx: Ctx; r
     : rules.t === "err"
       ? invalid(rules.error)
       : (async (): Promise<Answer> => {
-          const { written, touched } = await writeRuleset({ ctx, if_version: input.value[1], flags: rules.value, change_id: crypto.randomUUID() });
+          const { written, touched } = await writeRuleset({ ctx, if_version: input.value[1], change: flagsChange({ flags: rules.value, now }), change_id: crypto.randomUUID() });
           wrote("ruleset", written.t === "written" ? written.ruleset.version : written.t === "unavailable" || written.t === "contended" ? -1 : written.current.version, written.t);
           switch (written.t) {
             case "written":

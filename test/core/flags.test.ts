@@ -5,7 +5,7 @@ import * as F from "../../src/core/flags.ts";
 import { none, option, some, somes } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
 
-const ruleset = (flags: F.Ruleset["flags"]): Option<F.Ruleset> => some({ version: 1, change_id: "c", flags });
+const ruleset = (flags: F.Ruleset["flags"]): Option<F.Ruleset> => some({ version: 1, change_id: "c", flags, faults: [] });
 const overrides = (override: Partial<F.Override>): Option<F.Overrides> => some({ version: 1, flags: { index_await_put: { account: none, namespaces: {}, issues: {}, ...override } } });
 const context: F.Context = { account: "acme", namespace: some("main"), issue_key: some("one") };
 const decided = (given: Readonly<{ ruleset: Option<F.Ruleset>; overrides: Option<F.Overrides>; context: F.Context }>): boolean => F.decide({ flag: "index_await_put", ...given });
@@ -78,9 +78,9 @@ const mulberry32 = (seed: number): (() => number) => {
   };
 };
 const OFFERS: readonly F.Ruleset[] = [
-  { version: 1, change_id: "writer-a", flags: { index_await_put: { percentage: 10, salt: "" } } },
-  { version: 1, change_id: "writer-b", flags: { index_await_put: { percentage: 90, salt: "" } } },
-  { version: 2, change_id: "later", flags: {} },
+  { version: 1, change_id: "writer-a", flags: { index_await_put: { percentage: 10, salt: "" } }, faults: [] },
+  { version: 1, change_id: "writer-b", flags: { index_await_put: { percentage: 90, salt: "" } }, faults: [] },
+  { version: 2, change_id: "later", flags: {}, faults: [] },
 ];
 
 test("replicas converge: lost, repeated and reordered stores from two concurrent writers leave one ruleset", () => {
@@ -121,7 +121,7 @@ type Writer = Readonly<{ ballot: F.Ballot; mine: F.Ruleset; phase: Phase; next: 
 type World = Readonly<{ replicas: readonly F.Replica[]; writers: readonly Writer[]; astray: readonly Sent[]; agreed: readonly F.Ruleset[] }>;
 type Choose = (mine: F.Ruleset, reported: readonly F.Accepted[]) => F.Ruleset;
 const writerOf = (round: number, writer: string): Writer => {
-  const mine: F.Ruleset = { version: 1, change_id: writer, flags: {} };
+  const mine: F.Ruleset = { version: 1, change_id: writer, flags: {}, faults: [] };
   return { ballot: { round, writer }, mine, phase: "prepare", next: 0, grants: 0, reported: [], proposed: mine };
 };
 const messageOf = (w: Writer): F.ReplicaMessage => (w.phase === "prepare" ? { t: "prepare", version: 1, ballot: w.ballot } : { t: "accept", ballot: w.ballot, ruleset: w.proposed });
@@ -181,7 +181,7 @@ test("the agreement: whatever is lost, late, repeated or interleaved, only one r
   expect(explore([writerOf(1, "a"), writerOf(2, "b")], (mine) => mine).split).toBe(true);
   // a replica takes no part in an agreement about a version that is not the one after the one it holds
   const behind = F.replicaStep({ state: F.NEW_REPLICA, message: { t: "prepare", version: 2, ballot: { round: 1, writer: "a" } } });
-  const ahead = F.replicaStep({ state: { held: { version: 1, change_id: "a", flags: {} }, proposal: F.NEW_REPLICA.proposal }, message: { t: "accept", ballot: { round: 9, writer: "z" }, ruleset: { version: 1, change_id: "z", flags: {} } } });
+  const ahead = F.replicaStep({ state: { held: { version: 1, change_id: "a", flags: {}, faults: [] }, proposal: F.NEW_REPLICA.proposal }, message: { t: "accept", ballot: { round: 9, writer: "z" }, ruleset: { version: 1, change_id: "z", flags: {}, faults: [] } } });
   expect([behind.reply.granted, ahead.reply.granted, ahead.state.held.change_id]).toEqual([false, false, "a"]);
 });
 

@@ -2,7 +2,7 @@
 // envelopes both travel in. Both sides of the wire decode with what is declared here. Pure: no I/O, no clock.
 // docs/rpc.md is the manual. Nothing in src/rpc knows about this application.
 import type { Decoder, Variants } from "../core/decode.ts";
-import { anything, bool, int, num, object, oneOf, str, variant } from "../core/decode.ts";
+import { anything, bool, int, num, object, oneOf, optionOf, str, variant } from "../core/decode.ts";
 import type { Option } from "../core/option.ts";
 import { getOr, lookup, none, some } from "../core/option.ts";
 
@@ -19,8 +19,13 @@ export const METHOD = "rpc";
 
 // `call_id`: one per logical call, for telemetry. `operation_id`: what the caller means to happen once; the same
 // on every attempt, and the same again if the caller repeats the call on purpose. `attempt`: 1 for the first send.
-export type Call = Readonly<{ message: unknown; call_id: string; operation_id: string; attempt: number; caller_build: string }>;
-export const callOf: Decoder<Call> = object({ message: anything, call_id: str, operation_id: str, attempt: int, caller_build: str });
+// `fault`: a fault the caller asks the object to inject into this attempt (see "fault injection" below). An
+// object decides nothing about faults by itself, so whoever may decide one sends it along.
+export type Call = Readonly<{ message: unknown; call_id: string; operation_id: string; attempt: number; caller_build: string; fault: Option<Fault> }>;
+// A caller from before the field sends none, and a fault this code does not know is none too: neither is an
+// undecodable call. (An object from before the field ignores it: `object` reads only the fields it names.)
+const carriedFault: Decoder<Option<Fault>> = (u) => some(getOr(optionOf(faultOf)(u), none));
+export const callOf: Decoder<Call> = (u) => object({ message: anything, call_id: str, operation_id: str, attempt: int, caller_build: str, fault: carriedFault })(u);
 
 // Why a call was not understood. The first is found by the caller, the last by the caller too; the rest by the object.
 //   no_method            the object runs code from before it had the wire method
@@ -91,6 +96,7 @@ export type Fault =
   | Readonly<{ t: "fatal" }>
   | Readonly<{ t: "unsupported" }>
   | Readonly<{ t: "reply_lost" }>;
+export const faultOf: Decoder<Fault> = variant<Fault>({ delay: { ms: int }, stall: {}, transient: {}, overloaded: {}, fatal: {}, unsupported: {}, reply_lost: {} });
 export type Faults = (attempt: Readonly<{ side: "client" | "server"; object: string; message_kind: string; attempt: number; operation_id: string }>) => Option<Fault>;
 export const noFaults: Faults = () => none;
 // The error an injected fault throws: marked as the platform marks its own, and named so that it can be told.

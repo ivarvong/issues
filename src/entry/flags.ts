@@ -10,6 +10,7 @@
 // A read is one step: ask, and take the greatest ruleset held. A write is an agreement among the replicas on
 // which ruleset is the next version, and nothing is stored anywhere until two of the three have agreed.
 import { canonical } from "../core/decode.ts";
+import { pruned } from "../core/faults.ts";
 import * as F from "../core/flags.ts";
 import type { Option } from "../core/option.ts";
 import { getOr, map, none, some, somes } from "../core/option.ts";
@@ -143,8 +144,27 @@ export type Written =
   | Readonly<{ t: "unavailable" }>;
 export type Write = Readonly<{ written: Written; touched: Touched }>;
 
-const sameRules = (a: F.Ruleset["flags"], b: F.Ruleset["flags"]): boolean => canonical(a) === canonical(b);
-const holds = (target: F.Ruleset) => (held: F.Ruleset): boolean => held.version === target.version && held.change_id === target.change_id;
+const sameRules = (a: F.Ruleset["flags"], b: F.Ruleset["flags"]): boolean => canonical(F.knownRules(a)) === canonical(F.knownRules(b));
+const sameFaults = (a: F.Ruleset["faults"], b: F.Ruleset["faults"]): boolean => canonical(a) === canonical(b);
+// A replica holds the target when it holds that version of that change with its fault rules. The last part
+// tells a replica whose code is from before the section (it would keep the flags and drop the rules): such a
+// replica has not stored this document, and is not counted as one that has.
+const holds = (target: F.Ruleset) => (held: F.Ruleset): boolean => held.version === target.version && held.change_id === target.change_id && sameFaults(held.faults, target.faults);
+
+// What a write changes. The record is one document with two sections (the flags, the fault rules), and each
+// operator endpoint replaces one of them on top of whatever the other holds.
+//   same  the ruleset held already is what this write asks for: a write that names the version before it is
+//         then its own retry
+//   next  the document to agree on, on top of the one held
+type Document = Readonly<{ flags: F.Ruleset["flags"]; faults: F.Ruleset["faults"] }>;
+export type Change = Readonly<{ same: (held: F.Ruleset) => boolean; next: (held: F.Ruleset) => Document }>;
+// Replace the flags. The fault rules are carried forward, less those that have expired.
+export const flagsChange = ({ flags, now }: Readonly<{ flags: F.Ruleset["flags"]; now: number }>): Change => ({
+  same: (held) => sameRules(held.flags, flags),
+  next: (held) => ({ flags, faults: pruned({ faults: held.faults, now }) }),
+});
+// Replace the fault rules. The flags are carried forward as they are.
+export const faultsChange = (faults: F.Ruleset["faults"]): Change => ({ same: (held) => sameFaults(held.faults, faults), next: (held) => ({ flags: held.flags, faults }) });
 const touchedBy = (told: readonly Told[]): Touched => told.flatMap((t) => t.touched);
 
 // Store a ruleset the replicas agreed on to all three, and judge by what each then holds.
@@ -194,24 +214,24 @@ const agree = async ({ ctx, round, mine }: Readonly<{ ctx: Ctx; round: number; m
     ? refusal({ replies: prepared, ballot, version: mine.version, surely: true })
     : !agreed
       ? refusal({ replies: accepted, ballot, version: mine.version, surely: accepted.length === REPLICAS.length && granted(accepted).length === 0 })
-      : settled.written.t === "written" && !sameRules(F.knownRules(proposed.flags), F.knownRules(mine.flags))
+      : settled.written.t === "written" && !(sameRules(proposed.flags, mine.flags) && sameFaults(proposed.faults, mine.faults))
         ? { t: "lost", current: proposed }
         : settled.written;
   return { written, touched: [...touchedBy(prepared), ...touchedBy(accepted), ...settled.touched] };
 };
 
-// A whole-document replace on top of the version the operator read. `change_id` is fresh for every request.
+// A replace of one section on top of the version the operator read. `change_id` is fresh for every request.
 // A retry of a write that happened finds its own document current, one version on, and settles that one
 // again instead of writing a second time.
-export const writeRuleset = async ({ ctx, if_version, flags, change_id }: Readonly<{ ctx: Ctx; if_version: number; flags: F.Ruleset["flags"]; change_id: string }>): Promise<Write> => {
+export const writeRuleset = async ({ ctx, if_version, change, change_id }: Readonly<{ ctx: Ctx; if_version: number; change: Change; change_id: string }>): Promise<Write> => {
   const before = await askReplicas(ctx, []);
   const current = heldBy(before).length >= MAJORITY ? chosenOf(before) : none;
-  const found = map(current, (held) => ({ held, precondition: F.precondition({ if_version, held_version: held.version, same: sameRules(F.knownRules(held.flags), flags) }) }));
+  const found = map(current, (held) => ({ held, precondition: F.precondition({ if_version, held_version: held.version, same: change.same(held) }) }));
   const apply = async (held: F.Ruleset): Promise<Write> => {
     // A replica that is behind takes no part in the agreement on the next version: bring it up first.
     await Promise.all(lagging(before, held).map((replica) => storeTo(ctx, replica, held)));
     const round = 1 + Math.max(0, ...somes(before.map((a) => a.promised)).map((ballot) => ballot.round));
-    return agree({ ctx, round, mine: { version: held.version + 1, change_id, flags } });
+    return agree({ ctx, round, mine: { version: held.version + 1, change_id, ...change.next(held) } });
   };
   const settled: Write =
     found.t === "none"

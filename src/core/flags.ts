@@ -8,7 +8,7 @@
 // registry's default. A record that is missing only removes its steps. `decide` is total: it always
 // answers a boolean and never throws.
 import type { Decoder } from "./decode.ts";
-import { anything, bool, int, maybe, num, object, optionOf, record, slotAt, str } from "./decode.ts";
+import { anything, array, bool, int, maybe, num, object, optionOf, record, slotAt, str } from "./decode.ts";
 import * as names from "./names.ts";
 import type { Option } from "./option.ts";
 import { andThen, getOr, head, lookup, map, none, some, somes } from "./option.ts";
@@ -45,9 +45,12 @@ export const FLAG_LIMITS = {
 // `percentage`: 0 to 100 with at most two decimals. `salt`: changing it draws a different set of units.
 export type Rule = Readonly<{ percentage: number; salt: string }>;
 // Keyed by flag name. A name the registry does not hold is carried and never looked up (see `decide`).
-export type Ruleset = Readonly<{ version: number; change_id: string; flags: Readonly<Record<string, Rule>> }>;
-// What a replica that was never written holds: every flag at its default.
-export const EMPTY_RULESET: Ruleset = { version: 0, change_id: "", flags: {} };
+// `faults`: the fault rules (core/faults.ts, docs/chaos.md), a section of this record so that they are written
+// by the same agreement, read through the same cache, and gone when the record cannot be read. This file and
+// the replicas carry the section without reading it: only core/faults.ts gives a rule a meaning.
+export type Ruleset = Readonly<{ version: number; change_id: string; flags: Readonly<Record<string, Rule>>; faults: readonly unknown[] }>;
+// What a replica that was never written holds: every flag at its default, and no fault rule.
+export const EMPTY_RULESET: Ruleset = { version: 0, change_id: "", flags: {}, faults: [] };
 
 // `namespaces`: by namespace name. `issues`: by "namespace/key". Exact names only, no patterns.
 export type Override = Readonly<{ account: Option<boolean>; namespaces: Readonly<Record<string, boolean>>; issues: Readonly<Record<string, boolean>> }>;
@@ -58,7 +61,9 @@ export const NO_OVERRIDES: Overrides = { version: 0, flags: {} };
 // flag this code does not know, still decodes, and the unknown name is simply never asked for.
 const ruleOf: Decoder<Rule> = object({ percentage: num, salt: str });
 export const rulesOf: Decoder<Readonly<Record<string, Rule>>> = record(ruleOf);
-export const rulesetOf: Decoder<Ruleset> = object({ version: int, change_id: str, flags: rulesOf });
+// A ruleset from before it had the section has no fault rules: that is an empty section, not an undecodable ruleset.
+const sectionOf: Decoder<readonly unknown[]> = (u) => map(maybe(array(anything))(u), (given) => getOr(given, []));
+export const rulesetOf: Decoder<Ruleset> = object({ version: int, change_id: str, flags: rulesOf, faults: sectionOf });
 const overrideOf: Decoder<Override> = object({ account: maybe(bool), namespaces: record(bool), issues: record(bool) });
 export const overrideFlagsOf: Decoder<Readonly<Record<string, Override>>> = record(overrideOf);
 export const overridesOf: Decoder<Overrides> = object({ version: int, flags: overrideFlagsOf });
@@ -178,7 +183,7 @@ export type ReplicaMessage =
 export type ReplicaReply = Readonly<{ ruleset: Ruleset; promised: Ballot; granted: boolean; accepted: Option<Accepted> }>;
 export type ReplicaStep = Readonly<{ state: Replica; reply: ReplicaReply }>;
 // A ruleset over the size cap is neither accepted nor stored: the operator API never sends one.
-export const fits = (message: ReplicaMessage): boolean => message.t === "read" || message.t === "prepare" || JSON.stringify(message.ruleset.flags).length <= FLAG_LIMITS.ruleset_bytes;
+export const fits = (message: ReplicaMessage): boolean => message.t === "read" || message.t === "prepare" || JSON.stringify(message.ruleset.flags).length + JSON.stringify(message.ruleset.faults).length <= FLAG_LIMITS.ruleset_bytes;
 const stepped = ({ state, message }: Readonly<{ state: Replica; message: ReplicaMessage }>): Readonly<{ state: Replica; granted: boolean }> => {
   const open = openProposal(state);
   switch (message.t) {
@@ -303,8 +308,8 @@ export const rulesFrom = (u: unknown): Result<Readonly<Record<string, Rule>>, In
 };
 
 // A name as it is matched: already folded. A name in another casing would match nothing, so it is refused.
-const exactNamespace = (name: string): boolean => getOr(map(names.namespace(name), (folded) => folded === name), false);
-const exactIssue = (name: string): boolean => {
+export const exactNamespace = (name: string): boolean => getOr(map(names.namespace(name), (folded) => folded === name), false);
+export const exactIssue = (name: string): boolean => {
   const parts = name.split("/");
   const [namespace, key] = [parts.slice(0, 1).join(""), parts.slice(1).join("/")];
   return parts.length === 2 && exactNamespace(namespace) && getOr(map(names.key(key), (folded) => folded === key), false);
