@@ -11,6 +11,8 @@ declare namespace Cloudflare {
     // Pipelines stream `issues_events` -> Basin table issues.events (ops/basin/events.schema.json).
     // Pipelines stream `issues_reads` -> Basin table issues.reads (ops/basin/reads.schema.json).
     READS: { send(rows: readonly Readonly<Record<string, string | number | boolean>>[]): Promise<void> };
+    // Analytics Engine dataset `issues_requests`: one point per gateway request (src/requests.ts).
+    REQUESTS: AnalyticsEngineDataset;
     EVENTS: { send(rows: readonly Readonly<Record<string, string | number | boolean>>[]): Promise<void> };
     // Cache settings, see settings.ts. Empty or absent means the default.
     CACHE_NAMESPACE: string;

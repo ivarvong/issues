@@ -41,6 +41,7 @@ import { faultsChange, flagsChange, killFaults, readRuleset, writeRuleset } from
 import { commentJson, errorJson, iso, issueJson, namespaceJson, tokenRowJson, tokenSelfJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
+import { writeRequest } from "../requests.ts";
 
 type Ctx = ExecutionContext;
 type Headers_ = Readonly<Record<string, string>>;
@@ -1515,7 +1516,23 @@ export default class Gateway extends WorkerEntrypoint {
     // is checked), the cached config reads, the calls to the entity, the list. Reads made at once overlap, so the
     // parts can add up to more than the whole; each call is also its own `rpc.call` line.
     const waited = (chosen: (key: string) => boolean): number => summed(chosen).total_ms;
-    const ended: Attrs = { ...attrs, ...answer.attrs, outcome: answer.outcome, status: answer.status, build: buildId(), answer_ms };
+    const final: Attrs = { ...attrs, ...answer.attrs, outcome: answer.outcome, status: answer.status, build: buildId(), answer_ms };
+    // The request's data point in Analytics Engine (src/requests.ts), from the same fields as its wide event.
+    const said: Attrs = { ...noted(), ...final };
+    const account = getOr(map(option(said["account"]), String), "(none)");
+    const recorded = writeRequest({
+      dataset: this.env.REQUESTS,
+      point: {
+        account,
+        op: getOr(map(option(said["op"]), String), "none"),
+        status: answer.status,
+        route: route(request.method, new URL(request.url).pathname).t,
+        internal: C.internal(account),
+        faulted: option(said["fault.armed"]).t === "some",
+        answer_ms,
+      },
+    });
+    const ended: Attrs = { ...final, ...recorded };
     const event = (touched: Touched): void =>
       annotate("gateway", {
         ...noted(),

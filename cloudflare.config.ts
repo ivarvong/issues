@@ -33,6 +33,8 @@ export default defineConfig({
       // Stream issues_reads -> sink issues_reads_sink -> Basin table issues.reads: one row per read through a cache.
       READS: bindings.pipeline({ streamId: "24a34d86fe7f478bb212e1065cff3cb0" }),
       EVENTS: bindings.pipeline({ streamId: "7c6fea3d38c347d892dfe751b718c38c" }),
+      // Analytics Engine: one point per gateway request, the source of the SLI (src/requests.ts, bin/q.ts).
+      REQUESTS: bindings.analyticsEngineDataset({ name: "issues_requests" }),
       TOKEN_KEY_k1: bindings.secret(),
       MAGIC_TOKEN_HASHES: bindings.secret(),
     },

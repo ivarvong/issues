@@ -1,9 +1,11 @@
-// The invariant queries, run against Workers Observability in production.
+// The invariant queries, run against Workers Observability in production, and the SLO, from Analytics Engine.
 //   node bin/q.ts [minutes]          (default: the last 30 minutes)
 // The first five claims must count zero. The rest are measurements.
-import { execFileSync } from "node:child_process";
-import { array, json, maybe, num, object, str } from "../src/core/decode.ts";
-import { andThen, getOr, head, option } from "../src/core/option.ts";
+import { execFileSync, spawnSync } from "node:child_process";
+import { anything, array, int, intText, json, maybe, num, object, str } from "../src/core/decode.ts";
+import type { Option } from "../src/core/option.ts";
+import { andThen, getOr, head, map, match, none, option, orElse, when } from "../src/core/option.ts";
+import { COLUMN, DATASET } from "../src/requests.ts";
 
 const minutes = Number(getOr(option(process.argv[2]), "30"));
 const to = Date.now();
@@ -80,8 +82,11 @@ const broken = zero.map(([claim, filters]) => {
 
 // ---- the SLO -----------------------------------------------------------------------------------------
 // SLI: the share of requests the service answered without a server error. A 4xx is the client's and counts
-// as good; any 5xx is bad. SLO: 99.9% while in alpha (set 2026-12-05; 99.99% is the target at release) over a rolling 7 days (the telemetry's retention). The error budget
-// is the 0.01% that may fail. Burn rate is how fast it is being spent: 1 means exactly on budget.
+// as good; any 5xx is bad. SLO: 99.9% while in alpha (set 2026-12-05; 99.99% is the target at release) over a
+// rolling 7 days, with a 30-day line beside it. The error budget is the 0.1% that may fail. The SLI and the
+// budget come from Analytics Engine (three months of data, SQL); Workers Observability (seven days) is the
+// fallback when that cannot be read, and the source of the burn-rate alerts.
+// Burn rate is how fast the budget is being spent: 1 means exactly on budget.
 // Alerts are the standard multi-window pair: page when a long and a short window both burn fast.
 const SLO = 0.999;
 const DAY = 1440;
@@ -116,31 +121,100 @@ const sli = (mins: number): Sli => {
     experiment_bad: getOr(option(experiment_bad), 0),
   };
 };
-// The service took its first request on 2026-12-05. Until it is a week old the window is its whole life, and
-// the label says how long that is: "over 7 days" on 36 hours of data would overstate the evidence.
-const LAUNCH = Date.parse("2026-12-05T16:18:00Z");
-const windowMinutes = Math.min(7 * DAY, Math.floor((to - LAUNCH) / 60_000));
-const windowLabel = windowMinutes === 7 * DAY ? "over 7 days" : `over ${(windowMinutes / DAY).toFixed(1)} days (since launch; 7-day window from 2026-12-12)`;
-const week = sli(windowMinutes);
-const budget = week.all * (1 - SLO);
+const burnOf = (all: number, bad: number): number => (all === 0 ? 0 : bad / all / (1 - SLO));
 const alerts: readonly (readonly [string, number, number, number])[] = [
   ["page  ", 60, 5, 14.4], // 2% of a 30-day budget in an hour
   ["ticket", 360, 30, 6], // 5% in six hours
 ];
+// The burn-rate alerts stay on Workers Observability: their short windows are 5 and 30 minutes, and an
+// Analytics Engine point took 47 to 70 s to become visible when measured (notebook, 2026-12-05 19:20 UTC).
 const fired = alerts.map(([name, long, short, limit]) => {
   const [l, sh] = [sli(long), sli(short)];
   const on = l.burn > limit && sh.burn > limit;
   console.log(`${on ? "FIRE" : "ok  "} ${name} burn ${l.burn.toFixed(1)}x over ${long} min, ${sh.burn.toFixed(1)}x over ${short} min (fires above ${limit}x on both)`);
   return on;
 });
-const availability = week.all === 0 ? 1 : 1 - week.bad / week.all;
-const by = run({ filters: [...REQUESTS, f("status", "gte", 500)], calculations: [count], groupBy: ["op"], since: to - windowMinutes * 60_000 });
+
+// The SLI and the budget, over a window that is labelled with how much evidence it holds.
+type Slo = Readonly<{ label: string; source: string; sli: Sli; bad_by_op: string }>;
+const days = (mins: number): string => (mins / DAY).toFixed(1);
+const utc = (ms: number): string => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
+// From Workers Observability, which keeps 7 days. The service took its first request on 2026-12-05: until it
+// is a week old the window is its whole life, and the label says how long that is.
+const LAUNCH = Date.parse("2026-12-05T16:18:00Z");
+const observed = (): Slo => {
+  const mins = Math.min(7 * DAY, Math.floor((to - LAUNCH) / 60_000));
+  const by = run({ filters: [...REQUESTS, BAD], calculations: [count], groupBy: ["op"], since: to - mins * 60_000 });
+  return {
+    label: mins === 7 * DAY ? "over 7 days" : `over ${days(mins)} days (since launch; 7-day window from ${utc(LAUNCH + 7 * DAY * 60_000)})`,
+    source: "Workers Observability",
+    sli: sli(mins),
+    bad_by_op: [...by].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  "),
+  };
+};
+
+// From Analytics Engine (src/requests.ts: one point per gateway request), which keeps three months. Counts
+// are sum(_sample_interval): a point written when the index was being sampled stands for that many requests.
+// Queried with the `cf` login, so no API token is needed. Every query is bounded at 60 s.
+const sql = (text: string): Option<readonly unknown[]> => {
+  const ran = spawnSync("npx", ["cf", "analytics-engine", "sql", "query", "--body", `${text} FORMAT JSON`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 });
+  return ran.status === 0 ? map(andThen(json(ran.stdout), object({ data: array(anything) })), (decoded) => decoded.data) : none;
+};
+// UInt64 comes back as a string, UInt32 as a number.
+const counted = (u: unknown): Option<number> => orElse(intText(u), () => int(u));
+const is = (column: string): string => `${column} = 'true'`;
+const EXPERIMENT = `(${is(COLUMN.internal)} AND ${is(COLUMN.faulted)})`;
+const FAILED = `${COLUMN.status} >= 500`;
+const SPLIT = {
+  all: `NOT ${EXPERIMENT}`,
+  bad: `NOT ${EXPERIMENT} AND ${FAILED}`,
+  internal: `NOT ${EXPERIMENT} AND ${is(COLUMN.internal)}`,
+  internal_bad: `NOT ${EXPERIMENT} AND ${is(COLUMN.internal)} AND ${FAILED}`,
+  faulted: is(COLUMN.faulted),
+  faulted_bad: `${is(COLUMN.faulted)} AND ${FAILED}`,
+  experiment: EXPERIMENT,
+  experiment_bad: `${EXPERIMENT} AND ${FAILED}`,
+} as const;
+const counts = object({ all: counted, bad: counted, internal: counted, internal_bad: counted, faulted: counted, faulted_bad: counted, experiment: counted, experiment_bad: counted });
+const since = (mins: number): string => `timestamp > toDateTime(${Math.floor(to / 1000) - mins * 60}) AND timestamp <= toDateTime(${Math.floor(to / 1000)})`;
+const analysed = (mins: number): Option<Slo> => {
+  const fields = Object.entries(SPLIT).map(([name, condition]) => `sumIf(_sample_interval, ${condition}) AS ${name}`);
+  const sums = andThen(andThen(sql(`SELECT ${fields.join(", ")} FROM ${DATASET} WHERE ${since(mins)}`), head), counts);
+  const by = andThen(sql(`SELECT ${COLUMN.op} AS op, sum(_sample_interval) AS n FROM ${DATASET} WHERE ${since(mins)} AND ${FAILED} GROUP BY op ORDER BY n DESC`), (rows) => array(object({ op: str, n: counted }))(rows));
+  return andThen(sums, (s) => map(by, (ops) => ({ label: "", source: "Analytics Engine", sli: { ...s, burn: burnOf(s.all, s.bad) }, bad_by_op: ops.map((o) => `${o.op}=${o.n}`).join("  ") })));
+};
+// When the dataset's data begins; none when it holds nothing yet or cannot be read.
+const begun = andThen(andThen(sql(`SELECT toUnixTimestamp(min(timestamp)) AS first, sum(_sample_interval) AS n FROM ${DATASET}`), head), (row) =>
+  andThen(object({ first: counted, n: counted })(row), (r) => when(r.n > 0, () => r.first * 1000)),
+);
+const lasted = getOr(map(begun, (first) => Math.floor((to - first) / 60_000)), 0);
+const labelled = (window: number): string =>
+  lasted >= window ? `over ${days(window)} days` : `over ${days(lasted)} days (since Analytics Engine data began ${getOr(map(begun, utc), "")}; ${days(window)}-day window from ${getOr(map(begun, (first) => utc(first + window * 60_000)), "")})`;
+const fromAnalytics = (window: number): Option<Slo> => andThen(begun, () => map(analysed(Math.min(window, lasted)), (slo) => ({ ...slo, label: labelled(window) })));
+const week = match(fromAnalytics(7 * DAY), {
+  some: (slo) => slo,
+  none: () => {
+    console.log(`\nNOTE Analytics Engine dataset ${DATASET} has no data or could not be read; the SLO below is from Workers Observability`);
+    return observed();
+  },
+});
+
+const sloLine = (slo: Slo): string => {
+  const budget = slo.sli.all * (1 - SLO);
+  const availability = slo.sli.all === 0 ? 1 : 1 - slo.sli.bad / slo.sli.all;
+  return `${slo.sli.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% ${slo.label}: ${(availability * 100).toFixed(4)}%   ${slo.sli.bad} bad of ${slo.sli.all}   budget ${budget.toFixed(1)}, ${((slo.sli.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent   (${slo.source})`;
+};
+// The 30-day line once the data is older than the 7-day window; until then it would repeat the line above.
+const month = lasted > 7 * DAY ? fromAnalytics(30 * DAY) : none;
+const s = week.sli;
 console.log(`
-${week.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% ${windowLabel}: ${(availability * 100).toFixed(4)}%   ${week.bad} bad of ${week.all}   budget ${budget.toFixed(1)}, ${((week.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent
-     customer traffic: ${week.bad - week.internal_bad} bad of ${week.all - week.internal}   internal (accounts internal-*): ${week.internal_bad} bad of ${week.internal}
-     faulted on purpose, internal accounts (not in any figure above): ${week.experiment_bad} bad of ${week.experiment}
-${week.faulted - week.experiment === 0 ? "ok  " : "NOTE"} faulted on purpose, customer accounts (a widened rule; counted above, and in the burn): ${week.faulted_bad - week.experiment_bad} bad of ${week.faulted - week.experiment}
-     bad by op: ${[...by].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}`);
+${sloLine(week)}
+     customer traffic: ${s.bad - s.internal_bad} bad of ${s.all - s.internal}   internal (accounts internal-*): ${s.internal_bad} bad of ${s.internal}
+     faulted on purpose, internal accounts (not in any figure above): ${s.experiment_bad} bad of ${s.experiment}
+${s.faulted - s.experiment === 0 ? "ok  " : "NOTE"} faulted on purpose, customer accounts (a widened rule; counted above, and in the burn): ${s.faulted_bad - s.experiment_bad} bad of ${s.faulted - s.experiment}
+     bad by op: ${week.bad_by_op}
+${match(month, { some: sloLine, none: () => `     30-day line: from ${getOr(map(begun, (first) => utc(first + 7 * DAY * 60_000)), "when Analytics Engine holds data")}, once the data is older than 7 days` })}`);
 
 const lag = run({
   filters: [has("index_lag_ms")],
