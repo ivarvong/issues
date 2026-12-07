@@ -1,8 +1,12 @@
-// Canary: each minute, in a dedicated namespace, exercise the stated guarantees through the same
-// handler real requests use, and record pass or fail as span attributes.
+// Canary: every 5 minutes (cron `*/5 * * * *`, approved by Ivar 2026-12-07), in a dedicated namespace, exercise
+// the stated guarantees through the same handler real requests use, and record pass or fail as span attributes.
+// It keeps one issue for good (key `canary`) instead of creating one per run:
 //
-//   create -> list until it has the issue -> patch -> list until it has the new revision -> comment ->
-//   read (must show the latest revision) -> close
+//   ensure the namespace -> ensure the issue (a create with a fixed Idempotency-Key: 201 once, a 200 replay
+//   after) -> reopen it (a patch) -> list until it has that revision -> patch -> list until it has the new
+//   revision -> comment -> read (must show the latest revision) -> close
+//
+// Each complete run moves the issue's revision by exactly 4 (reopen, patch, comment, close) and adds one comment.
 import { array, int, json, object, str } from "../core/decode.ts";
 import type { Decoder } from "../core/decode.ts";
 import type { Option } from "../core/option.ts";
@@ -15,6 +19,11 @@ import { sign } from "./auth.ts";
 const ACCOUNT = "internal-canary";
 const NAMESPACE = "canary";
 const BASE = `https://canary.internal/v1/namespaces/${NAMESPACE}`;
+// The one issue every run uses. Its create is always the same request (this key, this Idempotency-Key, this
+// body), so after the first run it is answered as a replay: 200 and the issue as it is now.
+const ISSUE = "canary";
+const ISSUE_URL = `${BASE}/issues/${ISSUE}`;
+const ENSURE_KEY = "canary-issue";
 
 type Got = Readonly<{ status: number; body: Option<unknown>; indexed: boolean }>;
 type Send = (sent: Readonly<{ method: string; url: string; body: Option<unknown>; headers: Readonly<Record<string, string>> }>) => Promise<Got>;
@@ -23,7 +32,8 @@ const item = object({ key: str, revision: int });
 const items: Decoder<readonly Readonly<{ key: string; revision: number }>[]> = (u) => map(object({ items: array(item) })(u), (b) => b.items);
 
 type Check = Readonly<{ name: string; pass: boolean }>;
-type Flow = Readonly<{ checks: readonly Check[]; indexed: number; list_asks: number }>;
+// `issue`: the issue's key as the ensure answered it. `revision`: its revision when the run began.
+type Flow = Readonly<{ checks: readonly Check[]; indexed: number; list_asks: number; issue: string; revision: number }>;
 
 // The promise a client is given (README, "Seeing your own write"): a write that answered X-Indexed: true is in
 // every list sent 10 seconds (LIMITS.list_ms) or more after its response. A list sent sooner may share the
@@ -41,35 +51,48 @@ type Seen = Readonly<{ seen: boolean; asks: number }>;
 const UNASKED: Seen = { seen: true, asks: 0 };
 
 const flow = async (send: Send, run: string): Promise<Flow> => {
-  const idem = { "idempotency-key": run };
   const namespace = await send({ method: "PUT", url: BASE, body: none, headers: { "idempotency-key": "canary" } });
-  const created = await send({ method: "POST", url: `${BASE}/issues`, body: some({ title: `canary ${run}` }), headers: idem });
-  const key = getOr(map(andThen(created.body, item), (i) => i.key), "");
-  const listed = async (revision: number, ask: number): Promise<Seen> => {
+  const ensured = await send({ method: "PUT", url: ISSUE_URL, body: some({ title: "canary" }), headers: { "idempotency-key": ENSURE_KEY } });
+  const found = andThen(ensured.body, item);
+  const key = getOr(map(found, (i) => i.key), "");
+  // The revision the run starts from; the checks below are relative to it.
+  const start = getOr(map(found, (i) => i.revision), 0);
+  const listed = async ({ revision, ask }: Readonly<{ revision: number; ask: number }>): Promise<Seen> => {
     const page = await send({ method: "GET", url: `${BASE}/issues?state=all&per_page=100`, body: none, headers: {} });
     const seen = getOr(map(andThen(page.body, items), (rows) => rows.some((r) => r.key === key && r.revision >= revision)), false);
-    return !seen && ask < ASKS ? pause(ASK_EVERY_MS).then(() => listed(revision, ask + 1)) : { seen, asks: ask };
+    return !seen && ask < ASKS ? pause(ASK_EVERY_MS).then(() => listed({ revision, ask: ask + 1 })) : { seen, asks: ask };
   };
-  const list1 = created.indexed ? await listed(1, 1) : UNASKED;
-  const patched = await send({ method: "PATCH", url: `${BASE}/issues/${key}`, body: some({ title: `canary ${run} patched` }), headers: {} });
-  const list2 = patched.indexed ? await listed(2, 1) : UNASKED;
-  const commented = await send({ method: "POST", url: `${BASE}/issues/${key}/comments`, body: some({ body: "canary" }), headers: {} });
-  // Guarantee: a single-entity read returns the latest committed revision.
-  const read = await send({ method: "GET", url: `${BASE}/issues/${key}`, body: none, headers: {} });
-  const closed = await send({ method: "PATCH", url: `${BASE}/issues/${key}`, body: some({ state: "closed" }), headers: {} });
+  // The title is new each run, so the reopen moves the revision even when the issue is already open (a run
+  // that stopped before its close).
+  const reopened = await send({ method: "PATCH", url: ISSUE_URL, body: some({ title: `canary ${run}`, state: "open" }), headers: { "idempotency-key": `${run}-reopen` } });
+  const list1 = reopened.indexed ? await listed({ revision: start + 1, ask: 1 }) : UNASKED;
+  const patched = await send({ method: "PATCH", url: ISSUE_URL, body: some({ title: `canary ${run} patched` }), headers: { "idempotency-key": `${run}-patch` } });
+  const list2 = patched.indexed ? await listed({ revision: start + 2, ask: 1 }) : UNASKED;
+  const commented = await send({ method: "POST", url: `${ISSUE_URL}/comments`, body: some({ body: "canary" }), headers: { "idempotency-key": `${run}-comment` } });
+  // Guarantee: a single-entity read returns the latest committed revision: the start plus reopen, patch and comment.
+  const read = await send({ method: "GET", url: ISSUE_URL, body: none, headers: {} });
+  const closed = await send({ method: "PATCH", url: ISSUE_URL, body: some({ state: "closed" }), headers: { "idempotency-key": `${run}-close` } });
   // `indexed=false` is an honest answer, not a broken guarantee (the awaited put has a 200 ms bound and the
   // cron may run far from the objects). It is reported, and the list checks apply only when it was true.
   const checks = [
     { name: "namespace", pass: namespace.status === 200 || namespace.status === 201 },
-    { name: "create", pass: created.status === 201 && key !== "" },
-    { name: "list_after_create", pass: list1.seen },
+    // 201 on the first run ever, a 200 replay of the same create on every run after it.
+    { name: "ensure_issue", pass: (ensured.status === 200 || ensured.status === 201) && key === ISSUE && start > 0 },
+    { name: "reopen", pass: reopened.status === 200 },
+    { name: "list_after_reopen", pass: list1.seen },
     { name: "patch", pass: patched.status === 200 },
     { name: "list_after_patch", pass: list2.seen },
     { name: "comment", pass: commented.status === 201 },
-    { name: "read_latest", pass: getOr(map(andThen(read.body, item), (i) => i.revision === 3), false) },
+    { name: "read_latest", pass: getOr(map(andThen(read.body, item), (i) => i.revision === start + 3), false) },
     { name: "close", pass: closed.status === 200 },
   ];
-  return { checks, indexed: (created.indexed ? 1 : 0) + (patched.indexed ? 1 : 0), list_asks: Math.max(list1.asks, list2.asks) };
+  return {
+    checks,
+    indexed: (reopened.indexed ? 1 : 0) + (patched.indexed ? 1 : 0),
+    list_asks: Math.max(list1.asks, list2.asks),
+    issue: key,
+    revision: start,
+  };
 };
 
 type Answered = Readonly<{ answer: Readonly<{ status: number; body: Option<string>; headers: Readonly<Record<string, string>> }> }>;
@@ -93,7 +116,10 @@ export const runCanary = async (ctx: ExecutionContext, env: Cloudflare.Env, hand
       indexed: getOr(lookup(answer.headers, "x-indexed"), "false") === "true",
     };
   };
-  const ran: Flow = token.t === "some" ? await flow(send, `${now}-${crypto.randomUUID().slice(0, 8)}`) : { checks: [{ name: "token", pass: false }], indexed: 0, list_asks: 0 };
+  const ran: Flow =
+    token.t === "some"
+      ? await flow(send, `${now}-${crypto.randomUUID().slice(0, 8)}`)
+      : { checks: [{ name: "token", pass: false }], indexed: 0, list_asks: 0, issue: "", revision: 0 };
   const checks = ran.checks;
   const failed = checks.filter((c) => !c.pass).map((c) => c.name);
   annotate("canary", {
@@ -104,6 +130,8 @@ export const runCanary = async (ctx: ExecutionContext, env: Cloudflare.Env, hand
     checks: checks.length,
     "canary.indexed": ran.indexed, // of 2 awaited writes
     "canary.list_asks": ran.list_asks, // the most lists either write needed before a list had it. 1: the first list did.
+    "canary.issue": ran.issue, // the one issue every run uses
+    "canary.revision": ran.revision, // its revision when the run began: 4 more than at the start of the last complete run
   });
   return checks;
 };

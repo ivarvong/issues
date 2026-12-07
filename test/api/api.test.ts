@@ -1,8 +1,11 @@
 // API behaviour of the real Worker in workerd, following bin/smoke.ts. One namespace per test.
-import { evictAllDurableObjects } from "cloudflare:test";
+import { createExecutionContext, evictAllDurableObjects } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { expect, test } from "vitest";
 import { array, int, json, object, str } from "../../src/core/decode.ts";
 import { getOr, map, none, some } from "../../src/core/option.ts";
+import { runCanary } from "../../src/entry/canary.ts";
+import { handle } from "../../src/entry/gateway.ts";
 import { call, errorCode, get, header, idem, mint, narrow, raw, read, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
@@ -672,4 +675,11 @@ test("a page of comments ends at 1 MiB of body text and Link gives the rest", as
   const next = new URL(header(first, "link").replace(/^<([^>]+)>.*$/, "$1"));
   const second = await get(w.token, `${next.pathname}${next.search}`);
   expect([seqs(first), next.searchParams.get("after"), seqs(second), second.headers.has("link")]).toEqual([[1, 2, 3, 4], "4", [5], false]);
+});
+
+// The canary keeps one issue: the second run's create is a replay of the first's, and both runs pass,
+// read_latest included (the revision moved by exactly what the run wrote).
+test("the canary reuses one issue across runs", async () => {
+  const failed = async (): Promise<readonly string[]> => (await runCanary(createExecutionContext(), env, handle)).filter((c) => !c.pass).map((c) => c.name);
+  expect([await failed(), await failed()]).toEqual([[], []]);
 });

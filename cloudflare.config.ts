@@ -50,6 +50,8 @@ export default defineConfig({
       // Three objects, flags-0 to flags-2: the replicas of the global feature-flag ruleset (docs/flags.md).
       FlagReplicaDO: exports.durableObject({ storage: "sqlite" }),
     },
-    triggers: [triggers.scheduled({ schedule: "* * * * *" })],
+    // The canary (src/entry/canary.ts), every 5 minutes on one reused issue: approved by Ivar on 2026-12-07
+    // (notebook/2026-12-05-build-log.md). No other cron or alarm ships without his approval.
+    triggers: [triggers.scheduled({ schedule: "*/5 * * * *" })],
   },
 });

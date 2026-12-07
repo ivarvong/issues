@@ -851,7 +851,7 @@ Save these in the Query Builder. The first five must return zero rows.
 
 ### Canary and audit
 
-- **Canary:** a cron-triggered Worker that, each minute, in a dedicated namespace, creates an issue, lists until the list has it (at most 10 seconds), patches, lists again the same way, comments, and asserts each stated guarantee. It records pass or fail as a span attribute.
+- **Canary:** a cron-triggered Worker that, every 5 minutes (each minute until 2026-12-07), in a dedicated namespace, ensures its one long-lived issue (a create with a fixed `Idempotency-Key`: 201 once, a 200 replay after), reopens it, lists until the list has it (at most 10 seconds), patches, lists again the same way, comments, and asserts each stated guarantee. It records pass or fail as a span attribute.
 - **Audit:** `GET /v1/namespaces/{namespace}/audit` (`admin`), with `shard`, `limit` (1 to 100) and `after`. It reads one page of one shard of the namespace's issue pool and asks each row's entity whether the row is its own, at its revision. An operator walks a pool page by page. Its answer names internal objects and may change without notice.
 
 ## Code layout and conventions
@@ -918,7 +918,7 @@ The configuration is `cloudflare.config.ts`, deployed with `cf deploy` (never Wr
 - Caching disabled on the default entrypoint and enabled on `ListEntry` and `ConfigEntry` through the `exports` map.
 - Secrets: `TOKEN_KEY_{kid}` and `MAGIC_TOKEN_HASHES`.
 - Two Pipelines streams, `EVENTS` and `READS`: the per-write event record and one row per read through a cache.
-- A cron trigger, each minute, for `canary.ts`.
+- A cron trigger, every 5 minutes (approved 2026-12-07; each minute before), for `canary.ts`.
 
 Confirm the exact configuration keys against the [Workers Cache configuration docs](https://developers.cloudflare.com/workers/cache/configuration/) before changing them. Do not guess them.
 
@@ -982,7 +982,7 @@ Write `telemetry.ts`, the saved queries, `entry/canary.ts` and the audit call.
 
 - [ ] Every attribute in the Telemetry section appears on the right span.
 - [ ] The five zero-row queries return nothing after a full run of `test/api` against a deployed Worker.
-- [ ] The canary runs each minute and fails visibly when a guarantee is broken on purpose.
+- [ ] The canary runs every 5 minutes and fails visibly when a guarantee is broken on purpose.
 - [ ] The audit call reports no mismatches on a namespace with 10,000 issues.
 
 ### Experiments to run once deployed

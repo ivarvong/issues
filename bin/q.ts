@@ -248,7 +248,15 @@ const fanouts = run({
   since: from,
 });
 const cache = run({ filters: [f("op", "eq", "issue.list")], calculations: [count], groupBy: ["cache.status"], since: from });
-const canary = run({ filters: [f("op", "eq", "canary")], calculations: [count], groupBy: ["result", "failed"], since: from });
+const canary = run({ filters: [f("op", "eq", "canary")], calculations: [count], groupBy: ["result", "failed", "canary.issue"], since: from });
+// The canary's cron fires every 5 minutes (cloudflare.config.ts, approved 2026-12-07), so a window of N minutes
+// holds about N / 5 runs: one fewer when a run's span lands after the window closes or its fire fell just
+// before the window opened. Fewer than that, or any failed run, is worth a look. Every run uses one issue, `canary`.
+const CANARY_EVERY_MINUTES = 5;
+const canaryExpected = Math.floor(minutes / CANARY_EVERY_MINUTES);
+const canaryRuns = total(canary);
+const canaryPassed = total(new Map([...canary].filter(([k]) => k.startsWith("n pass"))));
+const canaryHealthy = canaryRuns >= canaryExpected - 1 && canaryPassed === canaryRuns;
 const stream = logged({ filters: [f("span", "eq", "stream.send")], calculations: [count], groupBy: ["outcome"], since: from });
 const puts = run({ filters: [f("method", "eq", "put")], calculations: [count], groupBy: ["cloudflare.durable_object.id"], since: from });
 
@@ -259,7 +267,7 @@ collapsing    ${one(fanouts, "n")} fan-outs for ${lists} list requests   cache: 
 pagination    rows fetched / returned = ${one(fanouts, "fetched")} / ${one(fanouts, "returned")}
 shard writes  busiest shard: ${Math.max(0, ...puts.values())} puts in ${minutes} min across ${puts.size} shards
 events        stream sends: ${[...stream].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join(" ")}
-canary        ${[...canary].map(([k, v]) => `${k.replace("n ", "")}: ${v}`).join("  ")}`);
+${canaryHealthy ? "ok  " : "NOTE"} canary   ${canaryPassed} of ${canaryRuns} runs passed, about ${canaryExpected} expected (every ${CANARY_EVERY_MINUTES} min)   ${[...canary].map(([k, v]) => `${k.replace("n ", "")}: ${v}`).join("  ")}`);
 
 console.log(failures === 0 ? "" : `\nERROR: ${failures} queries failed to decode; nothing above is trustworthy`);
 process.exitCode = broken.some((n) => n > 0) || failures > 0 || fired.some((x) => x) ? 1 : 0;
