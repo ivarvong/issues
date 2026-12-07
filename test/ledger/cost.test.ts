@@ -76,7 +76,7 @@ const ownCost = (line: Line): readonly number[] => ["cost.statements", "cost.row
 // What each operation costs, pinned: an object's own event as [statements, rows read, rows written, alarms set,
 // alarms deleted]. These are the numbers of docs/internals.md "What the main operations cost".
 type Pin = readonly [number, number, number, number, number];
-type Pinned = Readonly<Record<"create" | "patch" | "patch_again" | "patch_put" | "woken_put" | "comment" | "comment_again" | "comments_page" | "namespace_create" | "revoke_first" | "revoke", Pin>> & Readonly<{ first_put: readonly Pin[]; list_miss_statements: readonly number[]; flags_put_first: readonly number[]; flags_put: readonly number[] }>;
+type Pinned = Readonly<Record<"create" | "patch" | "patch_again" | "patch_put" | "woken_put" | "comment" | "comment_again" | "comments_page" | "namespace_create" | "revoke_first" | "revoke" | "mint_first" | "mint" | "mint_woken", Pin>> & Readonly<{ first_put: readonly Pin[]; list_miss_statements: readonly number[]; flags_put_first: readonly number[]; flags_put: readonly number[] }>;
 const PINNED: Pinned = {
   create: [4, 4, 4, 1, 1],
   // The put of a new row: into a shard that holds rows already, or into one that makes its tables now.
@@ -93,6 +93,10 @@ const PINNED: Pinned = {
   namespace_create: [4, 4, 4, 1, 1],
   revoke_first: [12, 12, 12, 0, 0],
   revoke: [7, 7, 2, 0, 0],
+  // A mint, recorded in the account's config object: the first makes the record's tables, then one row and its index entry.
+  mint_first: [7, 10, 8, 0, 0],
+  mint: [2, 4, 2, 0, 0],
+  mint_woken: [3, 7, 2, 0, 0],
   // Every statement a list's two shard reads run: two, or three when one shard has no tables yet (it is asked for its schema twice).
   list_miss_statements: [2, 3],
   // A replace of the flags, on the gateway's event: [statements, rows read, rows written] of its twelve calls.
@@ -172,12 +176,22 @@ test("each operation's cost is on the gateway's wide event by class, and on each
   // (The gateway's `cost.config.*` also counts the config reads that missed the cache, which in vitest is all of them.)
   expect([numberAt(revokedAgain.gateway, "cost.config.rows_written") >= PINNED.revoke[2], revokedAgain.objects.map(ownCost)]).toEqual([true, [PINNED.revoke]]);
 
+  // A mint is one call to the account's config object, which records it: the first one makes the record's three
+  // tables and its index, and notes when recording began.
+  const operator = (name: string): Promise<unknown> => send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: name, scope: "*", actions: ["read", "mint"], ttl_seconds: 600 });
+  const firstMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountConfigDO.recordMint"] });
+  const nextMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountConfigDO.recordMint"] });
+  expect([classCost(nextMint.gateway, "config"), firstMint.objects.map(ownCost), nextMint.objects.map(ownCost)]).toEqual([[1, PINNED.mint[1], PINNED.mint[2]], [PINNED.mint_first], [PINNED.mint]]);
+
   // Every object out of memory: the next put finds its shard asleep. A shard that wakes reads its meta row and
   // its row estimate, and its first put stores a new version lease (one row more than a put to a shard awake).
   await evictAllDurableObjects();
   const woken = await measure({ work: () => send(w.token, "PUT", `${w.namespace}/issues/three`, { title: "Three" }, idem("e")), objects: ["IssueDO.create", "IndexShard.put"] });
   expect(getOr(option(woken.objects.map(ownCost)[0]), [])).toEqual(PINNED.create);
   expect([PINNED.woken_put, ...PINNED.first_put.slice(1)]).toContainEqual(getOr(option(woken.objects.map(ownCost)[1]), []));
+  // A mint that wakes the account's config object asks once whether the record's tables are there.
+  const wokenMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountConfigDO.recordMint"] });
+  expect(wokenMint.objects.map(ownCost)).toEqual([PINNED.mint_woken]);
 
   // The flags: a read is one call to each of three replicas; a write is twelve (three reads, then prepare,
   // accept and store at each). The replicas' cost comes back in the RPC library's facts.

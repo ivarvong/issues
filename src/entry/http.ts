@@ -1,6 +1,8 @@
 // The HTTP edge: the public JSON shapes. Options become JSON nulls here and nowhere else.
 import type { Comment, Live } from "../core/entity.ts";
-import { none, nullable, some } from "../core/option.ts";
+import type { Option } from "../core/option.ts";
+import { last, map, none, nullable, some } from "../core/option.ts";
+import type { Claims, Minted, Revocation } from "../core/token.ts";
 import type { Row } from "../core/types.ts";
 
 export const iso = (ms: number): string => new Date(ms).toISOString();
@@ -74,5 +76,41 @@ export const commentJson = (c: Comment): Json => ({
 export const exportedNamespace = (l: Live): Json => ({ kind: "namespace", ...namespaceJson(l) });
 export const exportedIssue = (l: Live): Json => ({ kind: "issue", ...issueJson(l) });
 export const exportedComment = ({ namespace, key, comment }: Readonly<{ namespace: string; key: string; comment: Comment }>): Json => ({ kind: "comment", namespace, key, ...commentJson(comment) });
+
+// GET /v1/tokens/self: the presented token's own claims, never the token. `parent` is the token that minted it,
+// `ancestors` its whole line, oldest first (none for a token an operator minted). A place not set is null.
+export const tokenSelfJson = (c: Claims): Json => ({
+  token_id: c.token_id,
+  account: c.account,
+  scope: c.scope,
+  actions: c.actions,
+  issued_at: iso(c.issued_at),
+  expires_at: iso(c.expires_at),
+  root_issued_at: iso(c.root_issued_at),
+  jurisdiction: nullable(c.jurisdiction === "" ? none : some<string>(c.jurisdiction)),
+  location_hint: nullable(c.location_hint === "" ? none : some<string>(c.location_hint)),
+  parent: nullable(last(c.ancestors)),
+  ancestors: c.ancestors,
+});
+
+const revocationJson = (r: Revocation): Json => {
+  switch (r.by) {
+    case "token":
+      return { by: "token_id", token_id: r.token_id, revoked_at: iso(r.at) };
+    case "before":
+      return { by: "before", before: iso(r.before) };
+  }
+};
+// One item of GET /v1/tokens: what the account's record holds of a mint, and whether the token stands now.
+export const tokenRowJson = ({ minted, revocation }: Readonly<{ minted: Minted; revocation: Option<Revocation> }>): Json => ({
+  token_id: minted.token_id,
+  parent: nullable(last(minted.ancestors)),
+  scope: minted.scope,
+  actions: minted.actions,
+  issued_at: iso(minted.issued_at),
+  expires_at: iso(minted.expires_at),
+  revoked: revocation.t === "some",
+  revocation: nullable(map(revocation, revocationJson)),
+});
 
 export const errorJson = (code: string, message: string): unknown => ({ error: { code, message } });
