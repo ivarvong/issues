@@ -116,7 +116,12 @@ const sli = (mins: number): Sli => {
     experiment_bad: getOr(option(experiment_bad), 0),
   };
 };
-const week = sli(7 * DAY);
+// The service took its first request on 2026-12-05. Until it is a week old the window is its whole life, and
+// the label says how long that is: "over 7 days" on 36 hours of data would overstate the evidence.
+const LAUNCH = Date.parse("2026-12-05T16:18:00Z");
+const windowMinutes = Math.min(7 * DAY, Math.floor((to - LAUNCH) / 60_000));
+const windowLabel = windowMinutes === 7 * DAY ? "over 7 days" : `over ${(windowMinutes / DAY).toFixed(1)} days (since launch; 7-day window from 2026-12-12)`;
+const week = sli(windowMinutes);
 const budget = week.all * (1 - SLO);
 const alerts: readonly (readonly [string, number, number, number])[] = [
   ["page  ", 60, 5, 14.4], // 2% of a 30-day budget in an hour
@@ -129,9 +134,9 @@ const fired = alerts.map(([name, long, short, limit]) => {
   return on;
 });
 const availability = week.all === 0 ? 1 : 1 - week.bad / week.all;
-const by = run({ filters: [...REQUESTS, f("status", "gte", 500)], calculations: [count], groupBy: ["op"], since: to - 7 * DAY * 60_000 });
+const by = run({ filters: [...REQUESTS, f("status", "gte", 500)], calculations: [count], groupBy: ["op"], since: to - windowMinutes * 60_000 });
 console.log(`
-${week.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% over 7 days: ${(availability * 100).toFixed(4)}%   ${week.bad} bad of ${week.all}   budget ${budget.toFixed(1)}, ${((week.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent
+${week.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% ${windowLabel}: ${(availability * 100).toFixed(4)}%   ${week.bad} bad of ${week.all}   budget ${budget.toFixed(1)}, ${((week.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent
      customer traffic: ${week.bad - week.internal_bad} bad of ${week.all - week.internal}   internal (accounts internal-*): ${week.internal_bad} bad of ${week.internal}
      faulted on purpose, internal accounts (not in any figure above): ${week.experiment_bad} bad of ${week.experiment}
 ${week.faulted - week.experiment === 0 ? "ok  " : "NOTE"} faulted on purpose, customer accounts (a widened rule; counted above, and in the burn): ${week.faulted_bad - week.experiment_bad} bad of ${week.faulted - week.experiment}
