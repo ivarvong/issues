@@ -3,6 +3,8 @@
  "AccountConfigDO.getPool": 0,
  "AccountConfigDO.getRevocations": 0,
  "AccountConfigDO.grow": 0,
+ "AccountConfigDO.listTokens": 1796610233911,
+ "AccountConfigDO.recordMint": 1796610233911,
  "AccountConfigDO.revoke": 0,
  "AccountConfigDO.seal": 0,
  "AccountConfigDO.setFlagOverrides": 0,
