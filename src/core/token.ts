@@ -147,6 +147,15 @@ export type MintEnv = Readonly<{ now: number; token_id: string }>; // now: ms
 // its parent, with the same lifetime, expires with it and not a few milliseconds after, which would be refused.
 const expiryOf = (now: number, ttl_seconds: number): number => (Math.floor(now / 1000) + ttl_seconds) * 1000;
 
+// A child never expires after its minter, but both expiries are rounded down to a whole second, each from its
+// own issue time: a child asking for its minter's own lifetime a moment later, or for what the minter had left
+// as computed a moment ago, overshoots it by a second whenever the clock has crossed one in between. So the
+// overshoot is measured before rounding, to the millisecond: the child's issue time plus `ttl_seconds` against
+// the minter's issue time plus its own lifetime. Under one second it comes from rounding alone, and the child
+// is given its minter's expiry; one second or more is asking for more than the minter holds.
+const overshootOf = ({ minter, now, ttl_seconds }: Readonly<{ minter: Claims; now: number; ttl_seconds: number }>): number =>
+  now + ttl_seconds * 1000 - (minter.issued_at + minter.expires_at - Math.floor(minter.issued_at / 1000) * 1000);
+
 // `root_issued_at`: none for a root (its own issue time), the minter's for a token minted from another.
 type Draft = Readonly<{ account: string; place: Place; ancestors: readonly string[]; root_issued_at: Option<number>; request: MintRequest; env: MintEnv }>;
 const drafted = ({ account, place, ancestors, root_issued_at, request: r, env }: Draft): Result<Claims, MintError> => {
@@ -175,8 +184,8 @@ export const mint = (minter: Minter, r: MintRequest, env: MintEnv): Result<Claim
         getOr(r.location_hint, m.location_hint) === m.location_hint &&
         within(r.scope === "*" ? "" : r.scope, m.scope) &&
         r.actions.every((a) => m.actions.includes(a)) &&
-        expiryOf(env.now, r.ttl_seconds) <= m.expires_at;
-      return draft.t === "err" ? draft : allowed ? draft : err("forbidden");
+        (expiryOf(env.now, r.ttl_seconds) <= m.expires_at || overshootOf({ minter: m, now: env.now, ttl_seconds: r.ttl_seconds }) < 1000);
+      return draft.t === "err" ? draft : allowed ? ok({ ...draft.value, expires_at: Math.min(draft.value.expires_at, m.expires_at) }) : err("forbidden");
     }
   }
 };

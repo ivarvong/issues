@@ -241,7 +241,7 @@ Tokens are stateless signed bearer tokens. Verifying one on a warm isolate perfo
 | `actions` | string array | Any of `read`, `write`, `admin`, `mint` |
 | `issued_at` | number | Issued at, milliseconds |
 | `root_issued_at` | number | `issued_at` of its root, milliseconds, copied unchanged at every mint. A root's is its own `issued_at` |
-| `expires_at` | number | Expiry, milliseconds, on a whole second (the second of issue plus the lifetime). At most 90 days after `issued_at` |
+| `expires_at` | number | Expiry, milliseconds, on a whole second (the second of issue plus the lifetime, or the minter's expiry when that is sooner; see Minting). At most 90 days after `issued_at` |
 
 Claims with `root_issued_at` after `issued_at`, or a root whose `root_issued_at` is not its `issued_at`, are not accepted.
 
@@ -271,7 +271,7 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 `POST /v1/tokens` with `{account?, scope, actions, ttl_seconds, jurisdiction?, location_hint?}`. `ttl_seconds` is 1 to 7,776,000 (90 days). `jurisdiction` and `location_hint` are accepted only from a magic token.
 
 - **Magic tokens:** the secret `MAGIC_TOKEN_HASHES` holds SHA-256 hashes of root tokens. A magic token may mint any token for any `account`. Compare hashes in constant time.
-- **Ordinary tokens** need `mint`. The new token must have the same `account`, a scope equal to or inside the minter's, actions that are a subset of the minter's, and an expiry no later than the minter's.
+- **Ordinary tokens** need `mint`. The new token must have the same `account`, a scope equal to or inside the minter's, actions that are a subset of the minter's, and an expiry no later than the minter's. Expiries round down to a whole second from each token's own issue time, so the bound is judged before rounding: if `issued_at + ttl_seconds` passes the minter's `issued_at` plus its lifetime (its `expires_at` less the start of its issue second) by less than one second, the new token is minted with the minter's `expires_at`; by one second or more it is `403 forbidden`, as is any other excess. The claims carry only the minter's expiry, which is already no later than any ancestor's, so this is the only expiry bound.
 - Every mint, an operator's included, is recorded in the account's `AccountConfigDO` (`recordMint`) before the token is returned. Order: draft the claims, sign, record, answer. A record that fails or is not answered within `LIMITS.rpc_config_source_ms` is `503` with `Retry-After: 1`, and the signed token is dropped: no token is ever handed out unrecorded. A record that landed after its bound lists a token nobody holds, which grants nothing and leaves the list when it expires. Record `token_id`, `account`, `scope` and the minter's `token_id` as span attributes.
 
 ### Revocation

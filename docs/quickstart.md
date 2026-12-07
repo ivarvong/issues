@@ -43,7 +43,7 @@ curl -X POST "$B/v1/tokens" -H "$H" \
 
 `scope` is `*` (the account), `web` (one namespace) or `web/fix-login` (one issue), in lower case. `actions` is any of `read`, `write`, `admin`, `mint`. `ttl_seconds` is required, 1 to 7,776,000 (90 days).
 
-A minted token never exceeds its parent: a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`, so a `ttl_seconds` longer than your own token has left is refused. Save `token_id`: it is how you revoke the token.
+A minted token never exceeds its parent: a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`, so a `ttl_seconds` reaching a second or more past your own token's expiry is refused. Less than a second past it is only the rounding to whole seconds: the new token gets your token's `expires_at`, which the answer shows. Save `token_id`: it is how you revoke the token.
 
 ```sh
 curl -X POST "$B/v1/tokens/revoke" -H "$H" -d '{"token_id":"e09c37bb-e8d3-457c-91f6-347f095c4306"}'

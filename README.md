@@ -392,10 +392,10 @@ Cache-Control: no-store
 | `account` | required with an operator token: the account to mint for. With any other token it may be left out, or must be that token's own account |
 
 - Actions are separate, with one overlap: every write answers with the thing written, so a token with `write` and no `read` sees an issue whenever it patches it.
-- Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`.
+- Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`. Expiries are rounded down to whole seconds, so a `ttl_seconds` that reaches past the parent's lifetime by less than one second (each counted from its own `issued_at`, before rounding) is not refused: the new token gets the parent's `expires_at`. So minting with your own token's `ttl_seconds`, or with what it had left a moment ago, succeeds. One second or more past it is `403`.
 - The namespace or issue named by the scope need not exist yet.
 - Keep `token_id` from the response: you need it to revoke the token. If it is lost, an admin finds it in [the list](#listing-tokens). `issued_at` is what you revoke `before` when this token replaces older ones (see [Revoking](#revoking)).
-- `expires_at` falls on a whole second, up to one second sooner than `ttl_seconds` after `issued_at`.
+- `expires_at` is the truth: it falls on a whole second, up to one second sooner than `ttl_seconds` after `issued_at`, and is the parent's own `expires_at` when the parent would expire first.
 - Every mint is recorded in the account before the token is returned. If the record cannot be written the mint is `503` with `Retry-After: 1` and no token is issued: send it again (each attempt mints a new token).
 
 ### Your token
@@ -527,7 +527,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 400 | `invalid_request` | A field, parameter, header, body or comment `seq` is unknown, invalid or not taken by the endpoint | Read `message`, fix the request |
 | 400 | `invalid_name` | A name is too long or has a character outside `A-Z a-z 0-9 . _ -` | Fix the path |
 | 401 | `invalid_token`, `token_expired`, `token_revoked` | The token is missing or not accepted | Get a new token |
-| 403 | `forbidden` | The token's scope or actions do not cover this | Use a token that does |
+| 403 | `forbidden` | The token's scope or actions do not cover this; or a mint asks for more than the minting token holds, such as a `ttl_seconds` reaching a second or more past its expiry | Use a token that does, or ask for less |
 | 404 | `not_found` | No such namespace, issue, comment or path. `message` says which: a read, list or write in a namespace that does not exist says "no such namespace" | |
 | 405 | `method_not_allowed` | The path exists, under the methods in `Allow` | |
 | 409 | `conflict` | The key exists and was created with another `Idempotency-Key`; or a comment add is retried after its comment was removed | It already happened: `GET` it |

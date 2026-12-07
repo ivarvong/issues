@@ -97,6 +97,19 @@ test("tokens: a token cannot mint wider scope, more actions, a later expiry or a
   expect(T.mint({ t: "magic" }, { account: some("any"), scope: "*", actions: ["admin"], ttl_seconds: T.MAX_TTL_S + 1, jurisdiction: none, location_hint: none }, env).t).toBe("err");
 });
 
+test("tokens: a child that overshoots its minter only by rounding to the second is given the minter's expiry", () => {
+  // Minted 1 ms before a second ends, for 60 s: it expires on the whole second, 999 ms sooner than 60 s imply.
+  const parent: T.Claims = { ...claims, scope: "*", issued_at: 5_000_999, root_issued_at: 5_000_999, expires_at: 5_060_000 };
+  const child = ({ now, ttl_seconds }: Readonly<{ now: number; ttl_seconds: number }>): number | T.MintError => {
+    const made = T.mint({ t: "token", claims: parent }, { account: none, scope: "*", actions: ["read"], ttl_seconds, jurisdiction: none, location_hint: none }, { now, token_id: "child" });
+    return made.t === "ok" ? made.value.expires_at : made.error;
+  };
+  // The same 60 s: 0 ms after, 1 ms after across a second, 999 ms after.
+  expect([5_000_999, 5_001_000, 5_001_998].map((now) => child({ now, ttl_seconds: 60 }))).toEqual(Array(3).fill(parent.expires_at));
+  // 1,000 ms or more past what the parent's lifetime implies is refused.
+  expect([child({ now: 5_001_999, ttl_seconds: 60 }), child({ now: 5_000_999, ttl_seconds: 61 })]).toEqual(["forbidden", "forbidden"]);
+});
+
 // 1,000 rows spread over 2 shards with ties in the sort value; walk every page through the real list machine.
 const rows: readonly Row[] = Array.from({ length: 1000 }, (_, i) => ({
   id: `k${String(i).padStart(4, "0")}`,
