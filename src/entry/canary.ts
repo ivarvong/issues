@@ -95,6 +95,16 @@ const flow = async (send: Send, run: string): Promise<Flow> => {
   };
 };
 
+// Whether a cron firing runs the canary. The approved cadence is every 5 minutes. On 2026-12-07 the platform
+// kept firing the old `* * * * *` schedule for more than 20 minutes after `cf deploy` reported `*/5 * * * *`
+// (notebook), so the cadence is held here too: a firing runs when it carries the approved schedule, or when
+// the minute it was scheduled for is a multiple of 5. Any other firing is skipped and says so.
+const CANARY_CRON = "*/5 * * * *";
+const CANARY_EVERY_MINUTES = 5;
+export type Firing = Readonly<{ t: "run" }> | Readonly<{ t: "skip"; cron: string }>;
+export const firing = ({ cron, scheduled_time }: Readonly<{ cron: string; scheduled_time: number }>): Firing =>
+  cron === CANARY_CRON || Math.floor(scheduled_time / 60_000) % CANARY_EVERY_MINUTES === 0 ? { t: "run" } : { t: "skip", cron };
+
 type Answered = Readonly<{ answer: Readonly<{ status: number; body: Option<string>; headers: Readonly<Record<string, string>> }> }>;
 type Handle = (ctx: ExecutionContext, env: Cloudflare.Env, request: Request) => Promise<Answered>;
 

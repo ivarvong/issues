@@ -4,7 +4,7 @@ import { env } from "cloudflare:workers";
 import { expect, test } from "vitest";
 import { array, int, json, object, str } from "../../src/core/decode.ts";
 import { getOr, map, none, some } from "../../src/core/option.ts";
-import { runCanary } from "../../src/entry/canary.ts";
+import { firing, runCanary } from "../../src/entry/canary.ts";
 import { handle } from "../../src/entry/gateway.ts";
 import { call, errorCode, get, header, idem, mint, narrow, raw, read, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
@@ -682,4 +682,15 @@ test("a page of comments ends at 1 MiB of body text and Link gives the rest", as
 test("the canary reuses one issue across runs", async () => {
   const failed = async (): Promise<readonly string[]> => (await runCanary(createExecutionContext(), env, handle)).filter((c) => !c.pass).map((c) => c.name);
   expect([await failed(), await failed()]).toEqual([[], []]);
+});
+
+// The cadence is held in code as well as in the schedule: a firing of a stale every-minute schedule runs only on
+// minutes that are multiples of 5.
+test("a canary firing runs on the approved schedule or a 5th minute, and is skipped otherwise", () => {
+  const at = (minute: number): number => Date.parse(`2026-12-07T05:${String(minute).padStart(2, "0")}:45Z`);
+  expect([
+    firing({ cron: "*/5 * * * *", scheduled_time: at(3) }),
+    firing({ cron: "* * * * *", scheduled_time: at(20) }),
+    firing({ cron: "* * * * *", scheduled_time: at(21) }),
+  ]).toEqual([{ t: "run" }, { t: "run" }, { t: "skip", cron: "* * * * *" }]);
 });

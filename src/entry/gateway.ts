@@ -32,7 +32,7 @@ import type { Attrs } from "../telemetry.ts";
 import { annotate, armedHere, costAttrs, mark, noted, scoped, summed, touchCounts } from "../telemetry.ts";
 import type { Admitted, FlagRecords, Principal } from "./auth.ts";
 import { arrive, sha256Hex, sign } from "./auth.ts";
-import { runCanary } from "./canary.ts";
+import { firing, runCanary } from "./canary.ts";
 import { exportPage } from "./export.ts";
 import type { LoadedRuleset } from "./config.ts";
 import { FLAGS_TAG, followPool, forget, heldFaults, loadRuleset, locateNamespace, namespaceTag, noteNamespace, noteOverrides, noteRevocations, noteRuleset, overridesTag, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
@@ -1560,7 +1560,15 @@ export default class Gateway extends WorkerEntrypoint {
     });
   }
 
-  override async scheduled(): Promise<void> {
-    await runCanary(this.ctx, this.env, handle);
+  override async scheduled(controller: ScheduledController): Promise<void> {
+    const decided = firing({ cron: controller.cron, scheduled_time: controller.scheduledTime });
+    switch (decided.t) {
+      case "run":
+        await runCanary(this.ctx, this.env, handle);
+        break;
+      case "skip":
+        annotate("canary.skipped", { op: "canary.skipped", cron: decided.cron, scheduled_time: new Date(controller.scheduledTime).toISOString() });
+        break;
+    }
   }
 }
