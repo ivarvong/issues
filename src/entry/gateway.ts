@@ -521,7 +521,7 @@ const addComment = async (c: Call, namespace: Namespace, key: Key): Promise<Answ
 
 const editComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Call; namespace: Namespace; key: Key; seq: number }>): Promise<Answer> => {
   const sent = readBody(c);
-  const input = both(noQuery(c.url.searchParams), commentEditSpec(sent.json));
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), commentEditSpec(sent.json));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   return gated.t === "shut"
     ? gated.answer
@@ -536,7 +536,7 @@ const editComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Ca
 };
 
 const removeComment = async ({ call: c, namespace, key, seq }: Readonly<{ call: Call; namespace: Namespace; key: Key; seq: number }>): Promise<Answer> => {
-  const input = both(noQuery(c.url.searchParams), noBody(c.request, c.sent));
+  const input = both(both(noQuery(c.url.searchParams), idemKey(c, false)), noBody(c.request, c.sent));
   const gated: Gate = input.t === "ok" ? await gate(c, namespace) : { t: "shut", answer: invalid(input.error) };
   const await_index = gated.t === "open" && (await c.flags).decisions.index_await_put;
   return gated.t === "shut"
@@ -1242,8 +1242,9 @@ const operate = async ({ ctx, request, route: r, now, sent }: Readonly<{ ctx: Ct
 // ---- what a request may carry besides its fields --------------------------------------------------------
 // A header an endpoint has no use for is refused by name, like an unknown field: a client that sends one
 // expects it to do something. If-Match belongs to the two patches that compare a revision; If-None-Match to
-// reads, and to creates (which never overwrite, so it adds nothing there). A comment edit or remove is
-// idempotent as it is, so it takes no Idempotency-Key either.
+// reads, and to creates (which never overwrite, so it adds nothing there). Every write takes an
+// Idempotency-Key, so a client can send one on all of them: a comment edit or remove is idempotent as it is,
+// so there the key is checked like any other and changes nothing.
 const refusedHeaders = (r: Known): readonly string[] => {
   switch (r.t) {
     case "account_export":
@@ -1277,10 +1278,9 @@ const refusedHeaders = (r: Known): readonly string[] => {
     case "faults_kill":
       return [];
     case "comment_add":
-      return ["If-Match", "If-None-Match"];
     case "comment_edit":
     case "comment_remove":
-      return ["If-Match", "If-None-Match", "Idempotency-Key"];
+      return ["If-Match", "If-None-Match"];
   }
 };
 // A create is not conditional: there is nothing yet to match. Its refusal says what to use instead.

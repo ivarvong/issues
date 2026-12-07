@@ -567,13 +567,18 @@ test("headers and bodies an endpoint does not take, dot names in a scope and odd
   const at = `${w.namespace}/issues/one`;
   await send(w.token, "PUT", at, { title: "One" }, idem("a"));
   await send(w.token, "POST", `${at}/comments`, { body: "first" }, idem("c1"));
-  const unwanted = [{ "if-match": '"1"' }, { "if-none-match": "*" }, idem("k")];
+  const unwanted = [{ "if-match": '"1"' }, { "if-none-match": "*" }];
   const edits = await Promise.all(unwanted.map((headers) => send(w.token, "PATCH", `${at}/comments/1`, { body: "changed" }, headers)));
   const removes = await Promise.all(unwanted.map((headers) => call(w.token, "DELETE", `${at}/comments/1`, none, headers)));
-  const adds = await Promise.all(unwanted.slice(0, 2).map((headers) => send(w.token, "POST", `${at}/comments`, { body: "second" }, headers)));
+  const adds = await Promise.all(unwanted.map((headers) => send(w.token, "POST", `${at}/comments`, { body: "second" }, headers)));
   const patch = await send(w.token, "PATCH", at, { title: "Two" }, { "if-none-match": "*" });
-  expect([...edits, ...removes, ...adds, patch].map((got) => [got.status, errorCode(got)])).toEqual(Array.from({ length: 9 }, () => [400, "invalid_request"]));
-  expect([...edits, ...removes].map(message)).toEqual([1, 2].flatMap(() => ["If-Match", "If-None-Match", "Idempotency-Key"].map((name) => `this endpoint takes no ${name} header`)));
+  expect([...edits, ...removes, ...adds, patch].map((got) => [got.status, errorCode(got)])).toEqual(Array.from({ length: 7 }, () => [400, "invalid_request"]));
+  expect([...edits, ...removes].map(message)).toEqual([1, 2].flatMap(() => ["If-Match", "If-None-Match"].map((name) => `this endpoint takes no ${name} header`)));
+  // Every write takes an Idempotency-Key. A comment edit or remove checks it like any other and is otherwise unchanged by it.
+  const tooLong = { "idempotency-key": "k".repeat(129) };
+  const malformed = [await send(w.token, "PATCH", `${at}/comments/1`, { body: "changed" }, tooLong), await call(w.token, "DELETE", `${at}/comments/1`, none, tooLong)];
+  expect(malformed.map((got) => [got.status, message(got)])).toEqual(Array.from({ length: 2 }, () => [400, "the Idempotency-Key header must be 1 to 128 characters"]));
+  expect((await send(w.token, "PATCH", `${at}/comments/1`, { body: "first" }, idem("k"))).status).toBe(200);
   const listed = await get(w.token, `${at}/comments`);
   expect(read(listed, object({ items: array(object({ seq: int, body: str })) }))).toEqual(some({ items: [{ seq: 1, body: "first" }] }));
   expect((await send(w.token, "POST", `${at}/comments`, { body: "first" }, idem("c1"))).status).toBe(200);
@@ -589,6 +594,8 @@ test("headers and bodies an endpoint does not take, dot names in a scope and odd
   const seqs = await Promise.all(["-1", "-0", "+1", "01", "1.0", "1e0", "0"].map((seq) => send(w.token, "PATCH", `${at}/comments/${seq}`, { body: "x" })));
   expect(seqs.map((got) => [got.status, message(got).includes("seq"), message(got).includes("namespace")])).toEqual(Array.from({ length: 7 }, () => [400, true, false]));
   expect((await send(w.token, "PATCH", `${at}/comments/1`, { body: "edited" })).status).toBe(200);
+  const keyedRemoves = [await call(w.token, "DELETE", `${at}/comments/1`, none, idem("r")), await call(w.token, "DELETE", `${at}/comments/1`, none, idem("r"))];
+  expect(keyedRemoves.map((got) => got.status)).toEqual([204, 204]);
 });
 
 test("own bug hunt: a revoke needs no expiry and holds, duplicate actions, a signed If-Match, unused headers on a read", async () => {
