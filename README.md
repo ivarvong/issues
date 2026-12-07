@@ -21,7 +21,7 @@ curl -X PATCH "$B/v1/namespaces/backend/issues/fix-login" -H "$H" -H 'If-Match: 
 curl          "$B/v1/namespaces/backend/issues?state=all" -H "$H"
 ```
 
-This is pre-release software: the shape of the API may change, and a change is announced on the repository's [GitHub issues](https://github.com/ivarvong/issues/issues). The examples below are real exchanges with the production service, captured on 2026-12-05.
+This is pre-release software: the shape of the API may change, and every change is announced on [issue #35](https://github.com/ivarvong/issues/issues/35): subscribe to it. Report problems and ask questions in a [new issue](https://github.com/ivarvong/issues/issues/new). The examples below are real exchanges with the production service, captured on 2026-12-05.
 
 **Contents:** [What you can rely on](#what-you-can-rely-on) · [Conventions](#conventions) · [Authentication](#authentication) · [Endpoints](#endpoints) · [Writes](#writes) · [Issues](#issues) · [Comments](#comments) · [Lists](#lists) · [Namespaces](#namespaces) · [Tokens](#tokens) · [Errors](#errors) · [Limits](#limits) · [Reliability](#reliability) · [For agents](#for-agents) · [Known limits](#known-limits)
 
@@ -74,10 +74,10 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 | `GET /v1/namespaces/{namespace}/issues` | `read` | | List issues |
 | `POST .../issues/{key}/comments` | `write` | optional | Add a comment |
 | `GET .../issues/{key}/comments` | `read` | | List comments |
-| `PATCH .../issues/{key}/comments/{seq}` | `write` | not taken (`400`) | Edit a comment. Idempotent as it is |
-| `DELETE .../issues/{key}/comments/{seq}` | `write` | not taken (`400`) | Remove a comment. Idempotent as it is. No body |
-| `POST /v1/tokens` | `mint` | | Mint a narrower token |
-| `POST /v1/tokens/revoke` | `admin` on scope `*` | | Revoke tokens |
+| `PATCH .../issues/{key}/comments/{seq}` | `write` | optional, changes nothing | Edit a comment. Idempotent as it is |
+| `DELETE .../issues/{key}/comments/{seq}` | `write` | optional, changes nothing | Remove a comment. Idempotent as it is. No body |
+| `POST /v1/tokens` | `mint` | not taken (`400`) | Mint a narrower token |
+| `POST /v1/tokens/revoke` | `admin` on scope `*` | not taken (`400`) | Revoke tokens |
 
 A known path with the wrong method answers `405` with an `Allow` header. A path that does not exist, including one with a trailing slash, is `404`.
 
@@ -95,7 +95,7 @@ Use a fresh key (1 to 128 characters, a UUID is ideal) for each logical write, a
 | Add a comment | `200` and that comment as it is now. If the comment has since been removed: `409`, and nothing is added | for ever |
 | Patch an issue or namespace | `200` and the thing as it is now. Nothing changes | for 24 hours (and at most its 1,024 most recent patches) |
 
-Editing or removing a comment is idempotent as it is: an edit sets the body, so sending it twice leaves the same comment, and a remove retried after it succeeded is a `204` again and changes nothing (a `seq` is never reused, so the issue knows the comment was there). Removing a `seq` that was never given is a `404`. Neither takes an `Idempotency-Key`: sending one is a `400`.
+Editing or removing a comment is idempotent as it is: an edit sets the body, so sending it twice leaves the same comment, and a remove retried after it succeeded is a `204` again and changes nothing (a `seq` is never reused, so the issue knows the comment was there). Removing a `seq` that was never given is a `404`. Both accept an `Idempotency-Key`, so one rule holds for every write: send a key. There it is checked like any other (1 to 128 characters, or `400`) and changes nothing.
 
 - A key belongs to the thing it was sent to. The same key on two issues is two writes.
 - A retry is the same key with the same body. **The same key with a different body is `422 key_reused`**, and nothing is applied: a key names one request. That includes a patch sent with the key the issue was created with. Comments have their own keys: a comment add may reuse a create or patch key. Bodies are compared as JSON values, so key order and spacing do not matter; `{"labels":["a","b"]}` and `{"labels":["b","a"]}` are different bodies.
@@ -236,7 +236,7 @@ X-Indexed: true
 
 - `body` is 1 to 65,536 characters. `author` is optional (1 to 128 characters), defaults to your token's id, and cannot be changed later.
 - `seq` counts up from 1 within an issue and is never reused. In a path it is written in plain digits: a sign, a leading zero, a fraction, an exponent or `0` (`-1`, `+1`, `01`, `1.0`, `1e0`) is a `400`.
-- Edit and remove take no `Idempotency-Key`, `If-Match` or `If-None-Match` (`400`): both are idempotent as they are, and an edit is last write wins. Add takes `Idempotency-Key` only.
+- Edit and remove take no `If-Match` or `If-None-Match` (`400`): both are idempotent as they are, and an edit is last write wins. All three take an `Idempotency-Key`; on edit and remove it changes nothing.
 - **Paging:** `per_page` is 1 to 100 (default 30), `after` is the last `seq` you have. Follow `Link: <...>; rel="next"` until a response has no `Link` header. A page also ends once it holds 1 MiB of comment text (1,048,576 bytes of bodies in UTF-8), so it can hold fewer than `per_page` comments and still have a next page; it always holds at least one. Go by the `Link` header, not by the count.
 - Adding or removing a comment changes the issue's `comment_count`, `revision` and `updated_at`. Editing one changes none of them.
 - Comments cannot be added, edited or removed in an archived namespace (`409 archived`).
@@ -273,7 +273,7 @@ An item is the issue without its `body`.
 | `per_page` | 0 to 100 | 30 |
 | `after` | the cursor from a `Link` header | |
 
-- **Paging by `sort=updated` can miss an issue that changes during the walk:** it moves behind or ahead of your cursor. It never returns one twice. To sync everything changed since a time, page with `sort=updated&direction=asc&since=<last updated_at you saw>`, and start the next sync from the last `updated_at` you read. `sort=created` does not have this problem.
+- **Paging by `sort=updated` is not a snapshot:** an issue that changes during the walk moves behind or ahead of your cursor. Walking `desc`, it can be missed; walking `asc`, it can come back a second time, with its newer revision (keep the later copy). To sync everything changed since a time, page with `sort=updated&direction=asc&since=<last updated_at you saw>`, and start the next sync from the last `updated_at` you read. `sort=created` does not have this problem.
 - **Paging:** follow `Link: <...>; rel="next"` until there is no `Link` header. A cursor belongs to the query that produced it: used with different filters or order it is a `400`.
 - **Size:** `per_page=0` returns `{"items":[],"counts":{"total":3}}`. `total` is an estimate of all issues in the namespace, whatever their state; filters do not apply to it. For an exact or filtered count, page through.
 - **`ETag`:** equal ETags mean equal responses. An ETag is specific to the exact query, so `If-None-Match` answers `304` only for the query that produced it.
@@ -490,10 +490,10 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 405 | `method_not_allowed` | The path exists, under the methods in `Allow` | |
 | 409 | `conflict` | The key exists and was created with another `Idempotency-Key`; or a comment add is retried after its comment was removed | It already happened: `GET` it |
 | 409 | `archived` | The namespace is archived | |
-| 422 | `key_reused` | This `Idempotency-Key` was already used here with a different body | Use a new key for a new write |
 | 409 | `revocation_limit` | The account already holds 1,000 single-token revocations | Revoke by time with `{"before": ...}` |
 | 412 | `precondition_failed` | `If-Match` is not the current revision | Read again, then retry |
 | 413 | `payload_too_large` | The request body is larger than 1 MiB (1,048,576 bytes), on any endpoint | Send a smaller body |
+| 422 | `key_reused` | This `Idempotency-Key` was already used here with a different body | Use a new key for a new write |
 | 500 | `internal` | A bug in the service. It is recorded | Report it |
 | 503 | `unavailable`, `list_unavailable`, `export_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry after the `Retry-After` the response carries (1 second), with backoff and the same `Idempotency-Key` |
 
@@ -522,7 +522,7 @@ There is no request rate limit today.
 
 - **A `500` is a bug.** The service is built never to answer one.
 - **A `503` means part of the service did not answer within its time bound**, so a request never hangs: a read is answered within 1 second, a write within 2 and a list within 3.5, and a server that must first load your token's revocations and the namespace's record can take up to 2.5 seconds more (3.5, 4.5 and 6 seconds at the very most). Before it answers `503` the service has already tried again where that is safe. Every `503` carries `Retry-After: 1`. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
-- **Stored data survives every deploy.** Since 2026-12-06 nothing you store is reset: a change to how data is stored is applied in place ([docs/migrations.md](docs/migrations.md)), and a deploy that would leave stored data out of reach does not pass its own gate. You can take everything out and put it back: see [Export](#export). The service is still in alpha, so the shape of the API may change, with notice on [issue #6](https://github.com/ivarvong/issues/issues/6) before it does.
+- **Stored data survives every deploy.** Since 2026-12-06 nothing you store is reset: a change to how data is stored is applied in place ([docs/migrations.md](docs/migrations.md)), and a deploy that would leave stored data out of reach does not pass its own gate. You can take everything out and put it back: see [Export](#export). The service is still in alpha, so the shape of the API may change, with notice on [issue #35](https://github.com/ivarvong/issues/issues/35) before it does: subscribe to it.
 - **Objective:** 99.9% of requests answered without a server error while the service is in alpha, and 99.99% at release.
 - **Typical latency** inside the service: read 7 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 500 ms for the list index, and normally hears back in about 70 ms). Reuse connections: a new connection (TCP and TLS) added 42 to 47 ms at the median in our measurements, more than the read itself. Many HTTP clients close a connection idle for a few seconds (Node's `fetch` after 4), so a client that calls less often than that pays it every time unless its keep-alive is lengthened.
 
@@ -531,7 +531,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 ## For agents
 
 - **Derive keys from something stable** in your task (a ticket id, a slug). Re-running your work then addresses the same issues and creates no duplicates.
-- **One fresh UUID per logical write** as `Idempotency-Key`, on every write, re-sent on every retry of that write.
+- **One fresh UUID per logical write** as `Idempotency-Key`, on every write to a namespace, an issue or a comment, re-sent on every retry of that write. (Minting and revoking a token take none.)
 - **`409 conflict` on create means it already exists.** Read it and carry on. It is not a failure of your run.
 - **To change an issue based on what it says:** `GET`, then `PATCH` with `If-Match` set to its `ETag`. On `412`, start again from the `GET`.
 - **To list what you just wrote,** list, and if the write is missing list again, until 10 seconds have passed since the write answered (20 once the index has more than 8 shards). It is nearly always in the first list. To check one write, `GET` the issue: that is always current. If a write answered `X-Indexed: false`, `GET` that issue once first: any request to an issue makes it send its index entry again.

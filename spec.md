@@ -12,6 +12,7 @@ Build an issue tracker API on Cloudflare Workers and Durable Objects in which ev
 - Bearer token auth with scopes at any of the three levels.
 - Create, read, edit, close and reopen issues. Add, edit and remove comments.
 - List, filter, count and paginate issues in a namespace. List namespaces in an account.
+- Export everything an account holds, a page at a time, in a form that can be restored.
 - A per-namespace pool of index shards that grows without moving rows.
 - Telemetry and tests that verify the touch ledger and the invariants.
 
@@ -29,8 +30,8 @@ Build an issue tracker API on Cloudflare Workers and Durable Objects in which ev
 | 1 | Functional core and the interleaving checker, with no Durable Object code |
 | 2 | `IssueDO`, `IndexShard`, gateway and cached list on a fixed pool of two shards |
 | 3 | Tokens and `NamespaceDO` |
-| 4 | `AccountConfigDO`, pool growth, sealing, two-choice placement, re-homing |
-| 5 | Telemetry attributes, invariant queries, canary, audit call |
+| 4 | `AccountConfigDO`, pool growth, sealing, random placement, revocation |
+| 5 | Telemetry attributes, invariant queries, canary, audit call, export |
 
 Each phase has acceptance checks in the Build phases section. Do not start a phase until the previous one passes.
 
@@ -59,14 +60,13 @@ The design is a virtual-actor system of record per entity, with asynchronously m
 | System of record | System of record | The only place an issue can be changed |
 | Index shard | Partitioned secondary index | A Durable Object holding list rows for the issues homed there |
 | Pool | Partition set | The index shards of one namespace, never fewer than two |
-| Home shard | Partition assignment | The one shard holding an issue's row |
+| Home shard | Partition assignment | The one shard holding an issue's row, chosen at its first put and kept for life |
 | Index sync | Transactional outbox | Issue commits first, then its row is sent, tracked by `indexed_revision` |
 | Revision | Version for optimistic concurrency | Counter bumped on every change to an issue |
 | Create token | Idempotency key | Makes a retried create return the original result |
 | Fan-out | Scatter-gather | A list reading every shard in the pool and merging |
-| Two-choice placement | Power of two choices | Send a new row to the less loaded of two random shards |
+| Placement | Random partition assignment | A new row's home is one writable shard chosen at random |
 | Pool record | Membership view with an epoch | Versioned list of a pool's listable and writable shards |
-| Re-homing | Lazy shard migration | Moving one issue's row to another shard |
 | Collapsing | Request coalescing | Concurrent cache misses share one execution |
 | Control plane | Control plane, static stability | `AccountConfigDO`, read through a long-lived cache with defaults |
 | Touch ledger | Per-operation fan-out budget | The table of which objects each operation may touch |
@@ -88,9 +88,9 @@ Every change must keep these. If a task seems to require breaking one, stop and 
 11. **One alarm, for one purpose.** An entity arms a Durable Object alarm when a row leaves for its shard and cancels it when the shard confirms. If the confirmation never comes, the alarm sends the row again, at waits that double with the age of the change, for at most an hour. Nothing else uses alarms. (Until 2026-12-05 this rule was "no alarms", and a lost put stayed unlisted until a request happened to touch the entity. Only the entity knows its row was never confirmed, so only the entity can repair it.)
 12. **Immutable or mutable, never both.** R2 objects and `newUniqueId` objects are write-once and may be cached forever. Anything that changes lives in an `idFromName` object.
 13. **The ledger is the contract.** An operation may touch only what the touch ledger allows, and tests enforce it.
-14. **Cloudflare only.** Workers, Durable Objects, Workers Cache, R2 and Workers Observability.
+14. **Cloudflare only.** Workers, Durable Objects, Workers Cache, R2, Pipelines and Workers Observability.
 15. **No collection in an entity.** No Durable Object holds a collection that grows with the number of its children. Every such collection is a pool of index shards. An entity's object holds only that entity. Comments inside `IssueDO` are the one accepted exception.
-16. **Every shared object is bounded.** An index shard seals at its row cap. Config records have fixed maximum sizes. Isolate-memory caches have a maximum entry count with eviction.
+16. **Every shared object is bounded.** An index shard seals at its byte cap. Config records have fixed maximum sizes. Isolate-memory caches have a maximum entry count with eviction.
 
 ## Anti-patterns
 
@@ -116,7 +116,7 @@ Each of these looks reasonable and breaks a rule. Do not introduce any of them, 
 | Write the index before the entity, or write both independently from the Worker | A failure leaves a listed row with no entity, or two copies that disagree | Entity commits, then the entity sends its row |
 | Send index writes from the Worker in `waitUntil` | Nothing durable records that the write is owed | The entity tracks `indexed_revision` and retries |
 | Decide which write wins by timestamp | Clocks differ between objects | Compare revisions |
-| Keep several versions of a row across shards and deduplicate on read | Filters, paging and counts each see only one version and return wrong results | One home shard. Duplicates exist only during a re-home |
+| Keep several versions of a row across shards and deduplicate on read | Filters, paging and counts each see only one version and return wrong results | One home shard, for life |
 | Use alarms for anything but the index retry | It hides work from the request that caused it | The one exception is rule 11 |
 | Put decision logic in a Durable Object class, or read the clock or random numbers in `core` | The checker cannot explore it and tests cannot replay it | Pure transition functions with `now` and random values passed in |
 
@@ -126,7 +126,7 @@ Each of these looks reasonable and breaks a rule. Do not introduce any of them, 
 | --- | --- | --- |
 | Run a pool with one shard | That shard can block every write to the pool | At least two writable shards |
 | Place rows by `hash(key) % n`, consistent hashing or key ranges | Changing the shard count then moves rows or needs a split protocol | Random placement with the home shard stored in the entity |
-| Pick the least loaded shard across the whole pool | Every isolate holds the same stale view and picks the same shard | The less loaded of two random shards |
+| Pick the least loaded shard across the whole pool | Every isolate holds the same stale view and picks the same shard | One writable shard chosen at random |
 | Open a new shard for writes in one step | A lister with an older pool record misses its rows | Listable first, acknowledged by every shard, then writable |
 | Return a partial list when a shard fails | Callers cannot tell that rows are missing | Fail the request and let `stale-if-error` serve the last good page |
 | Page with `page=N` or an offset | Cost grows with depth and pages shift under writes | Keyset cursor from the last row |
@@ -139,7 +139,7 @@ Each of these looks reasonable and breaks a rule. Do not introduce any of them, 
 | Cache a mutable response without a stated bound | Staleness becomes unbounded by accident, most often through `stale-if-error` | Derive every header from a written bound |
 | Use `s-maxage`, `must-revalidate` or `proxy-revalidate` | They switch off stale serving | `max-age` with explicit stale windows |
 | Rely on purge for correctness | Purge is rate limited and not guaranteed immediate | Purge is an optimization. The TTL is the guarantee |
-| Put list parameters in a query string | Whether the query string is in the cache key is not documented | Build the full path in the gateway |
+| Pass the client's query string through to a cached entrypoint | The query string is part of the cache key and its order matters, so one list is cached many times, and a parameter the gateway did not check reaches the fan-out | Build the canonical path in the gateway: named parameters in one fixed order |
 | Send `Authorization` to a cached entrypoint, or expose one publicly | The request bypasses the cache, or private data is served without auth | Authenticate in the gateway, then call through `ctx.exports` |
 | Use the Cache API in place of Workers Cache | It does not coalesce concurrent requests | Cached entrypoints |
 | Overwrite an R2 object, or use a key such as `latest` | The response can then never be cached forever | Write-once keys. The changing pointer lives in a Durable Object |
@@ -169,13 +169,14 @@ There are three levels, and every object's name is a pure function of the accoun
 
 | Class | `idFromName` argument |
 | --- | --- |
-| `IssueDO` | `issue:{account}/{namespace}/{key}` |
-| `NamespaceDO` | `namespace:{account}/{namespace}` |
-| `IndexShard`, issues of a namespace | `idx:{account}/{namespace}#{n}` |
-| `IndexShard`, namespaces of an account | `idx:{account}#{n}` |
-| `AccountConfigDO` | `account:{account}` |
+| `IssueDO` | `issue:{epoch}/{account}/{namespace}/{key}` |
+| `NamespaceDO` | `namespace:{epoch}/{account}/{namespace}` |
+| `IndexShard`, issues of a namespace | `idx:{epoch}/{account}/{namespace}#{n}` |
+| `IndexShard`, namespaces of an account | `idx:{epoch}/{account}#{n}` |
+| `AccountConfigDO` | `account:{epoch}/{account}` |
+| `FlagReplicaDO` | `flags-0`, `flags-1`, `flags-2` |
 
-`{namespace}` and `{key}` are always the normalized forms. `{n}` is a decimal shard number starting at 0.
+`{namespace}` and `{key}` are always the normalized forms. `{n}` is a decimal shard number starting at 0. `{epoch}` is `EPOCH` in `core/names.ts`, frozen at 9: stored data survives every deploy, so no change may give an existing object a new name ([docs/migrations.md](docs/migrations.md)). Each object is created in its jurisdiction: a namespace's issues and shards in the namespace's, the account's objects in the account's (the `jurisdiction` claim).
 
 ### Names
 
@@ -234,6 +235,8 @@ Tokens are stateless signed bearer tokens. Verifying one on a warm isolate perfo
 | `token_id` | string | Token ID, a v4 UUID |
 | `ancestors` | string array | The IDs of the tokens it descends from, oldest first. Empty for a root (a token minted by a magic token). At most 8 |
 | `account` | string | Account ID |
+| `jurisdiction` | string | `eu`, `us`, `fedramp`, or empty. Where the account's objects live, and the default for its namespaces. Set only when a magic token mints a root, and inherited unchanged |
+| `location_hint` | string | A location hint, or empty. Best effort, set and inherited like `jurisdiction` |
 | `scope` | string | `*`, `{namespace}` or `{namespace}/{key}`, normalized |
 | `actions` | string array | Any of `read`, `write`, `admin`, `mint` |
 | `issued_at` | number | Issued at, milliseconds |
@@ -265,7 +268,7 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 
 ### Minting
 
-`POST /v1/tokens` with `{account?, scope, actions, ttl_seconds}`.
+`POST /v1/tokens` with `{account?, scope, actions, ttl_seconds, jurisdiction?, location_hint?}`. `ttl_seconds` is 1 to 7,776,000 (90 days). `jurisdiction` and `location_hint` are accepted only from a magic token.
 
 - **Magic tokens:** the secret `MAGIC_TOKEN_HASHES` holds SHA-256 hashes of root tokens. A magic token may mint any token for any `account`. Compare hashes in constant time.
 - **Ordinary tokens** need `mint`. The new token must have the same `account`, a scope equal to or inside the minter's, actions that are a subset of the minter's, and an expiry no later than the minter's.
@@ -277,7 +280,7 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 - `{token_id}` covers that token and every token that lists it in `ancestors`.
 - `{before}` is an ISO 8601 timestamp with a zone, read to the millisecond; a number is `400`, as is a time more than 60 seconds ahead; a time slightly ahead is taken as now. It covers every token whose `root_issued_at` is strictly before it. Rotation: mint a replacement root, revoke `before` its `issued_at` (returned at mint). The replacement's family lives and every family rooted earlier ends. `before` is exclusive and root issue times are not unique (minting writes nothing, so nothing could make them so): two roots issued in the same millisecond carry the same `root_issued_at`, that time as `before` keeps both families, and any later time ends both. They are separated by `token_id` only. The mint response carries `issued_at`, so an operator can see that two are equal.
 - The mint response carries `issued_at` and `expires_at`, and the revoke response `revoked_before`, as ISO 8601 timestamps.
-- `AccountConfigDO` stores `revoked_before` (milliseconds, only ever raised) and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes.
+- `AccountConfigDO` stores `revoked_before` (milliseconds, only ever raised) and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes. The table holds at most 1,000 entries (`LIMITS.max_revoked`): a revoke past that is `409 revocation_limit`, and revoking by time still works.
 - The record carries a `version` that rises with every revoke. An isolate never replaces the copy it holds with one of a lower version: a read that began before a revoke and lands after it changes nothing. The namespace record is ordered the same way, by the namespace object's `revision`.
 - The gateway reads the record through a cached entrypoint with `max-age=2, stale-while-revalidate=3, stale-if-error=3600` (`CACHE_REVOCATIONS` in `src/settings.ts`), and also decides by its own copy for up to 25 seconds (`LIMITS.trust_ms`), reading it again behind the answer once it is 1 second old: 30 seconds in all, and about 6 on a busy isolate. When the record cannot be read, `stale-if-error` serves the last copy for an hour and an isolate uses its own last copy for up to an hour after that, so a revocation that had not spread can stay out of force for up to 2 hours.
 - After a revoke, purge the record's cache tag, best effort.
@@ -300,7 +303,7 @@ This surface is a public API with version skew: an object can run the code of th
 ```ts
 type Outcome =
   | 'ok' | 'conflict' | 'not_found' | 'precondition_failed'
-  | 'busy' | 'sealed' | 'stale_revision' | 'archived';
+  | 'stale_revision' | 'archived' | 'key_reused';
 
 type Touched = { cls: string; name: string }[];
 
@@ -322,19 +325,21 @@ interface Row {
 ### IssueDO
 
 ```ts
-create(i: { account; namespace; key; display_key; create_token; creator;
-            title; body; labels; assignee; shards: [string, string] })
+create(i: { account; namespace; key; display_key; create_token; hash; creator;
+            title; body; labels; assignee; shards: string[]; archived; await_index })
   : { outcome; issue?; indexed: boolean; touched }
 get(): { outcome; issue?; touched }
-patch(i: { if_revision?: number; title?; body?; state?; labels?; assignee?;
-           shards: [string, string] })
+patch(i: { op; hash; if_revision?: number; change: { title?; body?; state?; labels?; assignee? };
+           shards: string[]; archived; await_index })
   : { outcome; issue?; indexed: boolean; touched }
-addComment(i: { author; body }): { outcome; comment?; touched }
-editComment(seq: number, i: { body }): { outcome; comment?; touched }
-removeComment(seq: number): { outcome; touched }
-listComments(i: { after?: number; limit: number }): { outcome; comments; touched }
-ensureIndexed(i: { shards: [string, string] }): { outcome; indexed: boolean; touched }
+addComment(i: { op; hash; author; body; archived; await_index }): { outcome; comment?; touched }
+editComment(i: { op; seq; body; archived }): { outcome; comment?; touched }
+removeComment(i: { op; seq; archived; await_index }): { outcome; touched }
+listComments(i: { after: number; limit: number }): { outcome; comments; more: boolean; touched }
+audit(i: { shard; revision }): { verdict; revision; indexed_revision }   // NamespaceDO has it too
 ```
+
+`shards` holds the one shard the gateway chose (empty when the pool record has none writable); the entity uses it only when it has no home yet. `op` is the request's `Idempotency-Key` (or one made up for it) and `hash` identifies the request, so the same key with a different request is `key_reused`. Every method is idempotent, so the runtime may run it twice. Calls also carry the gateway's request id and the fault rules armed for the request ([docs/chaos.md](docs/chaos.md)).
 
 ```sql
 -- Written once at create. Never updated, never deleted.
@@ -360,9 +365,8 @@ CREATE TABLE issue (
   comment_count INTEGER NOT NULL DEFAULT 0,
   next_comment_seq INTEGER NOT NULL DEFAULT 1,
   revision INTEGER NOT NULL,
-  shard TEXT,                          -- home shard name
-  indexed_revision INTEGER NOT NULL DEFAULT 0,
-  pending_remove TEXT                  -- old home shard during a re-home
+  shard TEXT,                          -- home shard name, set once
+  indexed_revision INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE comment (
@@ -374,15 +378,14 @@ CREATE TABLE comment (
 ### IndexShard
 
 ```ts
-put(row: Row): { outcome; pool_version; load: { writes_per_s; rows }; touched }
-remove(id: string, revision: number): { outcome; pool_version; touched }
-top(q: { order: 'created' | 'updated'; dir: 'asc' | 'desc';
-         state?; label?; assignee?; creator?;
-         after?: [number, string]; since?: number; limit: number })
+put(i: { shard; row: Row }): { outcome; pool_version; load: { writes_per_s; bytes }; rows; touched }
+top(i: { shard; q: { order: 'created' | 'updated'; dir: 'asc' | 'desc';
+                     filter: { state?; label?; assignee?; creator?; since? };
+                     after?: [number, string]; limit: number } })
   : { outcome; rows: Row[]; version; pool_version; touched }
-summary(): { outcome; version; pool_version; counts: Record<string, number>;
-             rows; writes_per_s; writable: boolean; touched }
-setPool(i: { pool_version: number; writable: boolean }): { outcome; touched }
+summary(i: { shard }): { outcome; version; pool_version; counts: Record<string, number>;
+                         rows; writes_per_s; writable: boolean; touched }
+setPool(i: { shard; pool_version: number; writable: boolean }): { outcome; touched }
 ```
 
 ```sql
@@ -405,26 +408,26 @@ CREATE TABLE meta (
 );
 ```
 
-A shard created by its first call starts with `version = 0`, `pool_version = 0`. Shards numbered 0 and 1 start with `writable = 1`. All others start with `writable = 0`.
+A shard created by its first call starts with `version = 0`, `pool_version = 0`. Shards numbered 0 and 1 start with `writable = 1`. All others start with `writable = 0`. There is no `remove`: a row stays in its home shard for the life of its entity, replaced only by newer revisions.
 
 ### NamespaceDO
 
 ```ts
-create(i: { account; namespace; display_name; create_token; creator; shards: [string, string] })
+create(i: { account; namespace; display_name; create_token; hash; creator; place; shards: string[] })
   : { outcome; namespace?; indexed: boolean; touched }
 get(): { outcome; namespace?; touched }
-patch(i: { if_revision?: number; archived?: boolean; shards: [string, string] })
+patch(i: { op; hash; if_revision?: number; archived?: boolean; shards: string[] })
   : { outcome; namespace?; indexed: boolean; touched }
 ```
 
-Its storage is one row with the same outbox columns as `issue`: `revision`, `shard`, `indexed_revision`, `pending_remove`. It reuses the index sync code unchanged.
+Its storage is one row with the same outbox columns as `issue`: `revision`, `shard`, `indexed_revision`. It reuses the index sync code unchanged. `place` (jurisdiction and location hint) is set at create and never changes.
 
 ### AccountConfigDO
 
 ```ts
-getPool(pool: string): { outcome; record: PoolRecord; touched }
-grow(pool: string, seen_version: number): { outcome; record: PoolRecord; touched }
-seal(pool: string, shard: string): { outcome; record: PoolRecord; touched }
+getPool(i: { pool }): { outcome; record: PoolRecord; touched }
+grow(i: { pool; seen_version: number }): { outcome; record: PoolRecord; touched }
+seal(i: { pool; shard }): { outcome; record: PoolRecord; touched }
 getRevocations(): { outcome; version: number; revoked_before: number; revoked: string[]; touched }
 revoke(i: { token_id?: string; before?: number }): { outcome; touched }   // before: milliseconds
 
@@ -432,7 +435,9 @@ interface PoolRecord {
   version: number;
   listable: string[];   // shard names
   writable: string[];   // subset of listable
-  step?: { target_version: number; pending_acks: string[] };  // growth in progress
+  growth:               // what a growth in progress still waits for
+    | { t: 'stable' }
+    | { t: 'announcing' | 'opening'; fresh: string[]; pending: string[] };
 }
 ```
 
@@ -463,36 +468,49 @@ All paths are under `/v1`, take `Authorization: Bearer {token}`, and return JSON
 | `POST /namespaces/{namespace}/issues/{key}/comments` | `write` | Add a comment |
 | `PATCH /namespaces/{namespace}/issues/{key}/comments/{seq}` | `write` | Edit a comment |
 | `DELETE /namespaces/{namespace}/issues/{key}/comments/{seq}` | `write` | Remove a comment |
+| `GET /namespaces/{namespace}/audit` | `admin` | Compare one page of one index shard with its entities (see Canary and audit) |
+| `GET /export` | `read`, scope `*` | Everything the account holds, a page at a time ([docs/export.md](docs/export.md)) |
+| `GET`, `PUT /flags` | operator | The global feature-flag ruleset ([docs/flags.md](docs/flags.md)) |
+| `GET`, `PUT /accounts/{account}/flags` | operator | One account's flag overrides |
+| `GET`, `PUT`, `DELETE /faults` | operator | The fault rules; `DELETE` is the kill switch ([docs/chaos.md](docs/chaos.md)) |
 
-There is no `DELETE` for issues or namespaces.
+There is no `DELETE` for issues or namespaces. "Operator" is a magic token: it mints for any account and reads and writes flags and faults, and any other token gets `403` there. A known path with another method is `405` with `Allow`, `HEAD` and `OPTIONS` included: the service sends no CORS headers.
 
 ### Headers
 
 | Header | Direction | Meaning |
 | --- | --- | --- |
-| `Idempotency-Key` | request | Required on every create. Stored as the create token |
-| `If-Match` | request | Optional on `PATCH`. The quoted revision the client last saw |
-| `If-None-Match` | request | Optional on `GET`. Returns `304` when unchanged |
-| `ETag` | response | The quoted revision of an issue, or the version hash of a list |
+| `Idempotency-Key` | request | 1 to 128 characters. Required on every create, where it is stored as the create token. Accepted on every other write, so a client can send one on every write: on a patch or a comment add it makes a retry a replay; on a comment edit or remove it is checked like any other and changes nothing, because both are idempotent as they are. Refused (`400`) on reads, token mint and revoke, and the operator endpoints |
+| `If-Match` | request | Optional on `PATCH` of an issue or a namespace: the quoted revision the client last saw (`*` matches any). Required on the operator's flag and fault writes. Refused elsewhere, a create included |
+| `If-None-Match` | request | Optional on `GET`. Returns `304` when unchanged. Accepted on a create, where it adds nothing |
+| `ETag` | response | The quoted revision of an issue or a namespace, or the version hash of a list |
 | `X-Indexed` | response | `false` when a write committed but no shard acknowledged its row |
 | `Link` | response | `rel="next"` with the next cursor, when more rows exist |
+| `Retry-After` | response | `1`, on every `503` |
+
+A header an endpoint does not take is a `400` that names it, as an unknown field is.
 
 ### List parameters
 
-`state` (`open`, `closed`, `all`; default `open`), `labels` (one label), `assignee`, `creator`, `sort` (`created` or `updated`; default `created`), `direction` (`asc` or `desc`; default `desc`), `since` (ISO time, with `sort=updated`), `per_page` (0 to 100; default 30), `after` (opaque cursor). `per_page=0` returns counts only.
+`state` (`open`, `closed`, `all`; default `open`), `labels` (one label), `assignee`, `creator`, `sort` (`created` or `updated`; default `created`), `direction` (`asc` or `desc`; default `desc`), `since` (ISO time: updated at or after it, with either `sort`), `per_page` (0 to 100; default 30), `after` (opaque cursor, valid only for the query that produced it). `per_page=0` returns counts only. The namespace list takes the same parameters except `labels` and `assignee`, with `state` `active`, `archived` or `all` (default `all`). Any other parameter is a `400` that lists the known ones.
 
 ### Status codes
 
 | Code | Outcome | When |
 | --- | --- | --- |
-| `200`, `201` | `ok` | Success. A repeated create with the same key and token returns `200` with the stored object |
+| `200`, `201`, `204` | `ok` | Success. A replayed create, comment add or patch (same key, same request) returns `200` with the thing as it is now. `204`: a comment removed, again on a repeat |
 | `304` | `ok` | `If-None-Match` matched |
-| `400` | none | Invalid name, body or parameter |
+| `400` | none | Invalid name, body, parameter, header or comment `seq`; a header the endpoint does not take; a create with no `Idempotency-Key` |
 | `401`, `403` | none | Token invalid, expired or revoked. Token valid but not allowed |
-| `404` | `not_found` | The issue or namespace does not exist |
-| `409` | `conflict`, `archived` | Key taken with a different token. Namespace archived |
+| `404` | `not_found` | The namespace, issue, comment or path does not exist |
+| `405` | none | The path exists, under the methods in `Allow` |
+| `409` | `conflict`, `archived` | Key taken by a create with a different token, or a comment add retried after its comment was removed. Namespace archived. Also `revocation_limit`, and an operator write lost to a concurrent one |
 | `412` | `precondition_failed` | `If-Match` did not match the current revision |
-| `503` | none | Revocation record unavailable, or a list could not be completed |
+| `413` | none | The request body is over 1 MiB, on any endpoint; it is not read past the cap |
+| `422` | `key_reused` | The `Idempotency-Key` was already used here with a different request |
+| `503` | none | A call did not answer within its time bound: `unavailable`, `list_unavailable`, `export_unavailable`, `revocations_unavailable`. Always with `Retry-After: 1` |
+
+A `500` is a bug: the service is built never to answer one.
 
 Errors use `{"error": {"code": "...", "message": "..."}}`, where `code` is the outcome value or a short fixed string.
 
@@ -502,18 +520,19 @@ Errors use `{"error": {"code": "...", "message": "..."}}`, where `code` is the o
 
 ### Size limits
 
-The gateway validates sizes before calling an entity and answers `400` when one is exceeded.
+The gateway validates sizes before calling an entity and answers `400` when one is exceeded. Characters are Unicode code points.
 
 | Field | Limit |
 | --- | --- |
 | Issue title | 256 characters |
-| Issue body | 1 MB |
-| Comment body | 1 MB |
+| Issue body | 65,536 characters |
+| Comment body | 65,536 characters |
 | Labels | 20 per issue, 64 characters each |
 | `assignee`, `creator`, comment `author` | 128 characters |
 | `Idempotency-Key` | 128 characters |
+| Request body | 1 MiB (`LIMITS.body_bytes`); past it `413`, before anything is parsed |
 
-The body limits keep every row under SQLite's per-row size limit in a Durable Object. Confirm that limit in the Durable Objects documentation and lower these values if needed. There is no cap on the number of comments per issue.
+The body limits keep every row far under SQLite's per-row limit in a Durable Object (2 MB): 65,536 characters are at most 256 KiB of UTF-8. There is no cap on the number of comments per issue; a page of comments ends at 1 MiB of bodies (`LIMITS.comment_page_bytes`).
 
 ## Behavior
 
@@ -523,50 +542,50 @@ Every write commits in the entity first and then sends its row to one index shar
 
 1. Verify the token and authorize against the resource path. (A read of one thing is started while the revocation record is still being read, and released once the token has passed: see Verification.)
 2. Normalize the namespace and key.
-3. For writes, read the cached namespace record. Answer `404` if it does not exist and `409 archived` if it is archived.
-4. For calls that may send a row, read the cached pool record and choose two distinct writable shards with two-choice placement.
-5. Call the `IssueDO` by name.
+3. Read the cached namespace record: it says where the namespace lives. Answer `404` if it does not exist. For writes, an archived namespace is `409 archived` (a replay of a write already made is still answered).
+4. For calls that may send a row, read the cached pool record and choose one writable shard at random.
+5. Call the `IssueDO` by name, in the namespace's jurisdiction.
 
 ### Create
 
-1. If a row exists with the same `create_token`, return it with `ok`. With a different token, return `conflict`.
+1. If a row exists with the same `create_token` and the same request, return it with `ok`. With the same token and another request, return `key_reused`. With a different token, return `conflict`.
 2. Insert the row with `revision = 1`, `created_at` and `updated_at` set to now.
-3. Run index sync and wait for it, up to 200 ms in total.
+3. Run index sync and wait for it, up to 500 ms in total (`awaited_create_ms`).
 4. Return the issue, with `indexed` reporting whether a shard acknowledged revision 1.
 
 ### Patch
 
-1. If `if_revision` is given and differs from `revision`, return `precondition_failed`.
-2. Apply the changes, bump `revision`, set `updated_at`.
-3. If only `body` changed, return. Otherwise run index sync and wait up to 200 ms.
+1. If the patch log holds `op` with the same request, it is a replay: return the issue as it is, changing nothing. With another request, return `key_reused`. The log keeps a key for 24 hours and at most 1,024 patches.
+2. If `if_revision` is given and differs from `revision`, return `precondition_failed`.
+3. Apply the changes. If nothing changed, record `op` and return. Otherwise bump `revision`, set `updated_at`, and record `op`.
+4. Run index sync and wait up to 200 ms (`awaited_put_ms`). A body-only change sends its row too: the row carries `revision` and `updated_at`, which `since` and `sort=updated` read.
 
 ### Comments
 
-Adding or removing a comment changes `comment_count` and `updated_at` and bumps `revision`. Editing a comment body changes nothing listed and does not bump `revision`. Index sync runs but is not awaited.
+Adding or removing a comment changes `comment_count` and `updated_at` and bumps `revision`, and index sync runs and is waited for up to 200 ms, as for a patch. Editing a comment body changes nothing listed and does not bump `revision`. An add is made idempotent by its key, stored with the comment: a retry returns that comment, or `conflict` if it has since been removed. An edit and a remove are idempotent as they are: an edit sets the body, and removing a `seq` below `next_comment_seq` that holds no comment answers as removed. They accept an `Idempotency-Key` like every write, check its length, and otherwise ignore it.
+
+Waiting for the index on a write is the `index_await_put` flag, on by default ([docs/flags.md](docs/flags.md)).
 
 ### Index sync
 
 At most one shard call is in flight per entity.
 
-1. If nothing is in flight and `indexed_revision < revision`, build a `Row` from current state and call `put` on the home shard, or on the first candidate if there is no home shard yet.
+1. If nothing is in flight and `indexed_revision < revision`, build a `Row` from current state and call `put` on the home shard. With no home shard yet, take the shard the gateway chose, store it as the home first, and put there.
 2. If a call is in flight, do nothing.
-3. On `ok` or `stale_revision`, set `shard` to that shard and `indexed_revision` to the revision sent. If `revision` has advanced, go to step 1.
-4. On `busy`, `sealed`, an error or a timeout, re-home.
+3. On `ok` or `stale_revision`, set `indexed_revision` to the revision sent. If `revision` has advanced, go to step 1. Once caught up, cancel the retry alarm.
+4. On an error or a timeout, stay behind. The alarm armed when the put left sends it again (rule 11).
 5. A caller waiting on revision `r` is released when `indexed_revision >= r` or its time limit passes.
 
-On every request to the entity, if `indexed_revision < revision` or `pending_remove` is set and nothing is in flight, start index sync. This is the only repair mechanism inside the object.
+On every request to the entity, if `indexed_revision < revision` and nothing is in flight, start index sync. With the alarm, this is the only repair mechanism, and it is inside the object.
 
-### Re-homing
+### One home for life
 
-1. Call `put` on the next candidate shard that is not the current home.
-2. On `ok`, set `pending_remove` to the old home if there was one, set `shard` to the new one, and set `indexed_revision`.
-3. Call `remove(id, revision)` on `pending_remove`. On `ok` or `not_found`, clear it. On failure, leave it for the next request.
-4. If no candidate accepts the row, stop. The entity stays at `indexed_revision < revision`.
+An entity's home shard is chosen once, at its first put, and never changes. A shard never refuses a put, so nothing is ever moved: a full shard only leaves `writable` (no new homes are chosen there) and keeps taking puts for the rows homed in it. While a home shard is down its rows' changes wait, and the alarm sends them when it returns.
 
 ### Shard semantics
 
-- **`put`:** if the stored row's revision is greater than or equal to the incoming one, return `stale_revision` and change nothing. If the ID is new and `writable = 0`, return `sealed`. If the write rate is over budget and the ID is new, return `busy`. Otherwise replace the row, its `label` rows and the `count` rows in one transaction, and bump `version`.
-- **`remove`:** delete the row only if its stored revision is less than or equal to the given one. Adjust labels and counts, and bump `version`.
+- **`put`:** if the stored row's revision is greater than or equal to the incoming one, return `stale_revision` and change nothing. Otherwise replace the row, its `label` rows and the `count` rows in one transaction, bump `version`, and return `ok`. A put is never refused.
+- **After a put** the shard reports its load (`writes_per_s`, `bytes`). At the byte cap it sets `writable = 0` and asks `AccountConfigDO` to seal it. At 80% of the cap, or over the write budget, it asks for growth, once per pool version.
 - **Every response** carries `pool_version`.
 
 ### Time
@@ -587,9 +606,9 @@ A list reads every listable shard in the pool through a cached entrypoint and me
 
 The gateway calls the cached entrypoints through `ctx.exports`, with no `Authorization` header, on a path it builds itself:
 
-`/list?pool=…&sort=…&direction=…[&state][&labels][&assignee][&creator][&since]&per_page=…[&after][&read]&max_age=…&jurisdiction=…&location_hint=…` (named parameters in this fixed order; unset ones are absent)
+`/list?pool=…&sort=…&direction=…[&state][&labels][&assignee][&creator][&since]&per_page=…[&after]&max_age=…&jurisdiction=…&location_hint=…` (named parameters in this fixed order; unset ones are absent)
 
-Empty values are written as `-`. This path is the cache key. Do not put any parameter in a query string.
+This path, query string included, is the cache key, and the order of its parameters matters (measured: [notebook/2026-12-05-platform-facts.md](notebook/2026-12-05-platform-facts.md)). Only the gateway builds it, from parameters it has validated; a client's query string never reaches a cached entrypoint.
 
 ### Fan-out
 
@@ -602,7 +621,7 @@ Empty values are written as `-`. This path is the cache key. Do not put any para
 
 ### Cursor
 
-Base64url of `[sort value, id]` for the last row returned. Shards continue strictly after it. For `per_page=0`, call `summary` on every shard and sum the counts.
+Base64url of `[sort value, id]` for the last row returned. Shards continue strictly after it. The client sees it prefixed with a hash of the query's filters and order, so a cursor used with another query is `400`. For `per_page=0`, call `summary` on every shard and sum the counts.
 
 ### Cache headers
 
@@ -643,25 +662,24 @@ There is no read token. A write answers `X-Indexed`, and the bound a client is g
 ### Static stability
 
 - A pool with no record is version 0 with shards 0 and 1. Callers construct this default locally when a fetch fails and nothing is cached.
-- A stale pool record is always safe for writers. Any shard ever in the pool accepts edits to its rows, and a sealed shard answers `sealed`.
+- A stale pool record is always safe for writers. Every shard accepts every put, so the worst a writer with an old record does is home a new issue on a shard that has since been sealed, which still lists it.
 - A stale pool record is made safe for listers by the version echo in the fan-out steps.
 - When `AccountConfigDO` is unavailable, creates, edits, reads and lists continue. Growth and sealing bookkeeping pause.
 
 ### Placement
 
-For each call that may send a row, the gateway picks two distinct writable shards at random and orders them by load, lower first.
+For each call that may send a row, the gateway picks one writable shard at random from the pool record it holds.
 
-- Load is `writes_per_s`, with `rows` as the tie-break, taken from the most recent response from each shard and held in isolate memory.
-- A shard with no load data counts as load 0.
-- The pair is passed to the entity as `shards`. The entity uses them only when it has no home shard or must re-home.
+- No load data is kept or compared: every isolate would hold the same stale view and pick the same shard. Load is handled by the pool instead: a shard over its write budget or near its byte cap asks for growth, and a full one is sealed.
+- The shard is passed to the entity as `shards`. The entity uses it only when it has no home shard yet.
 
 ### Limits
 
 | Limit | Value | Effect |
 | --- | --- | --- |
-| Write budget | 80 writes/s over 30 s | Above it, the shard answers `busy` for new IDs and requests growth |
-| Row cap | 1,000,000 rows or 2 GB | At the cap, the shard seals itself |
-| Growth threshold | 80% of the row cap | The shard requests growth before it seals |
+| Write budget | 300 writes/s over 30 s | Above it, the shard requests growth. It still accepts every put |
+| Byte cap | 2 GiB of database | At the cap, the shard leaves `writable` and asks to be sealed. It still accepts puts for its rows |
+| Growth threshold | 80% of the byte cap | The shard requests growth before it seals |
 | Cache switch | `k > 8` | List responses move from `max-age=0` to `max-age=5` |
 | Awaited put | 200 ms (500 ms on a create) | Time a write waits for its row to be acknowledged |
 
@@ -673,17 +691,17 @@ Every RPC also has a time bound there (`rpc_*`), set near the call's measured p9
 
 A pool doubles. `grow(pool, seen_version)` is ignored when the stored version is already greater than `seen_version`.
 
-1. Write version `v + 1`: the new shard names are added to `listable`. Store `step` with the acks still needed.
-2. Call `setPool({pool_version: v + 1, writable: true})` on every existing writable shard, `setPool({pool_version: v + 1, writable: false})` on sealed ones, and the same with `writable: false` on each new shard. Remove each from `pending_acks` as it answers.
-3. When `pending_acks` is empty, write version `v + 2`: the new shards are added to `writable`.
-4. Call `setPool({pool_version: v + 2, writable: true})` on each new shard.
+1. Write version `v + 1`: the new shard names are added to `listable`. Store `growth: announcing` with the shards whose ack is still needed.
+2. Call `setPool({pool_version: v + 1, writable: true})` on every existing writable shard, `setPool({pool_version: v + 1, writable: false})` on sealed ones, and the same with `writable: false` on each new shard. Remove each from `pending` as it answers.
+3. When `pending` is empty, write version `v + 2`: the new shards are added to `writable`, and `growth` becomes `opening`.
+4. Call `setPool({pool_version: v + 2, writable: true})` on each new shard. When all have answered, `growth` is `stable` again.
 5. Purge the pool record's cache tag, best effort.
 
-Every call to `grow` or `getPool` first resumes an unfinished `step`. That is what drives growth to completion without an alarm.
+Every call to `grow` or `getPool` first resumes an unfinished growth. That is what drives growth to completion without an alarm.
 
 ### Sealing
 
-A shard at its row cap sets `writable = 0` and calls `seal(pool, shard)`. The record is rewritten with that shard removed from `writable`, as a single version bump. If fewer than two writable shards remain, `seal` continues into growth.
+A shard at its byte cap sets `writable = 0` and calls `seal({ pool, shard })`. The record is rewritten with that shard removed from `writable`, as a single version bump. If fewer than two writable shards remain, `seal` continues into growth.
 
 ### Not built now
 
@@ -698,11 +716,10 @@ This table is the contract. An operation may make Durable Object calls only as l
 | Verify a token, warm | 0 | 0 | 0 | 0 |
 | Mint a token | 0 | 0 | 0 | 0 |
 | Revoke a token | 0 | 0 | 0 | 1 |
-| Create an issue | 1 | 0 | 1 `put`, plus 1 per re-home attempt | 0 |
+| Create an issue | 1 | 0 | at most 1 `put` | 0 |
 | Read an issue or its comments | 1 | 0 | 0 | 0 |
-| Patch listed fields, close, reopen | 1 | 0 | 1 `put`, plus up to 1 `put` and 1 `remove` on re-home | 0 |
-| Patch the body only | 1 | 0 | 0 | 0 |
-| Add or remove a comment | 1 | 0 | at most 1 `put`, coalesced | 0 |
+| Patch an issue (any field, the body included) | 1 | 0 | at most 1 `put` | 0 |
+| Add or remove a comment | 1 | 0 | at most 1 `put` | 0 |
 | Edit a comment | 1 | 0 | 0 | 0 |
 | List or count issues, cache hit | 0 | 0 | 0 | 0 |
 | List or count issues, fan-out | 0 | 0 | `k` reads, plus refills | 0 |
@@ -711,26 +728,29 @@ This table is the contract. An operation may make Durable Object calls only as l
 | Read one issue, its comments or a namespace with a revoked token, on an isolate that had to wait for the revocation record (`read.discarded`) | 1, or 0 | 0, or 1 for a namespace | 0 | 0 |
 | Archive a namespace | 0 | 1 | 1 `put` | 0 |
 | List namespaces, fan-out | 0 | 0 | `k` reads | 0 |
+| Audit one page of one shard | 1 `audit` per row, at most 100 | 0 | 1 `summary` and 1 `top` | 0 |
+| Export one page | 1 `get` per issue, 1 `listComments` per 100 comments | 1 `get` per namespace | 1 `top` per shard segment, and 1 `summary` each time a pool is finished | 0 |
 | Config read, cache miss | 0 | 0 or 1 | 0 | 0 or 1 |
 | Flag overrides read, cache miss | 0 | 0 | 0 | 1 |
 | Flag ruleset read, cache miss | 0 | 0 | 0 | 0, and 3 `FlagReplicaDO` reads plus at most 3 repair stores |
 | Pool growth | 0 | 0 | `2k` `setPool` calls | 2 writes |
 | Read the global flags (operator) | 0 | 0 | 0 | 0, and 3 `FlagReplicaDO` reads |
 | Replace the global flags (operator) | 0 | 0 | 0 | 0, and 6 `FlagReplicaDO` reads plus 3 stores |
+| Read, replace or clear the fault rules (operator) | 0 | 0 | 0 | 0, and the `FlagReplicaDO` calls of the global flags: the rules are part of that record |
 | Read or replace an account's flag overrides (operator) | 0 | 0 | 0 | 1 |
 
 ### Cached reads are not touches
 
 Reads through `ConfigEntry` that are served from cache count as zero. A miss is one call to `NamespaceDO` or `AccountConfigDO`, bounded by the cache lifetime per key per data center.
 
-Every authenticated request also reads two feature-flag records ([docs/flags.md](docs/flags.md)): the global ruleset and its account's overrides. Both are config reads through the cache, exactly like revocations: an isolate decides by its copy for up to `LIMITS.trust_ms` (25 s) and refreshes it behind the answer once it is 1 s old, the cache behind it for `CACHE_FLAGS` and `CACHE_OVERRIDES`, and only a miss reaches an object. A miss on the overrides is one call to `AccountConfigDO`; a miss on the ruleset is three calls at once, one to each `FlagReplicaDO` (`flags-0`, `flags-1`, `flags-2`). A flag replica reports itself as class `config` in `touched`, so `touch.config` counts it when it is called directly, which only the operator's flag endpoints do. No request path calls a flag replica or reads overrides directly, and no Durable Object evaluates a flag: the gateway decides once per request and passes plain decisions down. In vitest (no Workers Cache) these reads show as `via: "cache_miss"`, as revocations do.
+Every authenticated request also reads two feature-flag records ([docs/flags.md](docs/flags.md)): the global ruleset and its account's overrides. Both are config reads through the cache, exactly like revocations: an isolate decides by its copy for up to `LIMITS.trust_ms` (25 s) and refreshes it behind the answer once it is 1 s old, the cache behind it for `CACHE_FLAGS` and `CACHE_OVERRIDES`, and only a miss reaches an object: a flag change is in force everywhere within about 30 seconds (25 + 2 + 3), as a revocation is. A miss on the overrides is one call to `AccountConfigDO`; a miss on the ruleset is three calls at once, one to each `FlagReplicaDO` (`flags-0`, `flags-1`, `flags-2`). A flag replica reports itself as class `config` in `touched`, so `touch.config` counts it when it is called directly, which only the operator's flag endpoints do. No request path calls a flag replica or reads overrides directly, and no Durable Object evaluates a flag: the gateway decides once per request and passes plain decisions down. In vitest (no Workers Cache) these reads show as `via: "cache_miss"`, as revocations do.
 
 The global ruleset also carries the fault rules of [docs/chaos.md](docs/chaos.md): which calls to break on purpose, for whose requests, until when. A request is armed with the rules that apply to it from the copy its isolate already holds (no read is added), every call it makes asks what is armed before it is sent, and what is armed travels to the issue's object in the RPC argument. Rules are written by an operator through `GET`, `PUT` and `DELETE /v1/faults` (the last is the kill switch), every rule has an end time at most an hour ahead, and a deploy with `FAULT_INJECTION=off` injects nothing.
 
 ### Rate bounds
 
 - **`IssueDO`:** the operation rate on that one issue.
-- **Shard writes:** new rows at `(creates + re-homes) / k`, plus edits and coalesced comment bumps for the rows homed there. Bounded by the write budget and the row cap.
+- **Shard writes:** new rows at `creates / k`, plus edits and comment bumps for the rows homed there. Bounded by the write budget and the byte cap: past either, the pool grows.
 - **Shard reads:** `k` per fan-out, with at most one fan-out in flight per cache key per data center.
 - **`AccountConfigDO`:** one read per cache lifetime per key per data center, and `2 * log2(k)` writes over a pool's life. Its keys are the pool, the revocation record and the flag overrides.
 - **`FlagReplicaDO`:** each of the three is read once per cache lifetime of the ruleset per data center, whatever the request rate, and written only by an operator's change or a read repair.
@@ -771,16 +791,15 @@ Rules for cost:
 
 | Attribute | Values |
 | --- | --- |
-| `op` | `issue.create`, `issue.get`, `issue.patch`, `comment.add`, `comment.edit`, `comment.remove`, `issue.list`, `namespace.create`, `namespace.get`, `namespace.patch`, `namespace.list`, `token.mint`, `token.revoke`, `flags.get`, `flags.put`, `overrides.get`, `overrides.put` |
+| `op` | `issue.create`, `issue.get`, `issue.patch`, `comment.add`, `comment.edit`, `comment.remove`, `comment.list`, `issue.list`, `namespace.create`, `namespace.get`, `namespace.patch`, `namespace.list`, `namespace.audit`, `account.export`, `token.mint`, `token.revoke`, `flags.get`, `flags.put`, `overrides.get`, `overrides.put`, `faults.get`, `faults.put`, `faults.kill`, and `none` for a request that matched no route |
 | `account`, `namespace` | Account ID and normalized namespace |
 | `outcome` | The `Outcome` value, or the HTTP status for errors with none |
 | `touch.issue`, `touch.namespace`, `touch.shard`, `touch.config` | Counts from the merged `touched` list |
 | `indexed` | `true` or `false` on writes |
-| `rehome` | `true` when a re-home happened |
 | `index_lag_ms` | Time from commit to shard ack, on awaited writes |
 | `pool.k`, `pool.version` | From the pool record used |
 | `cache.status` | `Cf-Cache-Status` of the cached entrypoint's response, on lists |
-| `token.token_id` | Token ID. Never log the token |
+| `token.id` | Token ID. Never log the token |
 | `read.ahead` | `true` when the request's read was started before the revocation record had answered (the isolate held no copy to decide by). Absent otherwise |
 | `read.discarded` | `true` when such a read's answer was thrown away because the token did not pass (`401 token_revoked`, `503 revocations_unavailable`). `touch.*` and `cost.*` on that event still count the read: it did reach an object |
 | `flags.version`, `flags.source`, `flags.reason` | The global flag ruleset this request was decided with: its version (0: none), where it came from (`fresh`, `cache`, `stale`, `defaults`) and, for `defaults`, why (`never_written`, `timeout`, `error`, `undecodable`) |
@@ -813,7 +832,7 @@ Save these in the Query Builder. The first five must return zero rows.
 | Reads touch no shard | `op` in (`issue.get`, `namespace.get`) and `touch.shard > 0` |
 | No issue path touches config or namespace objects | `op` starts with `issue.` or `comment.` and (`touch.config > 0` or `touch.namespace > 0`) |
 | A write touches one entity | `op` is a write and `touch.issue + touch.namespace != 1` |
-| Writes without re-home touch one shard | `op` in (`issue.create`, `issue.patch`) and `rehome = false` and `touch.shard > 1` |
+| A write touches at most one shard | `op` in (`issue.create`, `issue.patch`, `comment.add`, `comment.remove`) and `touch.shard > 1` |
 | Token paths touch nothing | `op = token.mint` and any `touch.*` above 0 |
 | Shard write bound | `put` spans per second grouped by `cloudflare.durable_object.id`. Maximum under the write budget |
 | Collapsing | `ListEntry` invocations divided by gateway spans with `op = issue.list` |
@@ -824,7 +843,7 @@ Save these in the Query Builder. The first five must return zero rows.
 ### Canary and audit
 
 - **Canary:** a cron-triggered Worker that, each minute, in a dedicated namespace, creates an issue, lists until the list has it (at most 10 seconds), patches, lists again the same way, comments, and asserts each stated guarantee. It records pass or fail as a span attribute.
-- **Audit:** an admin-only call that walks one pool's shards and checks every row's revision against its entity. It is off the ledger because it is on demand.
+- **Audit:** `GET /v1/namespaces/{namespace}/audit` (`admin`), with `shard`, `limit` (1 to 100) and `after`. It reads one page of one shard of the namespace's issue pool and asks each row's entity whether the row is its own, at its revision. An operator walks a pool page by page. Its answer names internal objects and may change without notice.
 
 ## Code layout and conventions
 
@@ -834,30 +853,39 @@ All decision logic lives in pure functions under `src/core`. Durable Object clas
 src/
   core/                 no Cloudflare imports, no I/O, no clock, no randomness
     types.ts            Outcome, Row, Touched, PoolRecord, messages, effects
+    option.ts           Option and its helpers, in place of null and undefined
+    decode.ts           the only place untyped input becomes typed data
     cost.ts             what a call to an object cost, and how it is read back across version skew
     names.ts            normalize, validate, Durable Object names
     token.ts            parse, verify, authorize, mint
-    entity.ts           transitions for IssueDO and NamespaceDO, index sync, re-homing
+    entity.ts           transitions for IssueDO and NamespaceDO, index sync, the retry alarm
     shard.ts            transitions for IndexShard over an abstract row store
     pool.ts             limits, default record, placement, growth and seal steps
     flags.ts            feature flags: registry, records, evaluation, the replicas' agreement on a write and their protocol (docs/flags.md)
     faults.ts           fault rules: the rule, what may be written, and which fault a call gets (docs/chaos.md)
     merge.ts            top-k merge, dedupe, cursor, fetch size, ETag
+    query.ts            list queries: order, filters, cursor
+    export.ts           the export walk as a state machine (docs/export.md)
   do/
     issue.ts  namespace.ts  shard.ts  account-config.ts  flag-replica.ts
+    entity.ts           what IssueDO and NamespaceDO share: the outbox, the retry alarm, replays, audit
     sql.ts              the one counted SQL port every class uses, and decoded reads
+    migrations.ts       the steps that change a stored shape in place (docs/migrations.md)
     invocation.ts       one object invocation as a unit of work: counted, cost on the reply, one wide event
   entry/
-    gateway.ts  list.ts  config.ts  canary.ts
+    gateway.ts  route.ts  check.ts  auth.ts  http.ts  list.ts  config.ts  export.ts  flags.ts  canary.ts
   rpc/                  the RPC library: protocol, policy, client, server (docs/rpc.md). Nothing in it knows this service
   rpc.ts                bounds, the door, addressing, the library wired to this service, and fault rules applied to every call
+  settings.ts           cache policies an operator may change at deploy time
   telemetry.ts
 test/
   core/                 unit tests for every core module
   checker/              interleaving checker and its invariants
   ledger/               touch-set tests
   api/                  end-to-end tests against the HTTP API
-wrangler.jsonc
+  faults/               each fault, its degraded answer, and recovery
+  fuzz/                 random requests against the API's contract
+cloudflare.config.ts
 ```
 
 ### Conventions
@@ -865,21 +893,25 @@ wrangler.jsonc
 - **TypeScript, strict mode.** No classes in `core`. Use plain data and functions.
 - **Transitions:** `step(state, message, env) -> { state, effects, reply }`, where `env` supplies `now` and random values. Core code never calls `Date.now()` or `Math.random()`.
 - **Effects are data:** `call_shard`, `store`, `reply`, `log`. Shells execute them. The checker interprets them.
-- **Storage:** SQLite through `ctx.storage.sql`. An entity's table is created by its first successful create and every other table by the first write that needs it (making a table is billed as rows written), never in the constructor and never on a read. Use `new_sqlite_classes` migrations.
+- **Storage:** SQLite through `ctx.storage.sql`. An entity's table is created by its first successful create and every other table by the first write that needs it (making a table is billed as rows written), never in the constructor and never on a read. Every class is SQLite-backed (`storage: "sqlite"`).
+- **Stored data survives every deploy.** A stored shape changes only by a migration step, applied in place by each object when it wakes; the naming epoch never changes. `bin/schema.ts` fails a deploy that breaks either ([docs/migrations.md](docs/migrations.md)).
 - **RPC only** between Workers and Durable Objects. No `fetch` to a Durable Object.
 - **Every method returns `outcome` and `touched`.** No free-text errors across a boundary.
 - No alarm other than the entity's index retry (rule 11), no `setTimeout` used for correctness.
 - **Tests:** Vitest with `@cloudflare/vitest-pool-workers` for `ledger` and `api`. Plain Vitest for `core` and `checker`.
 
-### Wrangler configuration
+### Worker configuration
 
-- Durable Object bindings `ISSUE`, `NAMESPACE`, `SHARD`, `ACCOUNT_CONFIG`.
-- `observability.traces.enabled: true`.
-- Caching disabled on the default entrypoint and enabled on `ListEntry` and `ConfigEntry` through the `exports` map. Per-entrypoint caching needs Wrangler 4.107.0 or later.
+The configuration is `cloudflare.config.ts`, deployed with `cf deploy` (never Wrangler).
+
+- Durable Object classes `IssueDO`, `NamespaceDO`, `IndexShard`, `AccountConfigDO` and `FlagReplicaDO` in the `exports` map, reached through `ctx.exports`, not through bindings.
+- Observability with traces enabled and full sampling.
+- Caching disabled on the default entrypoint and enabled on `ListEntry` and `ConfigEntry` through the `exports` map.
 - Secrets: `TOKEN_KEY_{kid}` and `MAGIC_TOKEN_HASHES`.
-- A cron trigger for `canary.ts`.
+- Two Pipelines streams, `EVENTS` and `READS`: the per-write event record and one row per read through a cache.
+- A cron trigger, each minute, for `canary.ts`.
 
-Confirm the exact configuration keys against the [Workers Cache configuration docs](https://developers.cloudflare.com/workers/cache/configuration/) before writing the file. Do not guess them.
+Confirm the exact configuration keys against the [Workers Cache configuration docs](https://developers.cloudflare.com/workers/cache/configuration/) before changing them. Do not guess them.
 
 ## Build phases
 
@@ -899,7 +931,7 @@ The checker explores every ordering of message delivery, acknowledgment, timeout
 - [ ] Checker invariant, awaited writes: after a write returns `indexed` true, any fan-out begun later includes that revision.
 - [ ] Checker invariant, growth: no completed list omits a shard that held an acknowledged row when it began.
 - [ ] Checker invariant, repairability: an entity missing from every shard has `indexed_revision < revision`.
-- [ ] Checker invariant, single home: outside a re-home, an entity's row is in exactly one shard. After it, `pending_remove` is eventually cleared.
+- [ ] Checker invariant, single home: an entity's row is in exactly one shard, its home, once it is indexed.
 - [ ] Checker invariant, counts: each shard's counts equal its rows by state.
 - [ ] Checker invariant, paging: a walk in created order returns no ID twice.
 - [ ] Deliberately breaking each rule in the core makes at least one invariant fail.
@@ -926,13 +958,13 @@ Write the token paths in the gateway, `do/namespace.ts` and `entry/config.ts`.
 
 ### Phase 4: control plane
 
-Write `do/account-config.ts`, placement, growth, sealing and re-homing. Add revocation.
+Write `do/account-config.ts`, placement, growth and sealing. Add revocation.
 
 - [ ] A shard driven over its write budget triggers growth, and the pool reaches version `v + 2` with four writable shards.
 - [ ] Lists issued continuously during growth never miss an acknowledged row.
 - [ ] With `AccountConfigDO` made unavailable, creates, edits, reads and lists still pass on cached and default records.
-- [ ] A shard at its row cap seals, and new issues land elsewhere.
-- [ ] An edit whose home shard fails re-homes, and `pending_remove` clears once the old shard returns.
+- [ ] A shard at its byte cap seals, and new issues land elsewhere.
+- [ ] An edit whose home shard fails answers `X-Indexed: false`, and the retry alarm lists it once the shard returns.
 - [ ] A revoked token is rejected within 30 seconds. With the revocation record unreachable and nothing cached, requests return `503`.
 
 ### Phase 5: verification in production
@@ -975,7 +1007,7 @@ These check platform behavior the design assumes. Report the results. Do not cha
 
 ### Known gaps
 
-- An entity whose row was never acknowledged and which is never requested again stays unlisted. Closing this needs an external record of creates and a sweep.
+- An entity whose row was not acknowledged within the retry alarm's horizon (an hour) and which is never requested again stays unlisted. Closing this needs an external record of creates and a sweep.
 - `sort=updated` can skip or repeat rows during a walk. `since` with ascending order is the complete alternative.
 - Order by creation time across entities depends on clock agreement between Durable Objects.
 - Trace-based invariant queries are statistical once sampling drops below 100%.

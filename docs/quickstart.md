@@ -79,7 +79,7 @@ curl -X POST "$B/v1/namespaces/web/issues" -H "$H" -H "Idempotency-Key: 6f1c2f0e
 
 Only `title` is required. `body`, `labels`, `assignee` and `creator` are optional; `assignee` and `creator` are free text, since there is no user directory. There are no sequence numbers.
 
-**Always send `Idempotency-Key`.** Use a fresh value (a UUID is ideal) for each logical write, and send the same value again when you retry after a timeout or a `503`. The write then happens once.
+**Always send `Idempotency-Key`.** Every write accepts it. Use a fresh value (a UUID is ideal) for each logical write, and send the same value again when you retry after a timeout or a `503`. The write then happens once. (Comment edit and remove are idempotent without one, so the key changes nothing there. Minting and revoking a token are the exception: they take no key, and one sent there is a `400`.)
 
 | You send | You get |
 |---|---|
@@ -120,7 +120,7 @@ curl -X POST "$B/v1/namespaces/web/issues/fix-login/comments" -H "$H" \
  "created_at":"2026-12-06T20:26:25.709Z","updated_at":"2026-12-06T20:26:25.709Z"}
 ```
 
-`GET .../comments` lists them as `{"items":[...]}`. A comment can be edited (`PATCH .../comments/1`) and removed (`DELETE .../comments/1`). Issues cannot be deleted: close them. More: [Comments](../README.md#comments).
+`GET .../comments` lists them as `{"items":[...]}`. A comment can be edited (`PATCH .../comments/1`, `{"body":"..."}`) and removed (`DELETE .../comments/1`, no body). Both accept `Idempotency-Key` like every write, and both are idempotent without one, so the key changes nothing there: an edit sets the body, and removing a removed comment answers `204` again. Issues cannot be deleted: close them. More: [Comments](../README.md#comments).
 
 ## 5. List and filter
 
@@ -171,7 +171,7 @@ Every error is `{"error":{"code":"...","message":"..."}}`. `code` is stable and 
 | 409 | `archived` | The namespace is archived and takes no writes | |
 | 412 | `precondition_failed` | `If-Match` is not the current revision | `GET`, then retry |
 | 422 | `key_reused` | This `Idempotency-Key` was used here with a different body | Use a new key |
-| 503 | `unavailable`, `list_unavailable`, `revocations_unavailable` | Part of the service did not answer in time | Wait for `Retry-After` (1 second), then retry with the same `Idempotency-Key` |
+| 503 | `unavailable`, `list_unavailable`, `export_unavailable`, `revocations_unavailable` | Part of the service did not answer in time | Wait for `Retry-After` (1 second), then retry with the same `Idempotency-Key` |
 
 There is no rate limit today, so no `429`. A `500` is a bug in the service: please report it. A `503` on a write does not say whether the write happened; the retry with the same key gives the exact answer. Full table: [Errors](../README.md#errors).
 
@@ -182,6 +182,7 @@ There is no rate limit today, so no `429`. A `500` is a bug in the service: plea
 - **Token revocation and namespace archiving** are in force everywhere within about 30 seconds. Until then a request may be accepted on one call and refused on the next.
 - **Availability target:** 99.9% of requests answered without a server error while in alpha.
 - **No request hangs:** a read is answered within 1 second, a write within 2 and a list within 3.5 (up to 2.5 seconds more on a server that must first load your account's records), or it is a `503`.
+- **Your data is yours to take out:** `GET /v1/export` pages through everything the account holds ([Export](../README.md#export)).
 - **Reuse connections.** A new connection (TCP and TLS) costs 42 to 47 ms at the median, more than a read itself. Many clients close an idle connection after a few seconds (Node's `fetch` after 4): lengthen keep-alive if you call less often than that.
 
 These hold while the service is healthy. What happens during an outage is in [Reliability](../README.md#reliability) and [Known limits](../README.md#known-limits).
@@ -211,11 +212,10 @@ There is no fixed cap on the number of issues in a namespace or of comments on a
 - **No delete** for issues or namespaces, no sequence numbers, no cross-namespace list, no attachments, no links between issues.
 - **No way to list an account's tokens.** Keep each `token_id` yourself.
 - **No browser access:** there are no CORS headers.
-- **Export** of a namespace is coming. It does not exist yet.
 
 ## 10. Alpha, and where to report problems
 
-The service is in alpha. Today that means: **stored data is kept across deploys**, and **the shape of the API may still change**, with each change announced on the repository's [GitHub issues](https://github.com/ivarvong/issues/issues).
+The service is in alpha. Today that means: **stored data is kept across deploys**, and **the shape of the API may still change**, with each change announced on [issue #35](https://github.com/ivarvong/issues/issues/35): subscribe to it.
 
 Report anything wrong, surprising or missing as a [GitHub issue](https://github.com/ivarvong/issues/issues/new). Include the request, the status and the response body. Never include a token.
 
@@ -246,7 +246,11 @@ Errors     {"error":{"code":"...","message":"..."}}  Read `message`: it says wha
                          creator, since (ISO 8601), sort (created|updated), direction (asc|desc), per_page (0 to 100)
                          -> 200 {"items":[...],"counts":{}}; follow the Link rel="next" header until there is none
 
-Retry rule  One fresh UUID as Idempotency-Key per logical write. On a timeout or a 503, wait for Retry-After
+Comments    PATCH .../comments/{seq} {"body":"..."} -> 200; DELETE .../comments/{seq} -> 204
+
+Retry rule  Every write accepts Idempotency-Key: send one fresh UUID per logical write. Comment edit and
+            remove are idempotent without one, so the key changes nothing there. Token mint and revoke take
+            no key (400). On a timeout or a 503, wait for Retry-After
             (1 second), back off, and send the same request with the same key. Do not retry 400, 401, 403, 409,
             412 or 422 unchanged. A 404 "no such namespace" in the first 10 seconds after creating it: retry.
 Keys        Derive issue keys from something stable in the task, so a re-run addresses the same issues.
