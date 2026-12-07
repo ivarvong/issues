@@ -67,7 +67,10 @@ const zero: readonly (readonly [string, readonly Filter[]])[] = [
   ["a write touches at most one shard", [f("op", "in", "issue.create,issue.patch"), f("touch.shard", "gt", 1)]],
   // A 500 is a bug, always. The only 5xx the service may answer is a bounded 503.
   ["no 5xx other than 503", [f("status", "gte", 500), f("status", "neq", 503)]],
-  ["token minting touches nothing", [f("op", "eq", "token.mint"), f("touch.total", "gt", 0)]],
+  // Since 2026-12-07 02:40 UTC every mint is recorded in its account's config object (recordMint), and that call
+  // is a mint's only touch (src/entry/gateway.ts `mintToken`: touched is the record's one config touch; the
+  // authentication's touches are not added). A refused mint touches nothing. So 0 or 1, never more.
+  ["a token mint touches at most its account's config", [f("op", "eq", "token.mint"), f("touch.total", "gt", 1)]],
 ];
 
 console.log(`issues.ivar.workers.dev, last ${minutes} min\n`);
