@@ -63,10 +63,10 @@ test("refresh behind the answer: a copy past the refresh age and inside the trus
   const spy = vi.spyOn(console, "log").mockImplementation(() => none);
   const lines = (): readonly string[] => spy.mock.calls.map((c) => String(c[0]));
   late(300);
-  const started = real();
   const answered = await get(child.token, NAMESPACES);
-  // decided by the copy held, which does not have the revocation yet, well before the read behind it lands
-  expect([answered.status, sourced(lines()), real() - started < 250]).toEqual([200, "memory", true]);
+  // decided by the copy held, which does not have the revocation yet: a request that had waited for the read
+  // behind it would have been refused (that read carries the revocation), so 200 is the proof it did not wait
+  expect([answered.status, sourced(lines())]).toEqual([200, "memory"]);
   await settle(450);
   // the clock has not moved: the copy is newer because it was read again, not because it ran out
   expect([errorCode(await get(child.token, NAMESPACES)), sourced(lines())]).toEqual(["token_revoked", "memory"]);

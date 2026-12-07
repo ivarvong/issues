@@ -14,6 +14,8 @@ import { EMPTY_RULESET, REPLICA_PROTOCOL } from "../../src/core/flags.ts";
 import { ANYWHERE } from "../../src/core/token.ts";
 import { REPLICA_POLICY } from "../../src/entry/flags.ts";
 import { andThen, getOr, map, none, option } from "../../src/core/option.ts";
+import * as names from "../../src/core/names.ts";
+import { LIMITS } from "../../src/core/pool.ts";
 import type { Site } from "../../src/rpc.ts";
 import { addressOf, door, send as rpcSend } from "../../src/rpc.ts";
 import { call, errorCode, get, header, idem, mint, read, send } from "../support/client.ts";
@@ -41,6 +43,21 @@ const heal = (): void => {
 };
 afterEach(heal);
 const settle = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+// The entrypoint's `flags.replicas` line is written once all three asks have ended, which may be after the
+// request is answered: a request waits LIMITS.rpc_flags_ms (50 ms) for a flag record and then goes on, and the
+// read carries on behind the answer for at most LIMITS.rpc_flags_fill_ms. Until that line is among `lines`, or
+// that long has passed without it. (Looked for, not listened for: a promise resolved from the entrypoint's
+// request, as by a console.log spy, left the test hanging.)
+const REPLICAS_LINE = '"span":"flags.replicas"';
+const looking = ({ lines, until }: Readonly<{ lines: () => readonly string[]; until: number }>): Promise<void> =>
+  lines().some((line) => line.includes(REPLICAS_LINE)) || real() > until ? Promise.resolve() : settle(20).then(() => looking({ lines, until }));
+const replicasLine = (lines: () => readonly string[]): Promise<void> => looking({ lines, until: real() + LIMITS.rpc_flags_fill_ms + 100 });
+// Whether the request's read of the record answered inside its 50 ms or the request went on without it is a
+// matter of how busy the machine is, not of what the code decided: either is a correct outcome. A field that
+// is one of `allowed` reads as all of them joined; any other value reads as itself.
+const either = (allowed: readonly string[]): Decoder<string> => (u) => map(str(u), (value) => (allowed.includes(value) ? allowed.join(" or ") : value));
+const READ_OR_HELD = either(["cache", "stale"]);
+const FAILED_OR_UNWAITED = either(["error", "timeout"]);
 
 const REPLICA_SITES: readonly Site[] = ["flags.replica.0", "flags.replica.1", "flags.replica.2"];
 const versionOf = (got: Got): number => getOr(map(read(got, object({ version: int })), (b) => b.version), -1);
@@ -64,7 +81,9 @@ test("all three replicas failing: a cold isolate decides by the defaults, a warm
   inject(REPLICA_SITES, "drop");
   const namespace = await call(token, "PUT", "/v1/namespaces/main", none, idem("main"));
   expect([namespace.status, await create(token, "main", "cold")]).toEqual([201, [201, "true"]]);
-  expect(last(cold(), "gateway", { ...FLAGS, "flags.reason": str, "flag.index_await_put": (u) => (u === true ? { t: "some", value: 1 } : none) })).toEqual({ "flags.source": "defaults", "flags.version": 0, "flags.reason": "error", "flag.index_await_put": 1 });
+  // error: the entrypoint's 503 came back inside the request's wait; timeout: the request stopped waiting first
+  expect(last(cold(), "gateway", { ...FLAGS, "flags.reason": FAILED_OR_UNWAITED, "flag.index_await_put": (u) => (u === true ? { t: "some", value: 1 } : none) })).toEqual({ "flags.source": "defaults", "flags.version": 0, "flags.reason": "error or timeout", "flag.index_await_put": 1 });
+  await replicasLine(cold);
   expect(last(cold(), "flags.replicas", { "replica.0.outcome": str, "replica.1.outcome": str, "replica.2.outcome": str, "replicas.answered": int })).toEqual({ "replica.0.outcome": "error", "replica.1.outcome": "error", "replica.2.outcome": "error", "replicas.answered": 0 });
   heal();
   // warm: the isolate holds a ruleset that turns the awaited put off, then loses every replica
@@ -89,19 +108,18 @@ test.each([0, 1, 2])("replica %i failing, then stalling: the ruleset is still re
   const failing = logged();
   inject([site], "drop");
   expect(await create(token, "main", "failing")).toEqual([201, "false"]);
+  await replicasLine(failing);
   expect(last(failing(), "flags.replicas", { [outcome]: str, "replicas.answered": int, "flags.version": int })).toEqual({ [outcome]: "error", "replicas.answered": 2, "flags.version": version });
   heal();
-  // stalling: the entrypoint answers from the first two replicas, so the stalled one holds nothing up; its
-  // timeout is only seen in the line written once all three asks have ended
+  // stalling: the entrypoint answers from the first two replicas (`replicas.waited_for`), so the stalled one
+  // holds nothing up; its timeout is only seen in the line written once all three asks have ended
   later();
   const stalling = logged();
   inject([site], "stall");
-  const started = real();
   expect(await create(token, "main", "stalling")).toEqual([201, "false"]);
-  expect(real() - started).toBeLessThan(250);
-  expect(last(stalling(), "gateway", FLAGS)).toEqual({ "flags.source": "cache", "flags.version": version });
-  await settle(450);
-  expect(last(stalling(), "flags.replicas", { [outcome]: str, "replicas.answered": int, "flags.version": int })).toEqual({ [outcome]: "timeout", "replicas.answered": 2, "flags.version": version });
+  expect(last(stalling(), "gateway", { ...FLAGS, "flags.source": READ_OR_HELD })).toEqual({ "flags.source": "cache or stale", "flags.version": version });
+  await replicasLine(stalling);
+  expect(last(stalling(), "flags.replicas", { [outcome]: str, "replicas.answered": int, "replicas.waited_for": int, "flags.version": int })).toEqual({ [outcome]: "timeout", "replicas.answered": 2, "replicas.waited_for": 2, "flags.version": version });
   expect(await create(token, "main", "refreshed")).toEqual([201, "false"]);
   expect(last(stalling(), "gateway", FLAGS)).toEqual({ "flags.source": "fresh", "flags.version": version });
   heal();
@@ -110,6 +128,12 @@ test.each([0, 1, 2])("replica %i failing, then stalling: the ruleset is still re
 
 test("a read of either record that never answers costs the request its bound and nothing else", async () => {
   const token = await mint("flag-faults-bound");
+  // Awake first, straight at the objects and not through a request (which would leave this isolate holding the
+  // account's overrides): the account's object and the namespace's. A first call to a sleeping object can take
+  // over a second on a busy machine, and the bound below is the flag reads', not a wake's.
+  const account = names.account("flag-faults-bound");
+  await exports.AccountConfigDO.getByName(getOr(map(account, names.accountName), "")).getRevocations();
+  await exports.NamespaceDO.getByName(getOr(andThen(account, (owner) => map(names.namespace("main"), (namespace) => names.namespaceName(owner, namespace))), "")).get();
   const lines = logged();
   inject(["flags", "overrides"], "stall");
   later();

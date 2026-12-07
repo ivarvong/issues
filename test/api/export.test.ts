@@ -91,7 +91,10 @@ test("an export page ends before its items pass the byte bound, and a long threa
   await send(token, "PUT", "/v1/namespaces/big/issues/after", { title: "After the thread" }, idem("a"));
   const whole = await settled({ token, per_page: 100, items: 23, tries: 40 });
   expect(whole.items.filter((item) => text(item, "kind") === "comment").map((item) => `${number(item, "seq")}:${text(item, "body").slice(0, text(item, "body").indexOf(":"))}`)).toEqual(Array.from({ length: 20 }, (_, n) => `${n + 1}:${n + 1}`));
-  expect(whole.items.map(named).filter((name) => !name.startsWith("comment:"))).toEqual(["namespace:big", "issue:big/thread", "issue:big/after"]);
+  // The namespace comes first and an issue before its comments. Issues come shard by shard, and each issue's
+  // shard is chosen at random when it is created (core/pool.ts `choose`), so either of the two may come first.
+  const names = whole.items.map(named);
+  expect([names[0], names.filter((name) => name.startsWith("issue:")).toSorted(), names.indexOf("issue:big/thread") < names.indexOf("comment:big/thread#1")]).toEqual(["namespace:big", ["issue:big/after", "issue:big/thread"], true]);
   // 1.2 MB of comments: more than one page, none past the bound.
   expect([whole.pages.length >= 2, whole.pages.every((page) => page.bytes <= LIMITS.export_page_bytes)]).toEqual([true, true]);
 });
