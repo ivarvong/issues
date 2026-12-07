@@ -317,7 +317,11 @@ test("revoking a token revokes every token minted from it", async () => {
   const parent = object({ token: str, token_id: str, expires_at: str });
   const made = getOr(read(await send(w.token, "POST", "/v1/tokens", { scope: "*", actions: ["read", "mint"], ttl_seconds: 300 }), parent), { token: "", token_id: "", expires_at: "" });
   const child = await narrow(made.token, "api-cascade", ["read", "mint"]);
-  const grandchild = await narrow(child, "api-cascade", ["read"]);
+  // Shorter-lived than the child (60 s): expiry is on a whole second and may not pass the minter's, so a
+  // 60-second grandchild minted in the next second than the child would be refused.
+  const minted = await send(child, "POST", "/v1/tokens", { scope: "api-cascade", actions: ["read"], ttl_seconds: 30 });
+  expect(minted.status).toBe(201);
+  const grandchild = getOr(map(read(minted, object({ token: str })), (b) => b.token), "");
   expect((await get(grandchild, w.namespace)).status).toBe(200);
   expect((await send(w.token, "POST", "/v1/tokens/revoke", { token_id: made.token_id })).status).toBe(200);
   expect([(await get(made.token, w.namespace)).status, (await get(child, w.namespace)).status, (await get(grandchild, w.namespace)).status]).toEqual([401, 401, 401]);
@@ -513,9 +517,11 @@ test("a refused mint says which part is wrong, and a chain ends after its last g
   const account = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "Acme", scope: "*", actions: ["read"], ttl_seconds: 60 });
   expect([scope.status, message(scope).includes("`scope`"), message(scope).includes("`account`")]).toEqual([400, true, false]);
   expect([account.status, message(account).includes("`account`"), message(account).includes("`scope`")]).toEqual([400, true, false]);
-  const next = (token: string): Promise<Got> => send(token, "POST", "/v1/tokens", { scope: "*", actions: ["mint"], ttl_seconds: 30 });
+  // Each generation 4 s shorter-lived than its minter: expiry is on a whole second and may not pass the
+  // minter's, so a generation as long-lived as its minter is refused once the clock has crossed a second.
+  const next = ({ token, left }: Readonly<{ token: string; left: number }>): Promise<Got> => send(token, "POST", "/v1/tokens", { scope: "*", actions: ["mint"], ttl_seconds: 100 + 4 * left });
   const chain = async (token: string, left: number): Promise<Got> => {
-    const got = await next(token);
+    const got = await next({ token, left });
     return left === 0 || got.status !== 201 ? got : chain(getOr(map(read(got, object({ token: str })), (b) => b.token), ""), left - 1);
   };
   const last = await chain(w.token, 20);

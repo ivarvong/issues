@@ -1,5 +1,6 @@
 // A client for the Worker under test: every call goes through the gateway's fetch, as a real request would.
 import { exports } from "cloudflare:workers";
+import { expect } from "vitest";
 import { touchedOf } from "../../src/core/cost.ts";
 import { json, object, str } from "../../src/core/decode.ts";
 import type { Decoder } from "../../src/core/decode.ts";
@@ -34,7 +35,11 @@ export const header = (got: Got, name: string): string => getOr(option(got.heade
 export const read = <T>(got: Got, d: Decoder<T>): Option<T> => andThen(got.body, d);
 export const errorCode = (got: Got): string => getOr(map(read(got, object({ error: object({ code: str }) })), (b) => b.error.code), "");
 
-const tokenOf = (got: Got): string => getOr(map(read(got, object({ token: str })), (b) => b.token), "");
+// A mint that was refused fails here, where it happened, and not later as a 401 for an empty token.
+const tokenOf = (got: Got): string => {
+  expect(got.status, "a token this test mints").toBe(201);
+  return getOr(map(read(got, object({ token: str })), (b) => b.token), "");
+};
 
 // Mint from the magic token: an account-wide token for `account`.
 export const mint = async (account: string): Promise<string> =>
