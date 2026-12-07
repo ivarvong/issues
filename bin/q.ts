@@ -177,11 +177,13 @@ const SPLIT = {
   experiment_bad: `${EXPERIMENT} AND ${FAILED}`,
 } as const;
 const counts = object({ all: counted, bad: counted, internal: counted, internal_bad: counted, faulted: counted, faulted_bad: counted, experiment: counted, experiment_bad: counted });
-const since = (mins: number): string => `timestamp > toDateTime(${Math.floor(to / 1000) - mins * 60}) AND timestamp <= toDateTime(${Math.floor(to / 1000)})`;
-const analysed = (mins: number): Option<Slo> => {
+const TO_SECONDS = Math.floor(to / 1000);
+// `start`: unix seconds, the first second in the window.
+const within = (start: number): string => `timestamp >= toDateTime(${start}) AND timestamp <= toDateTime(${TO_SECONDS})`;
+const analysed = (start: number): Option<Slo> => {
   const fields = Object.entries(SPLIT).map(([name, condition]) => `sumIf(_sample_interval, ${condition}) AS ${name}`);
-  const sums = andThen(andThen(sql(`SELECT ${fields.join(", ")} FROM ${DATASET} WHERE ${since(mins)}`), head), counts);
-  const by = andThen(sql(`SELECT ${COLUMN.op} AS op, sum(_sample_interval) AS n FROM ${DATASET} WHERE ${since(mins)} AND ${FAILED} GROUP BY op ORDER BY n DESC`), (rows) => array(object({ op: str, n: counted }))(rows));
+  const sums = andThen(andThen(sql(`SELECT ${fields.join(", ")} FROM ${DATASET} WHERE ${within(start)}`), head), counts);
+  const by = andThen(sql(`SELECT ${COLUMN.op} AS op, sum(_sample_interval) AS n FROM ${DATASET} WHERE ${within(start)} AND ${FAILED} GROUP BY op ORDER BY n DESC`), (rows) => array(object({ op: str, n: counted }))(rows));
   return andThen(sums, (s) => map(by, (ops) => ({ label: "", source: "Analytics Engine", sli: { ...s, burn: burnOf(s.all, s.bad) }, bad_by_op: ops.map((o) => `${o.op}=${o.n}`).join("  ") })));
 };
 // When the dataset's data begins; none when it holds nothing yet or cannot be read.
@@ -189,9 +191,12 @@ const begun = andThen(andThen(sql(`SELECT toUnixTimestamp(min(timestamp)) AS fir
   andThen(object({ first: counted, n: counted })(row), (r) => when(r.n > 0, () => r.first * 1000)),
 );
 const lasted = getOr(map(begun, (first) => Math.floor((to - first) / 60_000)), 0);
+const spanOf = (mins: number): string => (mins < DAY ? `${(mins / 60).toFixed(1)} hours` : `${days(mins)} days`);
 const labelled = (window: number): string =>
-  lasted >= window ? `over ${days(window)} days` : `over ${days(lasted)} days (since Analytics Engine data began ${getOr(map(begun, utc), "")}; ${days(window)}-day window from ${getOr(map(begun, (first) => utc(first + window * 60_000)), "")})`;
-const fromAnalytics = (window: number): Option<Slo> => andThen(begun, () => map(analysed(Math.min(window, lasted)), (slo) => ({ ...slo, label: labelled(window) })));
+  lasted >= window ? `over ${days(window)} days` : `over ${spanOf(lasted)} (since Analytics Engine data began ${getOr(map(begun, utc), "")}; ${days(window)}-day window from ${getOr(map(begun, (first) => utc(first + window * 60_000)), "")})`;
+// The window starts `window` minutes ago, or where the data starts if that is later.
+const fromAnalytics = (window: number): Option<Slo> =>
+  andThen(begun, (first) => map(analysed(Math.max(TO_SECONDS - window * 60, Math.floor(first / 1000))), (slo) => ({ ...slo, label: labelled(window) })));
 const week = match(fromAnalytics(7 * DAY), {
   some: (slo) => slo,
   none: () => {
