@@ -86,6 +86,17 @@ CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 
 
 All five are made together by the object's first write of any kind, so an object has all of them or none, and it asks `sqlite_master` once per wake whether it has them (until 2026-12-06 every read asked, once per table: 10 of the 13 rows a revocations read counted). `flag_overrides` and `revocation_version` were added inside epoch 8 without a new epoch; since epoch 9 no object lacks them.
 
+The record of mints (README "Listing tokens") is three more, made together by the first mint the object records, whether or not it holds the five above. They are new tables, not a change to a shipped one: no migration step ([migrations.md](migrations.md)).
+
+```sql
+CREATE TABLE IF NOT EXISTS minted (issued_at INTEGER NOT NULL, token_id TEXT NOT NULL, ancestors TEXT NOT NULL, root_issued_at INTEGER NOT NULL,
+  scope TEXT NOT NULL, actions TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (issued_at, token_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS minted_expiry ON minted (expires_at);
+CREATE TABLE IF NOT EXISTS minted_since (one INTEGER PRIMARY KEY CHECK (one = 1), since INTEGER NOT NULL);
+```
+
+`ancestors` and `actions` are JSON lists. No column holds the token or a hash of it. `minted_since` is when the object began recording, as the issue time of the first token it recorded: every token issued since is in `minted`.
+
 ### Flag replica (`src/do/flag-replica.ts`)
 
 ```sql
@@ -146,6 +157,8 @@ An issue or namespace object creates its one table in the transaction that creat
 | Pool change | `INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)` | 1 row |
 | Revocations read | `SELECT version FROM revocation_version`, `SELECT revoked_before FROM revocation`, `SELECT token_id FROM revoked WHERE expires_at > ?` | at most 1,000 rows |
 | Revoke | `DELETE FROM revoked WHERE expires_at <= ?`, the `revocation_version` upsert (version + 1), `SELECT count(*) AS n FROM revoked WHERE token_id != ?`, then `INSERT OR REPLACE INTO revoked ...` or the `revocation` upsert | at most 1,000 rows read |
+| Record a mint | `DELETE FROM minted WHERE (issued_at, token_id) IN (SELECT ... WHERE expires_at <= ? ORDER BY expires_at LIMIT 100) RETURNING token_id`, then `INSERT OR IGNORE INTO minted ...` | the expired rows through `minted_expiry`, at most 100 dropped; 1 row and its index entry written |
+| List tokens | `SELECT ... FROM minted WHERE (issued_at, token_id) > (?, ?) AND expires_at > ? ORDER BY issued_at, token_id LIMIT ?`, `SELECT since FROM minted_since`, `SELECT revoked_before FROM revocation`, `SELECT token_id, expires_at FROM revoked WHERE token_id IN (SELECT value FROM json_each(?)) AND expires_at > ?` | a primary key range, plus the expired rows not yet tidied inside it; the revocations by key, for the page's tokens and their ancestors only |
 
 | Flag overrides read | `SELECT version, flags FROM flag_overrides` | 1 row, at most 16 KiB |
 | Flag overrides replace | the read above, then `INSERT OR REPLACE INTO flag_overrides (one, version, flags) VALUES (1, ?, ?)` | 1 row, in one transaction |

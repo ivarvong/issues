@@ -12,7 +12,7 @@ import { array, b64url, int, json, maybe, object, oneOf, str, unb64url } from ".
 import type { Decoder } from "./decode.ts";
 import * as names from "./names.ts";
 import type { Option } from "./option.ts";
-import { andThen, getOr, isSome, map, none, some } from "./option.ts";
+import { andThen, getOr, head, isSome, map, none, some } from "./option.ts";
 import type { Result } from "./types.ts";
 import { err, ok } from "./types.ts";
 
@@ -179,4 +179,40 @@ export const mint = (minter: Minter, r: MintRequest, env: MintEnv): Result<Claim
       return draft.t === "err" ? draft : allowed ? draft : err("forbidden");
     }
   }
+};
+
+// ---- the account's record of its mints -------------------------------------------------------------
+// Every mint is recorded in the account's config object before the token is handed out (entry/gateway.ts
+// `mintToken`), so an account's admin can list its tokens. The record is everything about the token except
+// the token: no MAC and no hash of it, so a leaked record lets no one in.
+export type Minted = Readonly<{
+  token_id: string;
+  ancestors: readonly string[]; // oldest first: the last one is the token that minted it
+  root_issued_at: number; // ms
+  scope: string;
+  actions: readonly Action[];
+  issued_at: number; // ms
+  expires_at: number; // ms
+}>;
+export const mintedOf = (c: Claims): Minted => ({ token_id: c.token_id, ancestors: c.ancestors, root_issued_at: c.root_issued_at, scope: c.scope, actions: c.actions, issued_at: c.issued_at, expires_at: c.expires_at });
+
+// Where a page of the list ends: the list is in mint order (issue time, then token id).
+export type TokenCursor = Readonly<{ issued_at: number; token_id: string }>;
+export const encodeTokenCursor = (c: TokenCursor): string => b64url(JSON.stringify({ issued_at: c.issued_at, token_id: c.token_id }));
+export const decodeTokenCursor = (s: string): Option<TokenCursor> => andThen(andThen(unb64url(s), json), object({ issued_at: int, token_id: str }));
+
+// A single-token revocation as the record holds it, with when it was made (ms).
+export type Revoked = Readonly<{ token_id: string; at: number }>;
+// Why a listed token is revoked: one of its own family's ids was revoked (itself or an ancestor), or its
+// root was issued before the account's mark. Judged exactly as `validity` judges a token that is presented.
+export type Revocation = Readonly<{ by: "token"; token_id: string; at: number }> | Readonly<{ by: "before"; before: number }>;
+export const revocationOf = ({ minted, revoked_before, revoked }: Readonly<{ minted: Minted; revoked_before: number; revoked: readonly Revoked[] }>): Option<Revocation> => {
+  // Itself first, then its ancestors from the nearest: the revocation closest to the token is the one named.
+  const family = [minted.token_id, ...minted.ancestors.toReversed()];
+  const named = head(family.flatMap((id) => revoked.filter((r) => r.token_id === id)));
+  return named.t === "some"
+    ? some<Revocation>({ by: "token", token_id: named.value.token_id, at: named.value.at })
+    : minted.root_issued_at < revoked_before
+      ? some<Revocation>({ by: "before", before: revoked_before })
+      : none;
 };

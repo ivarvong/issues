@@ -1,5 +1,5 @@
-// AccountConfigDO: the control plane for one account. Pool records, the revocation record and the account's
-// feature-flag overrides (core/flags.ts).
+// AccountConfigDO: the control plane for one account. Pool records, the revocation record, the account's
+// feature-flag overrides (core/flags.ts) and the record of the tokens minted in it.
 // Request paths never call it directly: they read it through ConfigEntry's cache, with defaults.
 // A thin shell over core/pool.ts. Every method is idempotent and marked retryable.
 import { DurableObject } from "cloudflare:workers";
@@ -10,7 +10,8 @@ import * as F from "../core/flags.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, map, none, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
-import type { Revocations } from "../core/token.ts";
+import type { Minted, Revocations, Revoked, TokenCursor } from "../core/token.ts";
+import { ACTIONS, MAX_TTL_S } from "../core/token.ts";
 import { ONE_CALL, costIn } from "../core/cost.ts";
 import type { Outcome, Touch, Touched } from "../core/types.ts";
 import { call, limitsOf, placeOf, stubOf } from "../rpc.ts";
@@ -32,6 +33,21 @@ const DDL = [
 ];
 // The table whose presence says the schema is there.
 const SCHEMA = "pool";
+// The record of mints: made by the first mint recorded, apart from the five above, so an object that holds
+// them (it has seen a revoke or a pool) and one that does not are both brought to it by a mint.
+//   minted        one row per token minted in the account and not yet tidied away, in mint order. Everything
+//                 about the token but the token. Keyed by issue time, so a page of the list is a range.
+//   minted_expiry what the tidying walks: the expired rows, oldest first, without reading the rest.
+//   minted_since  when this object began recording: the issue time of the first token it recorded. Every
+//                 token issued since is in the record; one issued before it may not be (it may predate recording).
+const MINTED = "minted";
+const MINTED_DDL = [
+  "CREATE TABLE IF NOT EXISTS minted (issued_at INTEGER NOT NULL, token_id TEXT NOT NULL, ancestors TEXT NOT NULL, root_issued_at INTEGER NOT NULL, scope TEXT NOT NULL, actions TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (issued_at, token_id)) WITHOUT ROWID",
+  "CREATE INDEX IF NOT EXISTS minted_expiry ON minted (expires_at)",
+  "CREATE TABLE IF NOT EXISTS minted_since (one INTEGER PRIMARY KEY CHECK (one = 1), since INTEGER NOT NULL)",
+];
+// A row of `minted`: the two lists are stored as JSON text.
+const mintedRow: Decoder<Minted> = object({ token_id: str, ancestors: jsonOf(array(str)), root_issued_at: int, scope: str, actions: jsonOf(array(oneOf(ACTIONS))), issued_at: int, expires_at: int });
 // The revocation record is bounded (LIMITS.max_revoked). At the bound, a single-token revocation is refused
 // and the caller revokes by time instead. A revocation is never silently left out of the record.
 
@@ -59,6 +75,13 @@ export type Revoke = Readonly<{ t: "token"; token_id: string; expires_at: number
 
 // `outcome`: ok, or precondition_failed when `if_version` is not the version held. Either way `overrides` is
 // what the object holds now.
+// The record of mints (README "Listing tokens"). `tokens`: a page in mint order, unexpired only. `revoked_before`
+// and `revoked`: the revocation record as it stands for those tokens and their ancestors, read in the same
+// call, so the page and its revocations are one moment. `since`: when recording began (ms), none if no mint
+// was ever recorded.
+export type MintRecordReply = Readonly<{ outcome: Outcome; touched: Touched }>;
+export type TokensReply = Readonly<{ outcome: Outcome; tokens: readonly Minted[]; more: boolean; revoked_before: number; revoked: readonly Revoked[]; since: Option<number>; touched: Touched }>;
+
 export type OverridesReply = Readonly<{ outcome: Outcome; overrides: F.Overrides; touched: Touched }>;
 const overridesRow: Decoder<F.Overrides> = object({ version: int, flags: jsonOf(F.overrideFlagsOf) });
 const sameFlags = (a: F.Overrides["flags"], b: F.Overrides["flags"]): boolean => canonical(F.overrideFlagsJson(a)) === canonical(F.overrideFlagsJson(b));
@@ -193,6 +216,62 @@ export class AccountConfigDO extends DurableObject {
     return { ...this.revocationsHeld(), full };
   }
 
+  // One row per mint, written before the token is handed out (entry/gateway.ts `mintToken` says why in that
+  // order). Idempotent: a retry carries the same token id and issue time, and the row is there already. Each
+  // mint also drops up to LIMITS.minted_tidy rows that have expired, oldest first, so the table holds the
+  // unexpired tokens and what expired since the last few mints, and never grows past that.
+  recordMint(i: Readonly<{ minted: Minted }>): Promise<MintRecordReply> {
+    return this.served({ method: "recordMint", work: () => this.recording(i.minted) });
+  }
+  private recording(minted: Minted): MintRecordReply {
+    const sql = this.sql;
+    const now = Date.now();
+    // Asked once per wake: a mint is rare, so the object is usually woken by it, and a probe is cheaper than
+    // running the three CREATE statements again.
+    const making = !this.tables.has(MINTED);
+    const tidied = this.ctx.storage.transactionSync(() => {
+      (making ? MINTED_DDL : []).forEach((ddl) => sql.exec(ddl));
+      (making ? [Math.min(now, minted.issued_at)] : []).forEach((since) => sql.exec("INSERT OR IGNORE INTO minted_since (one, since) VALUES (1, ?)", since));
+      const dropped = sql.exec("DELETE FROM minted WHERE (issued_at, token_id) IN (SELECT issued_at, token_id FROM minted WHERE expires_at <= ? ORDER BY expires_at LIMIT ?) RETURNING token_id", now, limitsOf(this.env).minted_tidy).toArray().length;
+      sql.exec(
+        "INSERT OR IGNORE INTO minted (issued_at, token_id, ancestors, root_issued_at, scope, actions, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        minted.issued_at, minted.token_id, JSON.stringify(minted.ancestors), minted.root_issued_at, minted.scope, JSON.stringify(minted.actions), minted.expires_at,
+      );
+      return dropped;
+    });
+    this.tables.made(making ? [MINTED] : []);
+    annotate("config.transition", { method: "recordMint", jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome: "ok", "minted.tidied": tidied });
+    return { outcome: "ok", touched: [this.self()] };
+  }
+
+  // A page of the unexpired tokens after `after`, in mint order, and the revocations that bear on them.
+  listTokens(i: Readonly<{ after: Option<TokenCursor>; limit: number }>): Promise<TokensReply> {
+    return this.served({ method: "listTokens", work: () => this.tokensListed(i) });
+  }
+  private tokensListed(i: Readonly<{ after: Option<TokenCursor>; limit: number }>): TokensReply {
+    const sql = this.sql;
+    const now = Date.now();
+    const limit = Math.max(1, Math.min(i.limit, limitsOf(this.env).token_page));
+    const after = getOr(i.after, { issued_at: -1, token_id: "" });
+    const recording = this.tables.has(MINTED);
+    const read = recording
+      ? all({ sql, decoder: mintedRow, query: "SELECT token_id, ancestors, root_issued_at, scope, actions, issued_at, expires_at FROM minted WHERE (issued_at, token_id) > (?, ?) AND expires_at > ? ORDER BY issued_at, token_id LIMIT ?", bindings: [after.issued_at, after.token_id, now, limit + 1] })
+      : [];
+    const tokens = read.slice(0, limit);
+    const since = recording ? map(one({ sql, decoder: object({ since: int }), query: "SELECT since FROM minted_since", bindings: [] }), (r) => r.since) : none;
+    // Only the revocations that can bear on this page: each token's own id and its ancestors', looked up by key.
+    const family = [...new Set(tokens.flatMap((t) => [t.token_id, ...t.ancestors]))];
+    const exists = this.made();
+    const revoked_before = exists ? getOr(map(one({ sql, decoder: object({ revoked_before: int }), query: "SELECT revoked_before FROM revocation", bindings: [] }), (r) => r.revoked_before), 0) : 0;
+    // A single-token revocation is held until MAX_TTL_S after it was made (entry/gateway.ts `revokeToken`), so
+    // that is when it was made. Every row stored since the epoch froze was written that way.
+    const revoked: readonly Revoked[] =
+      exists && family.length > 0
+        ? all({ sql, decoder: object({ token_id: str, expires_at: int }), query: "SELECT token_id, expires_at FROM revoked WHERE token_id IN (SELECT value FROM json_each(?)) AND expires_at > ?", bindings: [JSON.stringify(family), Math.floor(now / 1000)] }).map((r) => ({ token_id: r.token_id, at: (r.expires_at - MAX_TTL_S) * 1000 }))
+        : [];
+    return { outcome: "ok", tokens, more: read.length > limit, revoked_before, revoked, since, touched: [this.self()] };
+  }
+
   private overrides(): F.Overrides {
     const sql = this.sql;
     return getOr(this.made() ? one({ sql, decoder: overridesRow, query: "SELECT version, flags FROM flag_overrides", bindings: [] }) : none, F.NO_OVERRIDES);
@@ -225,6 +304,6 @@ export class AccountConfigDO extends DurableObject {
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.
   static {
     const p = this.prototype;
-    retryable(p.getPool, p.grow, p.seal, p.getRevocations, p.revoke, p.getFlagOverrides, p.setFlagOverrides);
+    retryable(p.getPool, p.grow, p.seal, p.getRevocations, p.revoke, p.getFlagOverrides, p.setFlagOverrides, p.recordMint, p.listTokens);
   }
 }
