@@ -424,9 +424,11 @@ test("a place is set at mint, shown on the token, inherited, and cannot be chang
   expect([child.location_hint, (await get(child.token, `${namespace}/issues/a`)).status]).toEqual(["weur", 200]);
   expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", actions: ["read"], ttl_seconds: 60, location_hint: "apac" })).status).toBe(403);
   expect((await send(hinted.token, "POST", "/v1/tokens", { scope: "home", actions: ["read"], ttl_seconds: 60, jurisdiction: "eu" })).status).toBe(403);
-  // a jurisdiction is accepted at mint and shown; an unknown one is refused by name
+  // A jurisdiction is accepted at mint: the mint is then recorded in the account's object in that jurisdiction,
+  // which this runtime cannot reach, so here it answers 503 and issues no token (bin/smoke.ts mints in the EU in
+  // production). An unknown one is refused by name, before anything is reached.
   const eu = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, jurisdiction: "eu" });
-  expect([eu.status, JSON.stringify(eu.body).includes('"jurisdiction":"eu"')]).toEqual([201, true]);
+  expect([eu.status, JSON.stringify(eu.body).includes("iss_v5")]).toEqual([503, false]);
   const bad = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, jurisdiction: "mars" });
   expect([bad.status, JSON.stringify(bad.body).includes("eu, us, fedramp")]).toEqual([400, true]);
 });
@@ -513,9 +515,11 @@ test("a refused mint says which part is wrong, and a chain ends after its last g
   const account = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "Acme", scope: "*", actions: ["read"], ttl_seconds: 60 });
   expect([scope.status, message(scope).includes("`scope`"), message(scope).includes("`account`")]).toEqual([400, true, false]);
   expect([account.status, message(account).includes("`account`"), message(account).includes("`scope`")]).toEqual([400, true, false]);
-  const next = (token: string): Promise<Got> => send(token, "POST", "/v1/tokens", { scope: "*", actions: ["mint"], ttl_seconds: 30 });
+  // Each generation lives a second less than its parent: a mint is recorded (a call), so a chain can cross a
+  // second, and a child may not expire after its parent.
+  const next = (token: string, ttl_seconds: number): Promise<Got> => send(token, "POST", "/v1/tokens", { scope: "*", actions: ["mint"], ttl_seconds });
   const chain = async (token: string, left: number): Promise<Got> => {
-    const got = await next(token);
+    const got = await next(token, 30 + left);
     return left === 0 || got.status !== 201 ? got : chain(getOr(map(read(got, object({ token: str })), (b) => b.token), ""), left - 1);
   };
   const last = await chain(w.token, 20);

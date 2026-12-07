@@ -2,10 +2,10 @@
 // In test mode every response lists its touches in X-Touched. Only `via: "direct"` is counted: vitest does
 // not run Workers Cache, so every cached config read misses here and shows as `cache_miss`.
 import { expect, test } from "vitest";
-import { ONE_CALL } from "../../src/core/cost.ts";
+import { object, str } from "../../src/core/decode.ts";
 import { getOr, map, none } from "../../src/core/option.ts";
 import type { Touched } from "../../src/core/types.ts";
-import { call, get, header, idem, mint, send, world } from "../support/client.ts";
+import { call, get, header, idem, mint, read, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -18,9 +18,11 @@ const count = (touched: Touched): Counts => {
 const MISSING: Counts = { issue: -1, namespace: -1, shard: -1, config: -1 };
 const direct = (got: Got): Counts => getOr(map(got.touched, count), MISSING);
 
-test("minting a token touches nothing, by any route", async () => {
-  const minted = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "acme", scope: "*", actions: ["read"], ttl_seconds: 60 });
-  expect([minted.status, getOr(minted.touched, [{ cls: "config", name: "missing header", via: "direct", cost: ONE_CALL }])]).toEqual([201, []]);
+test("minting a token touches the account config object once, to record the mint, by any route", async () => {
+  const minted = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "acme", scope: "*", actions: ["read", "mint"], ttl_seconds: 600 });
+  const token = getOr(map(read(minted, object({ token: str })), (b) => b.token), "");
+  const again = await send(token, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 60 });
+  expect([minted.status, direct(minted), again.status, direct(again)]).toEqual([201, { issue: 0, namespace: 0, shard: 0, config: 1 }, 201, { issue: 0, namespace: 0, shard: 0, config: 1 }]);
 });
 
 test("revoking a token touches the account config object once", async () => {

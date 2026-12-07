@@ -78,6 +78,8 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 | `DELETE .../issues/{key}/comments/{seq}` | `write` | optional, changes nothing | Remove a comment. Idempotent as it is. No body |
 | `POST /v1/tokens` | `mint` | not taken (`400`) | Mint a narrower token |
 | `POST /v1/tokens/revoke` | `admin` on scope `*` | not taken (`400`) | Revoke tokens |
+| `GET /v1/tokens/self` | none: any valid token | not taken (`400`) | [What your token is](#your-token): its id, scope, actions and expiry |
+| `GET /v1/tokens` | `admin` on scope `*` | not taken (`400`) | [List the account's tokens](#listing-tokens) |
 
 A known path with the wrong method answers `405` with an `Allow` header. A path that does not exist, including one with a trailing slash, is `404`.
 
@@ -392,8 +394,48 @@ Cache-Control: no-store
 - Actions are separate, with one overlap: every write answers with the thing written, so a token with `write` and no `read` sees an issue whenever it patches it.
 - Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`.
 - The namespace or issue named by the scope need not exist yet.
-- Keep `token_id` from the response: you need it to revoke the token. `issued_at` is what you revoke `before` when this token replaces older ones (see [Revoking](#revoking)).
+- Keep `token_id` from the response: you need it to revoke the token. If it is lost, an admin finds it in [the list](#listing-tokens). `issued_at` is what you revoke `before` when this token replaces older ones (see [Revoking](#revoking)).
 - `expires_at` falls on a whole second, up to one second sooner than `ttl_seconds` after `issued_at`.
+- Every mint is recorded in the account before the token is returned. If the record cannot be written the mint is `503` with `Retry-After: 1` and no token is issued: send it again (each attempt mints a new token).
+
+### Your token
+
+Any valid token can ask what it is. It needs no action, and a revoked or expired token gets `401` here as everywhere.
+
+```
+GET /v1/tokens/self
+
+200
+{"token_id":"e2601c6e-3c89-400d-a000-3181b50688e2","account":"readme","scope":"web","actions":["read","write"],
+ "issued_at":"2026-12-07T02:13:34.214Z","expires_at":"2026-12-07T02:14:34.000Z","root_issued_at":"2026-12-07T02:13:34.193Z",
+ "jurisdiction":null,"location_hint":null,
+ "parent":"0b0d74fa-bedc-43f3-8d5f-a6db70859a86","ancestors":["0b0d74fa-bedc-43f3-8d5f-a6db70859a86"]}
+```
+
+- `parent` is the token that minted this one, and `ancestors` its whole line, oldest first: revoking any of them revokes this token. Both are empty (`null`, `[]`) for a token the operator minted.
+- `root_issued_at` is the `issued_at` of the operator-minted token at the top of its family: what a `{"before": ...}` revocation is judged on.
+- `jurisdiction` and `location_hint` are the account's place, `null` when not set.
+- The answer never contains the token itself.
+
+### Listing tokens
+
+Needs `admin` on scope `*`. Lists every token minted in the account that has not expired, oldest first, revoked ones included:
+
+```
+GET /v1/tokens?per_page=1
+
+200
+Link: <https://issues.ivar.workers.dev/v1/tokens?per_page=1&after=eyJpc3N1ZWRfYXQiOjE3OTY2MDk2MTQxOTMsInRva2VuX2lkIjoiMGIwZDc0ZmEtYmVkYy00M2YzLThkNWYtYTZkYjcwODU5YTg2In0>; rel="next"
+{"items":[{"token_id":"0b0d74fa-bedc-43f3-8d5f-a6db70859a86","parent":null,"scope":"*","actions":["read","write","admin","mint"],
+           "issued_at":"2026-12-07T02:13:34.193Z","expires_at":"2026-12-07T02:23:34.000Z","revoked":false,"revocation":null}],
+ "recorded_since":"2026-12-07T02:13:34.193Z"}
+```
+
+- Each item is what was recorded at mint: `token_id`, `parent` (the minting token's id, `null` for an operator-minted one), `scope`, `actions`, `issued_at`, `expires_at`. Never the token or anything it could be rebuilt from.
+- `revoked` says whether the token would be refused now, judged as when it is presented. `revocation` says why: `{"by":"token_id","token_id":"<id>","revoked_at":"<time>"}` names the token itself or the ancestor whose revocation covers it; `{"by":"before","before":"<time>"}` is the account's time mark ([Revoking](#revoking)); `null` when not revoked. Revoke a listed token by its `token_id`.
+- `per_page` is 1 to 100 (default 30). When there are more, the `Link` header has the next page (`rel="next"`); its `after` is opaque. Any other parameter is a `400`.
+- **Only tokens minted since the account began recording are listed.** Recording started with the deploy of this endpoint; `recorded_since` is the issue time of the first token the account recorded (`null` if none was). Every token issued since is listed. A token minted earlier is not, and cannot be: its details exist only in the token. To be rid of one of those whose `token_id` is lost, [rotate](#revoking) (which ends its whole family and every other family rooted earlier) or let it expire.
+- A narrower token is `403`.
 
 ### Data location
 
@@ -450,7 +492,7 @@ POST /v1/tokens/revoke   {"before":"2026-12-05T19:47:41.512Z"}     every token f
 
 Tokens come in **families**: a token minted by the operator, and every token minted from it, and from those, at any depth. A token minted from another belongs to that token's family for good, whenever it is minted. Both forms of revocation follow the family, so a revoked token cannot outlive its revocation by minting a new one.
 
-- `token_id` is the UUID returned at mint, in upper or lower case. A single-token revocation is held for 90 days, the longest a token can live, and counts toward the limit of 1,000 for that long.
+- `token_id` is the UUID returned at mint, in upper or lower case. A lost one is in [the list](#listing-tokens), for tokens minted since the account began recording. A single-token revocation is held for 90 days, the longest a token can live, and counts toward the limit of 1,000 for that long.
 - `before` is an ISO 8601 timestamp with a zone, read to the millisecond, such as an `issued_at` from a mint. It revokes every token whose family's first token (the operator-minted one) was issued **strictly before** it: all of that family, including tokens minted from it after `before`, and after the call. A token's own issue time plays no part. A number, or a time more than 60 seconds ahead, is a `400`. A time slightly ahead (a fast clock) is taken as now. The mark only moves forward: an earlier `before` than the one in force changes nothing.
 - **To rotate:** have the operator mint a replacement, then revoke `before` the replacement's `issued_at`. The replacement and everything minted from it keep working; every older family stops. The replacement must come from the operator: a token minted from the one being replaced is in its family and stops with it. `{"before": <now>}` revokes every family first issued before that millisecond, the caller's included.
 - `before` is exclusive, and issue times are whole milliseconds. Two operator-minted tokens can carry the same `issued_at`, and then no `before` separates them: that `issued_at` keeps both, and anything later ends both. So before rotating, compare the replacement's `issued_at` with the old token's. If they are equal, revoke the old one by `token_id`. A token issued in the very millisecond of a `{"before": <now>}` is likewise kept.
@@ -544,6 +586,7 @@ Current figures, the measurement method and the design are in [docs/internals.md
 
 Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
 
+- **The token list starts with this deploy.** Tokens minted before an account began recording (`recorded_since`) are not listed, and no endpoint can find them.
 - **Revocation and archiving are not instant:** up to about 30 seconds for each, and up to 2 hours if the record that holds them cannot be read during that time (see [Tokens](#tokens) and [Namespaces](#namespaces)).
 - **A patch retried more than 24 hours later** is applied as a new change.
 - **`counts.total` is an estimate** and ignores filters.

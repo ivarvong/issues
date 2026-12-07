@@ -272,13 +272,13 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 
 - **Magic tokens:** the secret `MAGIC_TOKEN_HASHES` holds SHA-256 hashes of root tokens. A magic token may mint any token for any `account`. Compare hashes in constant time.
 - **Ordinary tokens** need `mint`. The new token must have the same `account`, a scope equal to or inside the minter's, actions that are a subset of the minter's, and an expiry no later than the minter's.
-- Minting writes nothing. Record `token_id`, `account`, `scope` and the minter's `token_id` as span attributes.
+- Every mint, an operator's included, is recorded in the account's `AccountConfigDO` (`recordMint`) before the token is returned. Order: draft the claims, sign, record, answer. A record that fails or is not answered within `LIMITS.rpc_config_source_ms` is `503` with `Retry-After: 1`, and the signed token is dropped: no token is ever handed out unrecorded. A record that landed after its bound lists a token nobody holds, which grants nothing and leaves the list when it expires. Record `token_id`, `account`, `scope` and the minter's `token_id` as span attributes.
 
 ### Revocation
 
 - `POST /v1/tokens/revoke` with `{token_id}` or `{before}`. Requires `admin` with scope `*`.
 - `{token_id}` covers that token and every token that lists it in `ancestors`.
-- `{before}` is an ISO 8601 timestamp with a zone, read to the millisecond; a number is `400`, as is a time more than 60 seconds ahead; a time slightly ahead is taken as now. It covers every token whose `root_issued_at` is strictly before it. Rotation: mint a replacement root, revoke `before` its `issued_at` (returned at mint). The replacement's family lives and every family rooted earlier ends. `before` is exclusive and root issue times are not unique (minting writes nothing, so nothing could make them so): two roots issued in the same millisecond carry the same `root_issued_at`, that time as `before` keeps both families, and any later time ends both. They are separated by `token_id` only. The mint response carries `issued_at`, so an operator can see that two are equal.
+- `{before}` is an ISO 8601 timestamp with a zone, read to the millisecond; a number is `400`, as is a time more than 60 seconds ahead; a time slightly ahead is taken as now. It covers every token whose `root_issued_at` is strictly before it. Rotation: mint a replacement root, revoke `before` its `issued_at` (returned at mint). The replacement's family lives and every family rooted earlier ends. `before` is exclusive and root issue times are not unique (nothing makes them so): two roots issued in the same millisecond carry the same `root_issued_at`, that time as `before` keeps both families, and any later time ends both. They are separated by `token_id` only. The mint response carries `issued_at`, so an operator can see that two are equal.
 - The mint response carries `issued_at` and `expires_at`, and the revoke response `revoked_before`, as ISO 8601 timestamps.
 - `AccountConfigDO` stores `revoked_before` (milliseconds, only ever raised) and a table of revoked `token_id` values with their expiry. Expired entries are dropped on later writes. The table holds at most 1,000 entries (`LIMITS.max_revoked`): a revoke past that is `409 revocation_limit`, and revoking by time still works.
 - The record carries a `version` that rises with every revoke. An isolate never replaces the copy it holds with one of a lower version: a read that began before a revoke and lands after it changes nothing. The namespace record is ordered the same way, by the namespace object's `revision`.
@@ -290,9 +290,12 @@ Keep verified claims in an isolate-level map keyed by SHA-256 of the token, for 
 - With a cached copy up to 1 hour old: keep serving.
 - With nothing cached, or a copy older than 1 hour: answer `503`.
 
-### Not in this version
+### Seeing a token, listing tokens
 
-Listing an account's tokens. That needs a `TokenDO` per token and an index, written at mint time.
+- `GET /v1/tokens/self`: any valid token, no action needed. Answers the token's own claims (`token_id`, `account`, `scope`, `actions`, `issued_at`, `expires_at`, `root_issued_at`, `jurisdiction`, `location_hint`, `parent`, `ancestors`), never the token. It reads nothing beyond the verification above: a revoked or expired token gets the usual `401`.
+- `GET /v1/tokens`: `admin` with scope `*`. The account's record of its mints, unexpired only, in mint order (`issued_at`, then `token_id`), `per_page` 1 to 100 (default 30) and an opaque `after` from the `Link` header. Each item: `token_id`, `parent`, `scope`, `actions`, `issued_at`, `expires_at`, `revoked` and `revocation` (`{by: "token_id", token_id, revoked_at}` naming the token itself or the ancestor whose revocation covers it, `{by: "before", before}` for the mark, or `null`). `revoked` is judged from the revocation record read in the same object call, exactly as step 3 judges a presented token.
+- The record holds no token and no hash of one. One row per mint, keyed by `(issued_at, token_id)`, with an index on `expires_at`; each mint drops at most `LIMITS.minted_tidy` (100) expired rows.
+- **Tokens minted before an account began recording are not listed.** The response's `recorded_since` says when that was (`null`: no mint recorded yet). There is no backfill: a token's claims exist only in the token.
 
 ## Durable Object interfaces
 
@@ -430,6 +433,8 @@ grow(i: { pool; seen_version: number }): { outcome; record: PoolRecord; touched 
 seal(i: { pool; shard }): { outcome; record: PoolRecord; touched }
 getRevocations(): { outcome; version: number; revoked_before: number; revoked: string[]; touched }
 revoke(i: { token_id?: string; before?: number }): { outcome; touched }   // before: milliseconds
+recordMint(i: { minted: Minted }): { outcome; touched }                    // idempotent: one row per token id and issue time
+listTokens(i: { after: Option<{ issued_at; token_id }>; limit: number }): { outcome; tokens: Minted[]; more; revoked_before; revoked: { token_id; at }[]; since: Option<number>; touched }
 
 interface PoolRecord {
   version: number;
@@ -455,6 +460,8 @@ All paths are under `/v1`, take `Authorization: Bearer {token}`, and return JSON
 | --- | --- | --- |
 | `POST /tokens` | `mint` | Mint a token |
 | `POST /tokens/revoke` | `admin`, scope `*` | Revoke by `token_id` or by issue time |
+| `GET /tokens/self` | none | The presented token's claims |
+| `GET /tokens` | `admin`, scope `*` | List the account's unexpired tokens |
 | `GET /namespaces` | `read`, scope `*` | List namespaces |
 | `PUT /namespaces/{namespace}` | `admin` | Create a namespace if absent |
 | `GET /namespaces/{namespace}` | `read` | Read a namespace |
@@ -714,7 +721,9 @@ This table is the contract. An operation may make Durable Object calls only as l
 | Operation | IssueDO | NamespaceDO | Index shards | AccountConfigDO |
 | --- | --- | --- | --- | --- |
 | Verify a token, warm | 0 | 0 | 0 | 0 |
-| Mint a token | 0 | 0 | 0 | 0 |
+| Mint a token | 0 | 0 | 0 | 1 (`recordMint`) |
+| Read a token's own claims | 0 | 0 | 0 | 0 |
+| List the account's tokens | 0 | 0 | 0 | 1 (`listTokens`) |
 | Revoke a token | 0 | 0 | 0 | 1 |
 | Create an issue | 1 | 0 | at most 1 `put` | 0 |
 | Read an issue or its comments | 1 | 0 | 0 | 0 |

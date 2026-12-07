@@ -15,7 +15,19 @@ Every example below runs as written once those three lines are set. The response
 One bearer token for your account. It can `read`, `write`, `admin` and `mint` on everything in the account (scope `*`).
 
 - **Keep it secret.** It goes in the `Authorization` header and nowhere else: not in a URL, not in a log, not in a repository.
-- **It expires.** A token lives at most 90 days. No endpoint reports a token's expiry: `expires_at` is in the response that minted it, so ask whoever gave you the token. After that time every request answers `401 token_expired`, and you need a new token from the operator.
+- **It expires.** A token lives at most 90 days. Ask the token itself when (any token can, whatever its actions):
+
+  ```sh
+  curl "$B/v1/tokens/self" -H "$H"
+  ```
+  ```
+  200
+  {"token_id":"0b0d74fa-bedc-43f3-8d5f-a6db70859a86","account":"acme","scope":"*","actions":["read","write","admin","mint"],
+   "issued_at":"2026-12-06T20:20:11.193Z","expires_at":"2027-03-06T20:20:11.000Z","root_issued_at":"2026-12-06T20:20:11.193Z",
+   "jurisdiction":null,"location_hint":null,"parent":null,"ancestors":[]}
+  ```
+
+  After `expires_at` every request answers `401 token_expired`, and you need a new token from the operator.
 - **Do not hand it to CI or to an agent.** Mint a narrower, shorter one for each:
 
 ```sh
@@ -37,7 +49,9 @@ A minted token never exceeds its parent: a scope inside the parent's, a subset o
 curl -X POST "$B/v1/tokens/revoke" -H "$H" -d '{"token_id":"e09c37bb-e8d3-457c-91f6-347f095c4306"}'
 ```
 
-The answer is `200` with the account's revocation state: `{"revoked_before":"1970-01-01T00:00:00.000Z","revoked":1}`. Revoking a token also revokes every token minted from it. It is in force everywhere within about 30 seconds. Revoking needs `admin` on scope `*`. More: [Tokens](../README.md#tokens).
+The answer is `200` with the account's revocation state: `{"revoked_before":"1970-01-01T00:00:00.000Z","revoked":1}`. Revoking a token also revokes every token minted from it. It is in force everywhere within about 30 seconds. Revoking needs `admin` on scope `*`.
+
+Lost a `token_id`? `curl "$B/v1/tokens" -H "$H"` lists every unexpired token minted in the account, with its `token_id`, `parent`, `scope`, `actions`, expiry and whether it is revoked (needs `admin` on scope `*`; paged with a `Link` header). Find it there and revoke it as above. Tokens minted before the account began recording (`recorded_since` in the answer) are not listed: the token you were given may be one of them. More: [Tokens](../README.md#tokens).
 
 ## 2. Make a namespace
 

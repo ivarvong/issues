@@ -38,7 +38,7 @@ import type { LoadedRuleset } from "./config.ts";
 import { FLAGS_TAG, followPool, forget, heldFaults, loadRuleset, locateNamespace, namespaceTag, noteNamespace, noteOverrides, noteRevocations, noteRuleset, overridesTag, readNamespace, readPool, readPoolVersion, revocationsTag } from "./config.ts";
 import type { Write } from "./flags.ts";
 import { faultsChange, flagsChange, killFaults, readRuleset, writeRuleset } from "./flags.ts";
-import { commentJson, errorJson, iso, issueJson, namespaceJson } from "./http.ts";
+import { commentJson, errorJson, iso, issueJson, namespaceJson, tokenRowJson, tokenSelfJson } from "./http.ts";
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
 
@@ -755,9 +755,25 @@ const placeJson = (c: T.Claims): Readonly<Record<string, string>> => ({
   ...(c.location_hint === "" ? {} : { location_hint: c.location_hint }),
 });
 
-// Minting writes nothing and touches nothing. Authority is judged here, on the decoded request: a token may
-// mint within its own scope, whatever that scope is.
-const mintToken = async ({ env, request, principal, now, sent }: Readonly<{ env: Cloudflare.Env; request: Request; principal: Principal; now: number; sent: Sent }>): Promise<Answer> => {
+// The account's config object, where the account's own records live: its revocations, and the record of its mints.
+const accountConfig = ({ ctx, home, account }: Readonly<{ ctx: Ctx; home: T.Place; account: Account }>) =>
+  stubOf({ namespace: ctx.exports.AccountConfigDO, place: home, name: names.accountName(account), bound_ms: P.LIMITS.rpc_config_source_ms });
+
+// Authority is judged here, on the decoded request: a token may mint within its own scope, whatever that scope
+// is. Every mint, an operator's included, is recorded in the account's config object (README "Listing tokens").
+//
+// The order is draft, sign, record, answer. A token can be used from the moment its holder has it, and the
+// holder has it only from this answer, so the answer waits for the record:
+//   - signing fails (no key): 503, and nothing was written.
+//   - the record fails, or is not answered within its bound: 503, and the signed token is dropped unseen. The
+//     row may have landed all the same (a write that finished after the bound): then the list shows a token
+//     nobody holds, which grants nothing and leaves the list when it expires. The other way round, a token
+//     handed out and not listed, cannot happen: there is no answer without the record.
+//   - the client sends the request again: a new token, with a new id. The runtime's own retries of the record
+//     carry the same id and issue time, and the object ignores the row it already holds.
+// Signing comes first because it is the one step that can fail here without a call: it costs nothing to sign a
+// token that is then dropped, and a failure then writes nothing.
+const mintToken = async ({ ctx, env, request, principal, now, sent }: Readonly<{ ctx: Ctx; env: Cloudflare.Env; request: Request; principal: Principal; now: number; sent: Sent }>): Promise<Answer> => {
   const body = both(noQuery(new URL(request.url).searchParams), mintSpec(sent.json));
   const minter: T.Minter = principal.t === "magic" ? { t: "magic" } : { t: "token", claims: principal.claims };
   const lacking = body.t === "ok" && principal.t === "magic" && body.value[1].account.t === "none";
@@ -766,6 +782,15 @@ const mintToken = async ({ env, request, principal, now, sent }: Readonly<{ env:
       ? some(T.mint(minter, { ...body.value[1], actions: body.value[1].actions }, { now, token_id: crypto.randomUUID() }))
       : none;
   const token = minted.t === "some" && minted.value.t === "ok" ? await sign(env, KID, minted.value.value) : none;
+  const drafted = token.t === "some" && minted.t === "some" && minted.value.t === "ok" ? some(minted.value.value) : none;
+  const recorded = await match(
+    andThen(drafted, (claims) => map(names.account(claims.account), (account) => ({ claims, account }))),
+    {
+      none: () => Promise.resolve(none),
+      some: ({ claims, account }) =>
+        call("config.source", () => accountConfig({ ctx, home: { jurisdiction: claims.jurisdiction, location_hint: claims.location_hint }, account }).recordMint({ minted: T.mintedOf(claims) }), P.LIMITS.rpc_config_source_ms),
+    },
+  );
   return body.t === "err"
     ? invalid(body.error)
     : minted.t === "none"
@@ -780,14 +805,57 @@ const mintToken = async ({ env, request, principal, now, sent }: Readonly<{ env:
               : insufficient("a token cannot mint more than it holds: it needs the mint action, and the new token must stay in its account, jurisdiction, location hint and scope, use only its actions, and expire no later")
         : token.t === "none"
           ? refuse({ status: 503, code: "unavailable", message: "signing key unavailable", touched: [] })
-          : jsonOk({
-              status: 201,
-              body: { token: token.value, token_id: minted.value.value.token_id, account: minted.value.value.account, ...placeJson(minted.value.value), scope: minted.value.value.scope, actions: minted.value.value.actions, issued_at: iso(minted.value.value.issued_at), expires_at: iso(minted.value.value.expires_at) },
-              headers: { "cache-control": "no-store" }, // a response that carries a credential is never stored
-              outcome: "ok",
-              touched: [],
-              attrs: { "minted.id": minted.value.value.token_id, "minted.account": minted.value.value.account, "minted.scope": minted.value.value.scope },
-            });
+          : recorded.t === "none"
+            ? refuse({ status: 503, code: "unavailable", message: "the account's record of its tokens did not answer in time, so no token was issued: send the request again", touched: [] })
+            : jsonOk({
+                status: 201,
+                body: { token: token.value, token_id: minted.value.value.token_id, account: minted.value.value.account, ...placeJson(minted.value.value), scope: minted.value.value.scope, actions: minted.value.value.actions, issued_at: iso(minted.value.value.issued_at), expires_at: iso(minted.value.value.expires_at) },
+                headers: { "cache-control": "no-store" }, // a response that carries a credential is never stored
+                outcome: "ok",
+                touched: recorded.value.touched,
+                attrs: { "minted.id": minted.value.value.token_id, "minted.account": minted.value.value.account, "minted.scope": minted.value.value.scope },
+              });
+};
+
+// GET /v1/tokens/self: the presented token's claims. Every valid token may ask, whatever its actions: by the
+// time this runs the token has passed the same checks as on any other endpoint (MAC, expiry, revocation).
+const showSelf = ({ url, claims }: Readonly<{ url: URL; claims: T.Claims }>): Answer => {
+  const bare = noQuery(url.searchParams);
+  return bare.t === "err" ? invalid(bare.error) : jsonOk({ status: 200, body: tokenSelfJson(claims), headers: {}, outcome: "ok", touched: [], attrs: {} });
+};
+
+// GET /v1/tokens: the account's record of its mints, a page at a time, in mint order. Each token's `revoked` is
+// judged from the revocation record read in the same call, as a presented token would be judged.
+const tokensQuery = params({
+  per_page: optional(intText, `must be a whole number from 1 to ${P.LIMITS.token_page}`, (n) => n >= 1 && n <= P.LIMITS.token_page),
+  after: optional(str, "must be the `after` of the previous page's Link header", (a) => T.decodeTokenCursor(a).t === "some"),
+});
+const listTokens = async (c: Call): Promise<Answer> => {
+  const q = tokensQuery(c.url.searchParams);
+  const answer = q.t === "ok" ? await call("config.source", () => accountConfig({ ctx: c.ctx, home: c.home, account: c.account }).listTokens({ after: andThen(q.value.after, T.decodeTokenCursor), limit: getOr(q.value.per_page, 30) }), P.LIMITS.rpc_config_source_ms) : none;
+  return q.t === "err"
+    ? invalid(q.error)
+    : match(answer, {
+        none: () => unavailable([]),
+        some: (r) => {
+          const next = r.more ? map(last(r.tokens), (t) => {
+            const url = new URL(c.url);
+            url.searchParams.set("after", T.encodeTokenCursor(t));
+            return url.toString();
+          }) : none;
+          const items = r.tokens.map((minted) => tokenRowJson({ minted, revocation: T.revocationOf({ minted, revoked_before: r.revoked_before, revoked: r.revoked }) }));
+          return jsonOk({
+            status: 200,
+            // `recorded_since`: the issue time of the first token the account recorded. Every token issued since is
+            // listed; one minted earlier, before recording began, is not. null: no mint was ever recorded.
+            body: { items, recorded_since: nullable(map(r.since, iso)) },
+            headers: getOr(map(next, (url): Headers_ => ({ link: `<${url}>; rel="next"` })), {}),
+            outcome: "ok",
+            touched: r.touched,
+            attrs: { "tokens.listed": items.length },
+          });
+        },
+      });
 };
 
 const revokeToken = async (c: Call): Promise<Answer> => {
@@ -840,13 +908,15 @@ const inNamespace = async (c: Call, namespace: Namespace, handle: (at: Call) => 
       : withAuth(await handle({ ...c, where: found.value.place }), found.touched);
 };
 
-const serve = async (c: Call, r: Exclude<Known, OperatorRoute | Readonly<{ t: "token_mint" }>>): Promise<Answer> => {
+const serve = async (c: Call, r: Exclude<Known, OperatorRoute | Readonly<{ t: "token_mint" | "token_self" }>>): Promise<Answer> => {
   const read = (noun: Noun): Shown => ({ noun, created_status: 200, write: "read", touched: [], attrs: {} });
   // Reads of one thing take no parameters.
   const bare = noQuery(c.url.searchParams);
   switch (r.t) {
     case "token_revoke":
       return revokeToken(c);
+    case "token_list":
+      return listTokens(c);
     case "account_export":
       return exportAccount(c);
     case "namespace_list":
@@ -994,6 +1064,8 @@ const flagsUsed = (r: Known): readonly F.FlagName[] => {
       return ["index_await_put"];
     case "token_mint":
     case "token_revoke":
+    case "token_self":
+    case "token_list":
     case "flags_get":
     case "flags_put":
     case "overrides_get":
@@ -1265,6 +1337,8 @@ const refusedHeaders = (r: Known): readonly string[] => {
       return ["If-None-Match"];
     case "token_mint":
     case "token_revoke":
+    case "token_self":
+    case "token_list":
     case "flags_get":
     case "overrides_get":
     case "faults_get":
@@ -1325,7 +1399,7 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
     case "magic":
       // An operator token mints, and reads and writes feature flags. It has no account, so it does nothing else.
       return r.t === "token_mint"
-        ? { answer: await admitted(request, r, (sent) => mintToken({ env, request, principal, now, sent })), attrs: base }
+        ? { answer: await admitted(request, r, (sent) => mintToken({ ctx, env, request, principal, now, sent })), attrs: base }
         : isOperatorRoute(r)
           ? { answer: await admitted(request, r, (sent) => operate({ ctx, request, route: r, now, sent })), attrs: { ...base, ...(r.t === "overrides_get" || r.t === "overrides_put" ? { account: r.account.slice(0, names.MAX_ACCOUNT).replaceAll(/[^A-Za-z0-9._-]/g, "?") } : {}), ...armedAttrs() } }
           : { answer: insufficient("an operator token only mints tokens and sets feature flags"), attrs: base };
@@ -1336,14 +1410,16 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
       // A token of an internal account may attach a fault rule to its own request by name.
       await (C.internal(principal.account) ? namedFault({ request, now, loading: async () => (await principal.flags).ruleset }) : Promise.resolve());
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
-      // one namespace may mint inside that namespace.
+      // one namespace may mint inside that namespace. A token may always see itself: that needs no action.
       const answer = r.t === "token_mint"
-        ? await admitted(request, r, (sent) => mintToken({ env, request, principal, now, sent }))
-        : isOperatorRoute(r)
-          ? insufficient("the token does not allow this") // operator only; said as for any other endpoint a token cannot use
-          : !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
-            ? insufficient("the token does not allow this")
-            : withAuth(await admitted(request, r, (sent) => serve({ ...c, sent }, r)), c.touched);
+        ? await admitted(request, r, (sent) => mintToken({ ctx, env, request, principal, now, sent }))
+        : r.t === "token_self"
+          ? withAuth(await admitted(request, r, () => Promise.resolve(showSelf({ url: c.url, claims: principal.claims }))), c.touched)
+          : isOperatorRoute(r)
+            ? insufficient("the token does not allow this") // operator only; said as for any other endpoint a token cannot use
+            : !T.allows(principal.claims, n.action, names.resourcePath(n.resource))
+              ? insufficient("the token does not allow this")
+              : withAuth(await admitted(request, r, (sent) => serve({ ...c, sent }, r)), c.touched);
       // What the flag records were and where they came from goes on every request's wide event; what
       // reading them touched (a cache miss, never a direct call) goes with the request's other touches.
       const said = await flags;

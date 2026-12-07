@@ -11,6 +11,10 @@ type IssueRef = Readonly<{ namespace: Namespace; key: Key; display_key: string }
 export type Route =
   | Readonly<{ t: "token_mint" }>
   | Readonly<{ t: "token_revoke" }>
+  // What the presented token is: its own claims. Any valid token may ask.
+  | Readonly<{ t: "token_self" }>
+  // Every unexpired token minted in the account since it began recording mints.
+  | Readonly<{ t: "token_list" }>
   // The operator's flag endpoints (docs/flags.md). `account` is as typed: the handler validates it.
   | Readonly<{ t: "flags_get" }>
   | Readonly<{ t: "flags_put" }>
@@ -55,6 +59,8 @@ const ISSUE = "/v1/namespaces/:namespace/issues/:key";
 const table: readonly Readonly<{ method: string; pattern: string; make: (vars: Vars) => Option<Route> }>[] = [
   { method: "POST", pattern: "/v1/tokens", make: () => some({ t: "token_mint" }) },
   { method: "POST", pattern: "/v1/tokens/revoke", make: () => some({ t: "token_revoke" }) },
+  { method: "GET", pattern: "/v1/tokens", make: () => some({ t: "token_list" }) },
+  { method: "GET", pattern: "/v1/tokens/self", make: () => some({ t: "token_self" }) },
   { method: "GET", pattern: "/v1/flags", make: () => some({ t: "flags_get" }) },
   { method: "PUT", pattern: "/v1/flags", make: () => some({ t: "flags_put" }) },
   { method: "GET", pattern: "/v1/faults", make: () => some({ t: "faults_get" }) },
@@ -116,6 +122,8 @@ export type Op =
   | "account.export"
   | "token.mint"
   | "token.revoke"
+  | "token.self"
+  | "token.list"
   | "flags.get"
   | "flags.put"
   | "overrides.get"
@@ -135,6 +143,11 @@ export const need = (r: Route): Need => {
       return { op: "token.mint", action: "mint", resource: account };
     case "token_revoke":
       return { op: "token.revoke", action: "admin", resource: account };
+    // Needs no action: a token may always see itself. The gateway answers it before any action is checked.
+    case "token_self":
+      return { op: "token.self", action: "read", resource: account };
+    case "token_list":
+      return { op: "token.list", action: "admin", resource: account };
     // Operator only: no token's actions reach these, whatever `action` says here.
     case "flags_get":
       return { op: "flags.get", action: "admin", resource: account };
