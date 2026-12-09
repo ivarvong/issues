@@ -10,6 +10,8 @@ H="Authorization: Bearer $TOKEN"
 
 Every example below runs as written once those three lines are set. The responses shown are real, with example values.
 
+**From code, send a `User-Agent`.** Requests with a library's default agent (Python's `urllib` sends `Python-urllib/3.x`) are refused by Cloudflare before they reach the service, with a `403` and error code 1010. Any explicit value works, for example `User-Agent: my-tool/1.0`. `curl`, `fetch` and `requests` are not affected.
+
 ## 1. What you were given
 
 One bearer token for your account. It can `read`, `write`, `admin` and `mint` on everything in the account (scope `*`).
