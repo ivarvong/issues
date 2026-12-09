@@ -189,7 +189,7 @@ Every error is `{"error":{"code":"...","message":"..."}}`. `code` is stable and 
 | 422 | `key_reused` | This `Idempotency-Key` was used here with a different body | Use a new key |
 | 503 | `unavailable`, `list_unavailable`, `export_unavailable`, `revocations_unavailable` | Part of the service did not answer in time | Wait for `Retry-After` (1 second), then retry with the same `Idempotency-Key` |
 
-There is no rate limit today, so no `429`. A `500` is a bug in the service: please report it. A `503` on a write does not say whether the write happened; the retry with the same key gives the exact answer. Full table: [Errors](../README.md#errors).
+An account may send 1,200 reads and 300 writes a minute; past that it gets `429 rate_limited` with `Retry-After: 60`: wait that long, then send the same request again ([Rate limits](../README.md#rate-limits)). A `500` is a bug in the service: please report it. A `503` on a write does not say whether the write happened; the retry with the same key gives the exact answer. Full table: [Errors](../README.md#errors).
 
 ## 7. What is promised
 

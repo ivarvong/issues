@@ -1,4 +1,5 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
+import { NAMESPACE, RATE } from "./src/core/rate.ts";
 
 // One Worker: an uncached gateway, two cached entrypoints, five SQLite Durable Object classes.
 // Deploy with `cf deploy` (never wrangler). Secrets: TOKEN_KEY_k1, MAGIC_TOKEN_HASHES (see .env.example).
@@ -19,6 +20,12 @@ export default defineConfig({
       // The id of the Worker version this code was uploaded as: the build id every RPC carries both ways (docs/rpc.md).
       VERSION: bindings.versionMetadata(),
       LIMITS: bindings.text("{}"),
+      // Per-account rate limits (src/core/rate.ts, README "Rate limits"): Workers Rate Limiting, counted per location.
+      READ_LIMIT: bindings.rateLimit({ namespace: NAMESPACE.read, simple: RATE.read }),
+      WRITE_LIMIT: bindings.rateLimit({ namespace: NAMESPACE.write, simple: RATE.write }),
+      TIGHT_LIMIT: bindings.rateLimit({ namespace: NAMESPACE.tight, simple: RATE.tight }),
+      // Accounts held to the tight allowance (src/settings.ts `tightAccounts`). Empty: none.
+      RATE_LIMIT_TIGHT_ACCOUNTS: bindings.text(setting("RATE_LIMIT_TIGHT_ACCOUNTS")),
       // Cache settings (src/settings.ts). Empty means the default in code; set in the environment of `cf deploy`.
       CACHE_NAMESPACE: bindings.text(setting("CACHE_NAMESPACE")),
       CACHE_REVOCATIONS: bindings.text(setting("CACHE_REVOCATIONS")),

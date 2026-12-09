@@ -182,6 +182,31 @@ Every unit of work has one wide event (`gateway`, `object`, `entry`: "Cost", bel
 
 Every span carries the code version that ran it. Storage is documented in [sql.md](sql.md), and how a stored shape changes without losing what is stored in [migrations.md](migrations.md).
 
+## Rate limits
+
+Per account, through the Workers Rate Limiting binding: [`src/core/rate.ts`](../src/core/rate.ts) (the figures and why), [`src/entry/limit.ts`](../src/entry/limit.ts) (the check), three bindings in `cloudflare.config.ts`. The client-facing rule is in the README, "Rate limits".
+
+| Allowance | Binding (namespace id) | A minute | Counts |
+|---|---|---|---|
+| `read` | `READ_LIMIT` (4201) | 1,200 | `GET` from an account token |
+| `write` | `WRITE_LIMIT` (4202) | 300 | every other method from an account token |
+| `tight` | `TIGHT_LIMIT` (4203) | 5 | every request from an account named in `RATE_LIMIT_TIGHT_ACCOUNTS` |
+
+The key is the account. Accounts named `internal-*` (smoke, canary, chaos, sweeps, drills) are exempt unless named in `RATE_LIMIT_TIGHT_ACCOUNTS`, a comma-separated setting read at deploy (`RATE_LIMIT_TIGHT_ACCOUNTS=a,b pnpm exec cf deploy`; every deploy without it clears it). An operator token has no account and is not limited.
+
+The check runs in the gateway once the token is known to be good and before the body is read or anything is addressed, so a refused request costs no object. Over the allowance: `429 rate_limited`, `Retry-After: 60` (the binding does not say when its window ends, so the whole period). A 429 is a 4xx and spends none of the SLO; it shows in Analytics Engine through its status. The check waits at most `CHECK_MS` (50 ms). If the binding throws or does not answer in that time the request goes through, and its wide event says so.
+
+On every request from an account token, the `gateway` wide event carries `limit.outcome` (`allowed`, `refused`, `exempt`, `unchecked`), `limit.allowance`, `limit.ms`, and with `unchecked` `limit.reason` (`error`, `timeout`).
+
+What the binding is, from developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/ (read 2026-12-09):
+
+- `period` is 10 or 60 seconds; `limit` is the count allowed in a period "in a single Cloudflare location". Whether the window is fixed or sliding is not stated.
+- "Rate limits are approximate and apply separately in each Cloudflare location"; "Counts are eventually consistent: each check uses a local count", and "These counts do not combine into one worldwide limit." A burst can pass the limit before it is refused.
+- A call that returns `success: false` does not add to the count.
+- `namespace_id` is a positive integer, as a string, unique in the Cloudflare account; bindings with the same id share counts, across Workers too.
+- The binding is not billed separately as far as the docs say: neither the binding page nor the Workers pricing page (developers.cloudflare.com/workers/platform/pricing/) names a price, and the limits page names no cap.
+- Called from a cache-invoked entrypoint (`ListEntry`, `ConfigEntry`), the binding counts per isolate and never shares its count (~/code/lab_notebook/mpl-web-limiter-render-rca-2026-11-11.md). It is called from the gateway only, which has Workers Cache off.
+
 ## RPC bounds
 
 Every call that leaves a Worker or an object races a timer: `send` in the RPC library for an object that is on it ([rpc.md](rpc.md); today `FlagReplicaDO`), and `call`, `ask` and `attempted` in [`src/rpc.ts`](../src/rpc.ts) for the rest. The bounds are `LIMITS.rpc_*` in [`src/core/pool.ts`](../src/core/pool.ts). Three rules set them:

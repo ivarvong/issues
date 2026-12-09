@@ -536,6 +536,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 412 | `precondition_failed` | `If-Match` is not the current revision | Read again, then retry |
 | 413 | `payload_too_large` | The request body is larger than 1 MiB (1,048,576 bytes), on any endpoint | Send a smaller body |
 | 422 | `key_reused` | This `Idempotency-Key` was already used here with a different body | Use a new key for a new write |
+| 429 | `rate_limited` | The account sent more reads or writes in a minute than its [rate limit](#rate-limits) allows. Nothing was read or written | Wait the `Retry-After` seconds (60), then send the same request again, with the same `Idempotency-Key` |
 | 500 | `internal` | A bug in the service. It is recorded | Report it |
 | 503 | `unavailable`, `list_unavailable`, `export_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry after the `Retry-After` the response carries (1 second), with backoff and the same `Idempotency-Key` |
 
@@ -558,7 +559,25 @@ If-Match is not the current revision of this issue: read it again, then retry
 | Patch replay memory | 24 hours, at most 1,024 patches per issue |
 | Single-token revocations held at once | 1,000 per account; each is held for 90 days, the longest a token can live |
 
-There is no request rate limit today.
+| Requests | 1,200 reads and 300 writes a minute per account; see [Rate limits](#rate-limits) |
+
+## Rate limits
+
+Each account has two allowances, counted apart, so that one runaway client cannot slow the service or run up its cost for everyone else:
+
+| | A minute, per account |
+|---|---|
+| Reads (`GET`) | 1,200 |
+| Writes (every other method: creates, changes, comments, namespaces, mints and revocations) | 300 |
+
+Both are far above what a person or a coding agent working hard sends: ten agents at once, each with a few calls in flight, is about 300 requests a minute, mostly reads. A loop that creates issues one after another stays under the write allowance.
+
+A request over the allowance is answered `429 rate_limited`, in the usual error shape, with `Retry-After: 60`. Nothing was read or written for it, so the same request (with the same `Idempotency-Key`, for a write) is safe to send again. What to do:
+
+- **Wait the `Retry-After` seconds before the next request**, then go on. Do not retry at once in a loop: a refused request does not count, but neither does it move you forward.
+- **Spread out a bulk job** (an import, a restore) rather than sending it as fast as it will go, and pause on the first `429` rather than letting every worker hit it.
+
+The counts are kept by each Cloudflare location and are approximate: a burst can pass a little above the allowance before it is refused, and requests sent through several locations at once are counted in each. A `429` is a refusal, not a failure of the service, and does not count against the [objective](#reliability).
 
 ## Reliability
 

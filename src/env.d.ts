@@ -24,6 +24,11 @@ declare namespace Cloudflare {
     MEMO_MS: string;
     SHIP_DRILL: string; // "smoke-fails" marks every response for bin/smoke.ts to refuse (settings.ts, the ship drill)
     CACHE_FORGET: string;
+    // Rate Limiting bindings, one per allowance (core/rate.ts, entry/limit.ts), keyed by account.
+    READ_LIMIT: RateLimit;
+    WRITE_LIMIT: RateLimit;
+    TIGHT_LIMIT: RateLimit;
+    RATE_LIMIT_TIGHT_ACCOUNTS: string; // accounts held to the tight allowance, comma-separated (settings.ts)
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only
   }
 }

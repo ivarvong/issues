@@ -693,3 +693,12 @@ test("a canary firing runs on the approved schedule or a 5th minute, and is skip
     firing({ cron: "* * * * *", scheduled_time: at(21) }),
   ]).toEqual([{ t: "run" }, { t: "run" }, { t: "skip", cron: "* * * * *" }]);
 });
+
+// An account named in RATE_LIMIT_TIGHT_ACCOUNTS (vitest.workers.config.ts) has 5 requests a minute: the sixth is
+// 429, in the service's error shape, with Retry-After (core/rate.ts).
+test("an account past its rate limit is answered 429 with Retry-After", async () => {
+  const token = await mint("internal-ratelimit-test");
+  const statuses = await [1, 2, 3, 4, 5].reduce(async (held: Promise<readonly number[]>) => [...(await held), (await get(token, "/v1/tokens/self")).status], Promise.resolve([]));
+  const over = await get(token, "/v1/tokens/self");
+  expect([statuses, over.status, errorCode(over), header(over, "retry-after")]).toEqual([[200, 200, 200, 200, 200], 429, "rate_limited", "60"]);
+});

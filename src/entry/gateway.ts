@@ -42,6 +42,9 @@ import { commentJson, errorJson, iso, issueJson, namespaceJson, tokenRowJson, to
 import type { Route } from "./route.ts";
 import { need, route } from "./route.ts";
 import { writeRequest } from "../requests.ts";
+import type { Allowance } from "../core/rate.ts";
+import { RATE } from "../core/rate.ts";
+import { checkLimit, limitAttrs } from "./limit.ts";
 
 type Ctx = ExecutionContext;
 type Headers_ = Readonly<Record<string, string>>;
@@ -1041,6 +1044,13 @@ const auditPage = async (c: Call, namespace: Namespace, asked: AuditAsked): Prom
 // error="invalid_token" when a credential was sent and not accepted); 403 says error="insufficient_scope".
 const REALM = 'Bearer realm="issues"';
 const challenge = (a: Answer, value: string): Answer => ({ ...a, headers: { ...a.headers, "www-authenticate": value } });
+// 429: the account passed its rate limit (core/rate.ts). A 4xx, so it spends none of the SLO. Retry-After is the
+// limit's whole period; nothing was read or written for the request.
+const ALLOWANCE_NOUN: Readonly<Record<Allowance, string>> = { read: "reads", write: "writes", tight: "requests" };
+const tooMany = ({ allowance, retry_after_s }: Readonly<{ allowance: Allowance; retry_after_s: number }>): Answer => {
+  const refused = refuse({ status: 429, code: "rate_limited", message: `this account sent more ${ALLOWANCE_NOUN[allowance]} than its limit of ${RATE[allowance].limit} a minute: wait the Retry-After seconds, then send the same request again`, touched: [] });
+  return { ...refused, headers: { ...refused.headers, "retry-after": String(retry_after_s) } };
+};
 const insufficient = (message: string): Answer => challenge(refuse({ status: 403, code: "forbidden", message, touched: [] }), `${REALM}, error="insufficient_scope"`);
 
 type Known = Exclude<Route, { t: "invalid_name" | "invalid_seq" | "unknown" | "wrong_method" }>;
@@ -1410,9 +1420,15 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
       const c: Omit<Call, "sent"> = { ctx, env, request, url: new URL(request.url), now, account: principal.account, home: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, where: { jurisdiction: principal.claims.jurisdiction, location_hint: principal.claims.location_hint }, token_id: principal.claims.token_id, op: getOr(option(request.headers.get("idempotency-key")), crypto.randomUUID()), request_id: crypto.randomUUID(), touched: authn.touched, flags };
       // A token of an internal account may attach a fault rule to its own request by name.
       await (C.internal(principal.account) ? namedFault({ request, now, loading: async () => (await principal.flags).ruleset }) : Promise.resolve());
+      // The account's rate limit (entry/limit.ts), before the body is read or anything is addressed.
+      const checking = Date.now();
+      const limited = await checkLimit({ env, account: principal.account, method: request.method });
+      const limit = limitAttrs({ limited, took_ms: Date.now() - checking });
       // A mint is authorized on what it asks for (core/token.ts `mint`), not on the route: a token scoped to
       // one namespace may mint inside that namespace. A token may always see itself: that needs no action.
-      const answer = r.t === "token_mint"
+      const answer = limited.t === "refused"
+        ? tooMany({ allowance: limited.allowance, retry_after_s: limited.retry_after_s })
+        : r.t === "token_mint"
         ? await admitted(request, r, (sent) => mintToken({ ctx, env, request, principal, now, sent }))
         : r.t === "token_self"
           ? withAuth(await admitted(request, r, () => Promise.resolve(showSelf({ url: c.url, claims: principal.claims }))), c.touched)
@@ -1425,7 +1441,7 @@ const authorized = async ({ ctx, env, request, route: r, authn, now }: Arrived &
       // reading them touched (a cache miss, never a direct call) goes with the request's other touches.
       const said = await flags;
       const told = C.internal(principal.account) ? marked(answer) : answer;
-      return { answer: r.t === "token_mint" || isOperatorRoute(r) ? told : { ...told, touched: [...told.touched, ...said.touched] }, attrs: { ...attrs, ...said.attrs, ...armedAttrs() } };
+      return { answer: r.t === "token_mint" || isOperatorRoute(r) ? told : { ...told, touched: [...told.touched, ...said.touched] }, attrs: { ...attrs, ...said.attrs, ...armedAttrs(), ...limit } };
     }
   }
 };
