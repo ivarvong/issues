@@ -33,7 +33,10 @@ const items: Decoder<readonly Readonly<{ key: string; revision: number }>[]> = (
 
 type Check = Readonly<{ name: string; pass: boolean }>;
 // `issue`: the issue's key as the ensure answered it. `revision`: its revision when the run began.
-type Flow = Readonly<{ checks: readonly Check[]; indexed: number; list_asks: number; issue: string; revision: number }>;
+// `statuses`: the HTTP status each step was answered with. The canary calls the handler in process, so its
+// requests write no wide event and no Analytics Engine point of their own: without these, a failed check does
+// not say what it got (notebook, 2026-12-08 22:00 UTC: a namespace PUT that was a 503 had to be inferred).
+type Flow = Readonly<{ checks: readonly Check[]; indexed: number; list_asks: number; issue: string; revision: number; statuses: Readonly<Record<string, number>> }>;
 
 // The promise a client is given (README, "Seeing your own write"): a write that answered X-Indexed: true is in
 // every list sent 10 seconds (LIMITS.list_ms) or more after its response. A list sent sooner may share the
@@ -92,6 +95,7 @@ const flow = async (send: Send, run: string): Promise<Flow> => {
     list_asks: Math.max(list1.asks, list2.asks),
     issue: key,
     revision: start,
+    statuses: { namespace: namespace.status, ensure_issue: ensured.status, reopen: reopened.status, patch: patched.status, comment: commented.status, read: read.status, close: closed.status },
   };
 };
 
@@ -129,7 +133,7 @@ export const runCanary = async (ctx: ExecutionContext, env: Cloudflare.Env, hand
   const ran: Flow =
     token.t === "some"
       ? await flow(send, `${now}-${crypto.randomUUID().slice(0, 8)}`)
-      : { checks: [{ name: "token", pass: false }], indexed: 0, list_asks: 0, issue: "", revision: 0 };
+      : { checks: [{ name: "token", pass: false }], indexed: 0, list_asks: 0, issue: "", revision: 0, statuses: {} };
   const checks = ran.checks;
   const failed = checks.filter((c) => !c.pass).map((c) => c.name);
   annotate("canary", {
@@ -142,6 +146,8 @@ export const runCanary = async (ctx: ExecutionContext, env: Cloudflare.Env, hand
     "canary.list_asks": ran.list_asks, // the most lists either write needed before a list had it. 1: the first list did.
     "canary.issue": ran.issue, // the one issue every run uses
     "canary.revision": ran.revision, // its revision when the run began: 4 more than at the start of the last complete run
+    // canary.status.namespace, canary.status.ensure_issue, ...: what each step was answered with.
+    ...Object.fromEntries(Object.entries(ran.statuses).map(([step, status]) => [`canary.status.${step}`, status])),
   });
   return checks;
 };
