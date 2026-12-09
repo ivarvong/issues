@@ -46,25 +46,26 @@ const clock = (): string => new Date().toISOString().slice(11, 19);
 const say = (text: string): void => console.log(`release ${clock()} ${text}`);
 
 // ---- cf -----------------------------------------------------------------------------------------------------
-const cf = (args: readonly string[]): Result<string, string> => {
+// `cf` writes its JSON to stdout and everything else (`result_info:`, progress) to stderr. `read`: what to keep.
+type Read = "stdout" | "both";
+const cf = ({ args, read }: Readonly<{ args: readonly string[]; read: Read }>): Result<string, string> => {
   const ran = spawnSync("pnpm", ["exec", "cf", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: CF_MS });
-  const said = `${getOr(option(ran.stdout), "")}\n${getOr(option(ran.stderr), "")}`;
-  return ran.status === 0 ? ok(said) : err(ran.signal === "SIGTERM" ? `cf ${args.slice(0, 3).join(" ")} did not finish within ${CF_MS / 1000} s` : `cf ${args.slice(0, 3).join(" ")} failed: ${said.trim().split("\n").slice(-6).join(" | ")}`);
+  const out = getOr(option(ran.stdout), "");
+  const said = `${out}\n${getOr(option(ran.stderr), "")}`;
+  return ran.status === 0 ? ok(read === "stdout" ? out : said) : err(ran.signal === "SIGTERM" ? `cf ${args.slice(0, 3).join(" ")} did not finish within ${CF_MS / 1000} s` : `cf ${args.slice(0, 3).join(" ")} failed: ${said.trim().split("\n").slice(-6).join(" | ")}`);
 };
 
 type Share = Readonly<{ version_id: string; percentage: number }>;
 const deploymentsOf = object({ deployments: array(object({ id: str, versions: array(object({ version_id: str, percentage: num })) })) });
-// The JSON follows a `result_info:` line.
-const jsonIn = (text: string): Option<unknown> => json(text.slice(Math.max(0, text.indexOf("\n{"))));
 
 // The version serving all traffic now. A split means an earlier release did not finish: nothing is changed.
 const serving = (): Result<string, string> => {
-  const listed = cf(["workers", "deployments", "list", "--worker", WORKER, "--per-page", "1"]);
+  const listed = cf({ args: ["workers", "deployments", "list", "--worker", WORKER, "--per-page", "1"], read: "stdout" });
   switch (listed.t) {
     case "err":
       return listed;
     case "ok": {
-      const versions = getOr(map(andThen(andThen(jsonIn(listed.value), deploymentsOf), (d) => head(d.deployments)), (d) => d.versions), []);
+      const versions = getOr(map(andThen(andThen(json(listed.value), deploymentsOf), (d) => head(d.deployments)), (d) => d.versions), []);
       const whole = versions.length === 1 ? head(versions.filter((v) => v.percentage === 100)) : none;
       return match<Share, Result<string, string>>(whole, {
         some: (v) => ok(v.version_id),
@@ -76,7 +77,7 @@ const serving = (): Result<string, string> => {
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
 const upload = (): Result<string, string> => {
-  const created = cf(["workers", "versions", "create", "--message", message, ...getOr(map(secretsFile, (file) => ["--secrets-file", file]), [])]);
+  const created = cf({ args: ["workers", "versions", "create", "--message", message, ...getOr(map(secretsFile, (file) => ["--secrets-file", file]), [])], read: "both" });
   switch (created.t) {
     case "err":
       return created;
@@ -84,7 +85,7 @@ const upload = (): Result<string, string> => {
       const line = head(created.value.split("\n").filter((l) => /version/i.test(l) && UUID.test(l)));
       const id = andThen(andThen(line, (l) => option(l.match(UUID))), (found) => option(found[0]));
       // The id is read from text meant for people, so the platform must confirm it before anything uses it.
-      const confirmed = andThen(id, (v) => (cf(["workers", "versions", "get", v, "--worker", WORKER]).t === "ok" ? some(v) : none));
+      const confirmed = andThen(id, (v) => (cf({ args: ["workers", "versions", "get", v, "--worker", WORKER], read: "stdout" }).t === "ok" ? some(v) : none));
       return match<string, Result<string, string>>(confirmed, { some: (v) => ok(v), none: () => err(`no version id in the upload's output: ${created.value.trim().split("\n").slice(-6).join(" | ")}`) });
     }
   }
@@ -92,7 +93,7 @@ const upload = (): Result<string, string> => {
 
 type Mode = "deferred" | "immediate";
 const deploy = ({ shares, mode }: Readonly<{ shares: readonly Share[]; mode: Mode }>): Result<string, string> => {
-  const done = cf(["workers", "deployments", "create", "--worker", WORKER, "--strategy", "percentage", "--versions", JSON.stringify(shares), "--durable-objects-code-update-mode", mode]);
+  const done = cf({ args: ["workers", "deployments", "create", "--worker", WORKER, "--strategy", "percentage", "--versions", JSON.stringify(shares), "--durable-objects-code-update-mode", mode], read: "stdout" });
   return done.t === "ok" ? ok(shares.map((s) => `${s.version_id.slice(0, 8)} ${s.percentage}%`).join(", ")) : done;
 };
 
@@ -156,13 +157,13 @@ const counts = ({ version, since }: Readonly<{ version: string; since: number }>
       groupBys: [{ type: "number", value: "status" }],
     },
   };
-  const queried = cf(["o11y", "telemetry", "query", "--body", JSON.stringify(body)]);
+  const queried = cf({ args: ["o11y", "telemetry", "query", "--body", JSON.stringify(body)], read: "stdout" });
   switch (queried.t) {
     case "err":
       return queried;
     case "ok": {
       const byStatus = getOr(
-        map(andThen(json(queried.value.slice(queried.value.indexOf("{"))), resultOf), (r) => r.calculations.flatMap((c) => c.aggregates.map((a) => ({ status: getOr(andThen(a.groupKey, (k) => option(Number(k))), 0), n: a.value })))),
+        map(andThen(json(queried.value), resultOf), (r) => r.calculations.flatMap((c) => c.aggregates.map((a) => ({ status: getOr(andThen(a.groupKey, (k) => option(Number(k))), 0), n: a.value })))),
         [],
       );
       const sum = (chosen: (status: number) => boolean): number => byStatus.filter((s) => chosen(s.status)).reduce((total, s) => total + s.n, 0);
