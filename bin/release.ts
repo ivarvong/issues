@@ -129,7 +129,7 @@ const seen = async (wanted: Wanted): Promise<Result<string, string>> => {
 const smoke = async ({ pinned, attempt }: Readonly<{ pinned: Option<string>; attempt: number }>): Promise<Result<string, string>> => {
   const ran = spawnSync("node", ["--env-file=.env", "bin/smoke.ts", ...getOr(map(pinned, (id) => ["--version", id]), [])], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: SMOKE_MS });
   const lines = getOr(option(ran.stdout), "").trim().split("\n");
-  const failed = lines.filter((l) => l.startsWith("FAIL"));
+  const failed = lines.filter((l) => l.startsWith("FAIL "));
   console.log([...failed.slice(0, 8), ...lines.slice(-1)].map((l) => `    ${l}`).join("\n"));
   const passed = ran.status === 0;
   await pause(passed || attempt >= 2 ? 0 : 5_000);
