@@ -247,4 +247,18 @@ Source: https://developers.cloudflare.com/workers/local-development/#remote-bind
 4. `touch.issue + touch.ns` and the ratio invariants need precomputed attributes or client-side math (section 2).
 5. With `max-age=0` on small-pool lists, the "Collapsing" metric depends on whether inline revalidations collapse. This is UNVERIFIED; measure it after deploy.
 6. Every ListEntry/ConfigEntry error path must set `Cache-Control: no-store`; otherwise a 404 is cached for 3 minutes by heuristic freshness.
-7. Gradual deploys with DO `exports`: expect to use `cf deploy` for lifecycle changes. Whether `versions create` works without lifecycle changes is UNVERIFIED.
+7. Gradual deploys with DO `exports`: expect to use `cf deploy` for lifecycle changes. Whether `versions create` works without lifecycle changes: VERIFIED in production on 2026-12-09 (section 7).
+
+## 7. Versions, gradual deployments and rollback (verified 2026-12-09, cf 1.0.0-rc.7)
+
+Pages read in full as markdown (`Accept: text/markdown`) on 2026-12-09. **VERIFIED-PROD** means observed in production.
+
+- `cf workers versions create` uploads a version without deploying it (`--message`, `--tag`, `--secrets-file`). `cf workers deployments create --worker <name> --strategy percentage --versions '[{"version_id":…,"percentage":…}]'` makes a deployment of one or two versions, with `--durable-objects-code-update-mode immediate|deferred` and `--durable-objects-code-update-max-delay`. `cf workers deployments list --worker <name> --per-page 1` prints the live deployment as JSON on stdout (`result_info:` goes to stderr). There is no `cf` rollback command: a rollback is a deployment of the old version at 100%. VERIFIED-PROD.
+- `versions create` works for this Worker (five SQLite Durable Object classes, no pending lifecycle change). VERIFIED-PROD: versions d6f66f63, c36da54a, 68d7d367.
+- An override (`Cloudflare-Workers-Version-Overrides: issues="<id>"`, a structured-header dictionary) is applied only if the version is in the current deployment, at any percentage including 0%; a location whose deployment has not arrived ignores it. https://developers.cloudflare.com/workers/versions-and-deployments/version-overrides/ . VERIFIED-PROD: at new 0%, pinned requests were answered by the new version 4 to 7 s after the deployment; once, one pinned answer after that came from the old version.
+- Version URLs are not generated for Workers that implement a Durable Object. https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/#limitations
+- Only one version of each Durable Object runs at a time; in a split deployment each object is assigned a version by the percentages and keeps it until the next deployment; an object is reset only when its version changes; same order and a rising share never move an object back. https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/with-durable-objects/ . VERIFIED-PROD: at new 0% every `object` event (204 of 204) was the previous build, pinned gateway requests included; at 10%, 19 of 88.
+- A version that changes Durable Object class lifecycle cannot be uploaded as a version; no rollback can cross such a change. Same page, and https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/#bindings
+- A rollback creates a deployment of the chosen version at 100% and removes the other from a split; resources are not changed by it. https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/
+- Durable Object code updates default to `deferred` with a 300 s maximum delay; `immediate` resets active objects at once. https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/
+- Gradual deployments are limited to the last 100 uploaded versions. https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/#deployments-limit

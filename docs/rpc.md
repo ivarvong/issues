@@ -209,7 +209,7 @@ Three rules.
 - `Class.method` for every public method of a Durable Object class in `src/do`;
 - `Object#kind` and `Object#kind.field` for every message kind of a protocol and each of its fields.
 
-[`bin/rpc-lock.ts`](../bin/rpc-lock.ts) runs in [`bin/ship.sh`](../bin/ship.sh) before the deploy and fails when a caller uses an item that is not in the lock, or that was first deployed less than 330 s ago (the platform's 300 s and a margin). After the deploy, `ship.sh` runs it with `--write`, which stamps the new items with the time; commit `rpc.lock`. So a new method or kind takes two deploys, at least 330 s apart: one that adds it to the object, one that calls it.
+[`bin/rpc-lock.ts`](../bin/rpc-lock.ts) runs in [`bin/ship.sh`](../bin/ship.sh) before the deploy and fails when a caller uses an item that is not in the lock, or that was first deployed less than 330 s ago (the platform's 300 s and a margin). Once the release has promoted the new version to 100% (`bin/release.ts`, [internals.md](internals.md#deploying)), `ship.sh` runs it with `--write`, which stamps the new items with the time; a release that was rolled back writes nothing. Commit `rpc.lock`. During a release the new gateway meets the previous objects first, pinned at 0% with no object on the new code (the dark stage), which is this rule exercised before any customer request. So a new method or kind takes two deploys, at least 330 s apart: one that adds it to the object, one that calls it.
 
 A use is found by reading source, not types: `.method(` in any file of `src/entry`, `src/do` or `src/*.ts` other than the class's own; for a kind, `t: "kind"` in a caller that names the protocol; for the wire method, a caller that names the protocol at all.
 

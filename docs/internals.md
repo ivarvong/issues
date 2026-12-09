@@ -110,10 +110,39 @@ pnpm install
 pnpm run check          # typecheck, lint, core tests (state machines and model checker)
 pnpm run test:workers   # API tests against a local runtime
 pnpm run dev            # serve locally on :8787
-bin/ship.sh            # every gate, then deploy, then smoke-test production
+bin/ship.sh            # every gate, then a staged release with automatic rollback (below)
 ```
 
 Two gates in `bin/ship.sh` are about what is already out there: `bin/schema.ts` (stored data: the epoch is frozen and stored shapes change only by migration steps, [migrations.md](migrations.md)) and `bin/rpc-lock.ts` (objects running the previous build, [rpc.md](rpc.md)).
+
+### Deploying
+
+After the gates, `bin/ship.sh` hands over to [`bin/release.ts`](../bin/release.ts), which never sends a new version straight to all traffic. Everything goes through `cf` (`cf workers versions create`, `cf workers deployments create|list`, `cf o11y telemetry query`); every `cf` call is bounded at 120 s, every request at 5 s (15 s in the smoke), every wait at 90 s, and the whole release at 20 minutes.
+
+| Stage | Deployment | What runs the new code | Passes when |
+|---|---|---|---|
+| upload | unchanged | nothing | `cf workers versions create` gives an id, and `cf workers versions get` confirms it |
+| dark | new 0%, previous 100% | only requests that ask for it with `Cloudflare-Workers-Version-Overrides: issues="<id>"`; no Durable Object | three pinned answers in a row carry the new `x-build`, then `bin/smoke.ts --version <id>` passes (every answer must come from that version) |
+| canary | new 10%, previous 90% | 10% of requests, and the objects the platform assigns to it | the pinned smoke passes again, and a 60 s watch of the new version's answers stays under the threshold |
+| full | new 100% | everything | three unpinned answers in a row come from it, the smoke passes unpinned, and a 45 s watch stays under the threshold |
+
+**The watch** counts the new version's own `gateway` wide events in Workers Observability (`build` = the version id, grouped by `status`), from a minute before the upload, every 15 s. **The threshold:** any `5xx` other than `503` (a bug, always), or `503`s that are 2 or more and over 1% of the version's answers (one `503` in a small sample is the platform's background: a 2 s Durable Object stall, notebook 2026-12-08 22:00).
+
+**When a stage fails**, the release deploys the previous version at 100% (with `--durable-objects-code-update-mode immediate` once objects have run the new code, so they move back at once rather than up to 300 s later), waits until three answers in a row come from something other than the new version, prints a `ROLLED BACK` banner and exits 2; `ship.sh` then does not write `rpc.lock`. A smoke gets two runs (a real fault fails both). Exit codes: 0 promoted, 1 not started (production unchanged), 2 rolled back, 3 the rollback itself failed (production may be split: look at `cf workers deployments list --worker issues`), 4 interrupted.
+
+**Another deploy during a release** (exit 4): before each deployment it makes, rollback included, the release reads the live deployment, and if it holds any version other than the new and the previous one, it stops and touches nothing more. This was learned the hard way on 2026-12-09: a session shipping with the old `ship.sh` deployed its version during this script's canary stage, and the full stage then replaced it (notebook). A release also refuses to start when the live deployment is a split.
+
+**What each stage proves, and the platform facts it rests on:**
+
+- **A version can be uploaded without serving anything, and reached by override at 0%.** An override is applied only if the version is in the current deployment, at any percentage, including 0% ([version overrides](https://developers.cloudflare.com/workers/versions-and-deployments/version-overrides/)). Version URLs, which would not need that, are not generated for a Worker that implements a Durable Object ([version URLs, limitations](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/#limitations)). A location whose deployment has not arrived ignores the override and answers with the percentages, so every answer is checked by its `x-build` header (measured: in the first release, one pinned answer came from the old version after the first had come from the new; the second smoke run passed).
+- **Durable Objects: gradual deployments work, one version per object.** When a deployment splits traffic, each object is assigned a version by the percentages, and keeps it until the next deployment; an object is reset only when its version changes; listing the versions in the same order while raising the new one's share never moves an object back ([gradual deployments with Durable Objects](https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/with-durable-objects/)). So at 0% every object runs the previous version, and the dark smoke is the new gateway against the objects that are out there: the skew `bin/rpc-lock.ts` guards, exercised before any customer sees it. Measured on 2026-12-09: in the dark stage 204 of 204 object events were the previous build; at 10%, 19 of 88. `deployments create` always lists the new version first.
+- **A rollback is a deployment.** It puts the chosen version at 100% and removes the other ([rollbacks](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)). It cannot cross a Durable Object class lifecycle change, and old code then meets whatever the new code stored, which is why [migrations.md](migrations.md) keeps every step readable by the build before it and why `use` waits until `expand` will not be rolled back.
+- **What cannot go through this path.** A version that changes a Durable Object class's lifecycle (a new, renamed or deleted class in `exports`) cannot be uploaded as a version ([same page, lifecycle changes](https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/with-durable-objects/#durable-object-class-lifecycle-changes)). Ship such a change alone with `DIRECT=1 bin/ship.sh`, which is `cf deploy` to 100% and a smoke, with no rollback possible. Cron triggers are the Worker's, not a version's: a change of schedule is not applied by this path (none is pending; the canary's is unchanged).
+- **The code update mode.** Each deployment uses `deferred` (an active object keeps its code until it hibernates, at most 300 s, [code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)) except a rollback after the dark stage, which uses `immediate`. `rpc.lock` is written only after promotion to 100%, so its 330 s count from when every object can have the new code.
+
+**The drill.** `SHIP_DRILL=smoke-fails bin/ship.sh "drill"` uploads a version that answers every request exactly as usual and adds `x-ship-drill: smoke-fails`, which `bin/smoke.ts` refuses. It fails in the dark stage, while it serves no customer request, and must be rolled back. Every answer carries `x-build` (the version id), which is how the release and the smoke know who answered.
+
+**At today's traffic the 10% window sees almost nothing but the smoke**: in the first release, 0 customer requests reached either version during the 78 s canary stage. It is the dark stage, the pinned smoke and the full-stage watch that protect production now; the canary stage earns its place as traffic grows.
 
 | Tool | Does |
 |---|---|
