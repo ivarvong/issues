@@ -38,11 +38,19 @@ export const CHECK_MS = 50;
 // The most names RATE_LIMIT_TIGHT_ACCOUNTS is read for.
 export const MAX_TIGHT = 20;
 
+// The internal accounts that prove the limits in production: counted like a customer's, never exempt.
+export const PROBE = "internal-ratelimit-";
+
 // Which allowance a request counts against. An internal account (internal-*: smoke, canary, chaos, sweeps) is
-// exempt, unless it is named in the tight list, which is how the production check holds one to 5 a minute.
+// exempt, unless it is named in the tight list, which is how the production check holds one to 5 a minute, or
+// is a probe (internal-ratelimit-*), which is held to the read and write allowances a customer has.
 export type Counted = Readonly<{ t: "counted"; allowance: Allowance }> | Readonly<{ t: "exempt" }>;
 export const countedAs = ({ account, method, tight, internal }: Readonly<{ account: string; method: string; tight: readonly string[]; internal: boolean }>): Counted =>
-  tight.includes(account) ? { t: "counted", allowance: "tight" } : internal ? { t: "exempt" } : { t: "counted", allowance: method === "GET" || method === "HEAD" ? "read" : "write" };
+  tight.includes(account)
+    ? { t: "counted", allowance: "tight" }
+    : internal && !account.startsWith(PROBE)
+      ? { t: "exempt" }
+      : { t: "counted", allowance: method === "GET" || method === "HEAD" ? "read" : "write" };
 
 // The names in a RATE_LIMIT_TIGHT_ACCOUNTS value: comma-separated, at most MAX_TIGHT of them.
 export const tightList = (value: string): readonly string[] =>

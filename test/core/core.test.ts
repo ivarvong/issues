@@ -10,6 +10,7 @@ import { LIMITS, defaultRecord } from "../../src/core/pool.ts";
 import type { Limits } from "../../src/core/pool.ts";
 import { selectTop } from "../../src/core/query.ts";
 import type { Cursor, Dir, Order } from "../../src/core/query.ts";
+import * as R from "../../src/core/rate.ts";
 import * as T from "../../src/core/token.ts";
 import type { Row } from "../../src/core/types.ts";
 
@@ -246,4 +247,21 @@ test("the isolate memo holds a byte budget: oldest entries go first, and a value
   expect(["a", "b", "c"].map((key) => held.get(key, 0).t)).toEqual(["none", "some", "some"]);
   held.set("d", "x".repeat(500), 0);
   expect(["b", "c", "d"].map((key) => held.get(key, 0).t)).toEqual(["some", "some", "none"]);
+});
+
+test("rate: a probe account (internal-ratelimit-*) is counted like a customer; other internal accounts are exempt", () => {
+  const counted = ({ account, method }: Readonly<{ account: string; method: string }>) => R.countedAs({ account, method, tight: ["internal-ratelimit-held"], internal: account.startsWith("internal-") });
+  expect([
+    counted({ account: "c1", method: "PATCH" }),
+    counted({ account: "internal-ratelimit-probe", method: "PATCH" }),
+    counted({ account: "internal-ratelimit-probe", method: "GET" }),
+    counted({ account: "internal-smoke", method: "PATCH" }),
+    counted({ account: "internal-ratelimit-held", method: "GET" }),
+  ]).toEqual([
+    { t: "counted", allowance: "write" },
+    { t: "counted", allowance: "write" },
+    { t: "counted", allowance: "read" },
+    { t: "exempt" },
+    { t: "counted", allowance: "tight" },
+  ]);
 });
