@@ -192,7 +192,7 @@ Per account, through the Workers Rate Limiting binding: [`src/core/rate.ts`](../
 | `write` | `WRITE_LIMIT` (4202) | 300 | every other method from an account token |
 | `tight` | `TIGHT_LIMIT` (4203) | 5 | every request from an account named in `RATE_LIMIT_TIGHT_ACCOUNTS` |
 
-The key is the account. Accounts named `internal-*` (smoke, canary, chaos, sweeps, drills) are exempt unless named in `RATE_LIMIT_TIGHT_ACCOUNTS`, a comma-separated setting read at deploy (`RATE_LIMIT_TIGHT_ACCOUNTS=a,b pnpm exec cf deploy`; every deploy without it clears it). An operator token has no account and is not limited.
+The key is the account. Accounts named `internal-*` (smoke, canary, chaos, sweeps, drills) are exempt unless named in `RATE_LIMIT_TIGHT_ACCOUNTS` or named `internal-ratelimit-*`: those probes are held to the read and write allowances a customer has, so the real figures can be proven in production without a setting. `RATE_LIMIT_TIGHT_ACCOUNTS` is a comma-separated setting read at deploy (`RATE_LIMIT_TIGHT_ACCOUNTS=a,b pnpm exec cf deploy`; every deploy without it clears it). An operator token has no account and is not limited.
 
 The check runs in the gateway once the token is known to be good and before the body is read or anything is addressed, so a refused request costs no object. Over the allowance: `429 rate_limited`, `Retry-After: 60` (the binding does not say when its window ends, so the whole period). A 429 is a 4xx and spends none of the SLO; it shows in Analytics Engine through its status. The check waits at most `CHECK_MS` (50 ms). If the binding throws or does not answer in that time the request goes through, and its wide event says so.
 
@@ -206,6 +206,12 @@ What the binding is, from developers.cloudflare.com/workers/runtime-apis/binding
 - `namespace_id` is a positive integer, as a string, unique in the Cloudflare account; bindings with the same id share counts, across Workers too.
 - The binding is not billed separately as far as the docs say: neither the binding page nor the Workers pricing page (developers.cloudflare.com/workers/platform/pricing/) names a price, and the limits page names no cap.
 - Called from a cache-invoked entrypoint (`ListEntry`, `ConfigEntry`), the binding counts per isolate and never shares its count (~/code/lab_notebook/mpl-web-limiter-render-rca-2026-11-11.md). It is called from the gateway only, which has Workers Cache off.
+
+What it did in production (issue #36; notebook/2026-12-05-build-log.md, 2026-12-09 "#36"):
+
+- **EWR, exact.** A probe account (`internal-ratelimit-*`, `PATCH {}` to a namespace that does not exist: 404, no object touched) got its first 429 at the 302nd write, over 1 connection (341 sent in 9.4 s) and over 8 (348 sent in 1.5 s). A burst from the first account at the start of the next clock minute, 51 s after its last write, had 5 of 58 allowed: the previous minute still counts, so the window is not a fixed clock minute that starts afresh.
+- **IAD, not enforced.** Account `c1`, build dc2e8609, 05:06:43–05:07:34: 678 `PATCH` writes in 51.6 s (8 connections, then 2), every one `limit.outcome=allowed`, `limit.allowance=write`, `limit.ms` 0 to 3, none `unchecked`, none `refused`. Our check ran on each with the account as the key and `WRITE_LIMIT` at 300 a minute; the binding answered `success: true` 678 times. Why IAD did not count is not visible to us.
+- So the figures are a brake, not a promise: the README says so and gives both measurements.
 
 ## RPC bounds
 

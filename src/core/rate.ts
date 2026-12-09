@@ -3,7 +3,9 @@
 // Limiting binding, and the bindings are declared from these numbers in cloudflare.config.ts.
 //
 // The binding counts per Cloudflare location and is eventually consistent, so each figure is per location,
-// approximate, and can be passed by a burst. `period` may only be 10 or 60 seconds.
+// approximate, and can be passed by a burst. `period` may only be 10 or 60 seconds. Measured (issue #36): exact
+// in EWR (the 302nd write in a minute refused, 1 or 8 connections); not enforced at all in IAD for one account
+// (678 writes in 52 s, every one allowed). A brake on cost, not a promise to a client.
 //
 // Why these figures (notebook/2026-12-05-build-log.md, 2026-12-09 "Per-account rate limits"):
 //   - A coding agent working hard makes one call per tool use, a few seconds apart; ten of them at once, each

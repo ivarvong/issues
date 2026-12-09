@@ -577,7 +577,7 @@ A request over the allowance is answered `429 rate_limited`, in the usual error 
 - **Wait the `Retry-After` seconds before the next request**, then go on. Do not retry at once in a loop: a refused request does not count, but neither does it move you forward.
 - **Spread out a bulk job** (an import, a restore) rather than sending it as fast as it will go, and pause on the first `429` rather than letting every worker hit it.
 
-The counts are kept by each Cloudflare location and are approximate: a burst can pass a little above the allowance before it is refused, and requests sent through several locations at once are counted in each. A `429` is a refusal, not a failure of the service, and does not count against the [objective](#reliability).
+The allowances are approximate, and are a protection for the service rather than a promise either way. Each Cloudflare location keeps its own counts ([Workers Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/#accuracy): "approximate", "eventually consistent"), so requests sent through several locations at once are counted in each, and one location can let more through than the figure. What we have measured: from one location the 302nd write in a minute was refused, sent over 1 connection and over 8; from another, one account sent 678 writes in 52 seconds and none was refused ([#36](https://github.com/ivarvong/issues/issues/36)). So do not count on a `429` to pace a bulk job: pace it yourself, under the figures above. A `429` is a refusal, not a failure of the service, and does not count against the [objective](#reliability).
 
 ## Reliability
 
