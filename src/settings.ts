@@ -27,7 +27,7 @@ const DEFAULTS = {
   CACHE_OVERRIDES: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
 } as const;
 type Name = keyof typeof DEFAULTS;
-const given = (name: Name | "MEMO_MS" | "CACHE_FORGET" | "FAULT_INJECTION"): Option<string> => option(bindings[name]);
+const given = (name: Name | "MEMO_MS" | "CACHE_FORGET" | "FAULT_INJECTION" | "SHIP_DRILL"): Option<string> => option(bindings[name]);
 const sound = (name: Name): Option<string> => {
   const value = getOr(given(name), "");
   return SHAPE.test(value) ? some(value) : none;
@@ -46,3 +46,8 @@ export const memoMs = (): number => {
 // injected anywhere in this deploy, whatever the fault rules say and whatever a request carries; the rules can
 // still be read, written and cleared. Anything else, or nothing, leaves injection to the rules.
 export const faultInjection = (): "off" | "by_rule" => (getOr(given("FAULT_INJECTION"), "") === "off" ? "off" : "by_rule");
+// The ship drill (docs/internals.md "Deploying"): SHIP_DRILL=smoke-fails bin/ship.sh uploads a version that
+// answers every request as usual and adds `x-ship-drill: smoke-fails`, which bin/smoke.ts refuses. So the
+// version fails its smoke while it serves no customer traffic, and bin/release.ts must roll it back.
+export type ShipDrill = "none" | "smoke-fails";
+export const shipDrill = (): ShipDrill => (getOr(given("SHIP_DRILL"), "") === "smoke-fails" ? "smoke-fails" : "none");

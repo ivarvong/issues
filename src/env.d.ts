@@ -22,6 +22,7 @@ declare namespace Cloudflare {
     CACHE_OVERRIDES: string;
     FAULT_INJECTION: string; // "off" injects no fault whatever the fault rules say (settings.ts, docs/chaos.md)
     MEMO_MS: string;
+    SHIP_DRILL: string; // "smoke-fails" marks every response for bin/smoke.ts to refuse (settings.ts, the ship drill)
     CACHE_FORGET: string;
     LIMITS: string; // JSON overrides for core/pool.ts LIMITS, honoured in test mode only
   }

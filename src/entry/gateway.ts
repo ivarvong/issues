@@ -27,7 +27,7 @@ import type { CommentReply, EntityReply } from "../do/entity.ts";
 import { eventsOf, ownReplayOf } from "../do/entity.ts";
 import { arming, attempted, bounded, buildId, cachedFetch, call, carried, named, sendEvents, stubOf } from "../rpc.ts";
 import type { Backoff } from "../rpc/policy.ts";
-import { faultInjection } from "../settings.ts";
+import { faultInjection, shipDrill } from "../settings.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, armedHere, costAttrs, mark, noted, scoped, summed, touchCounts } from "../telemetry.ts";
 import type { Admitted, FlagRecords, Principal } from "./auth.ts";
@@ -1490,6 +1490,17 @@ export const handle = (ctx: Ctx, env: Cloudflare.Env, request: Request): Promise
       : authenticated({ ctx, env, request, route: r, now: Date.now() });
 };
 
+
+const drillHeader = (): Readonly<Record<string, string>> => {
+  const drill = shipDrill();
+  switch (drill) {
+    case "none":
+      return {};
+    case "smoke-fails":
+      return { "x-ship-drill": drill };
+  }
+};
+
 export default class Gateway extends WorkerEntrypoint {
   // One request is one scope: the calls it makes are summed on its span, waitUntil work included.
   override fetch(request: Request): Promise<Response> {
@@ -1556,7 +1567,15 @@ export default class Gateway extends WorkerEntrypoint {
     return new Response(nullable(answer.body), {
       status: answer.status,
       // Responses are per token: never stored by a shared cache, and revalidated (ETag) by a private one.
-      headers: { "cache-control": "private, no-cache", ...answer.headers, ...(this.env.MODE === "test" ? { "x-touched": JSON.stringify(answer.touched) } : {}) },
+      // `x-build`: the Worker version that answered, so a deploy can tell that a version override was applied
+      // (bin/release.ts). `x-ship-drill`: only on a drill version, which bin/smoke.ts refuses.
+      headers: {
+        "cache-control": "private, no-cache",
+        ...answer.headers,
+        "x-build": buildId(),
+        ...drillHeader(),
+        ...(this.env.MODE === "test" ? { "x-touched": JSON.stringify(answer.touched) } : {}),
+      },
     });
   }
 

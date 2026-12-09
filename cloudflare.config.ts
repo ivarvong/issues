@@ -28,6 +28,8 @@ export default defineConfig({
       // The hard switch for fault injection (src/settings.ts, docs/chaos.md): FAULT_INJECTION=off injects nothing.
       FAULT_INJECTION: bindings.text(setting("FAULT_INJECTION")),
       MEMO_MS: bindings.text(setting("MEMO_MS")),
+      // The ship drill (src/settings.ts): SHIP_DRILL=smoke-fails uploads a version whose smoke fails, to prove rollback.
+      SHIP_DRILL: bindings.text(setting("SHIP_DRILL")),
       CACHE_FORGET: bindings.text(setting("CACHE_FORGET")),
       // Stream issues_events -> sink issues_events_sink -> Basin table issues.events in R2 bucket issues-events.
       // Stream issues_reads -> sink issues_reads_sink -> Basin table issues.reads: one row per read through a cache.

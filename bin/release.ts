@@ -1,0 +1,284 @@
+// Release a new Worker version in stages, and put the previous one back by itself when a stage fails.
+//   node --env-file=.env bin/release.ts --message <text> --secrets-file <path>
+//   options: --canary-percent <n> (10)   --canary-watch-seconds <n> (60)   --full-watch-seconds <n> (45)
+// bin/ship.sh runs it after the gates. docs/internals.md "Deploying" says what each stage proves, and why.
+//
+//   upload   `cf workers versions create`: the new version exists and serves nothing.
+//   dark     deployment: new 0%, previous 100%. No request reaches the new version unless it asks for it with
+//            Cloudflare-Workers-Version-Overrides, and every Durable Object stays on the previous version (an
+//            object is given a version by the percentages). bin/smoke.ts runs pinned to the new version: the
+//            new gateway against the objects that are out there, the skew bin/rpc-lock.ts guards.
+//   canary   deployment: new N%, previous the rest. N% of requests, and N% of objects, run the new version.
+//            The smoke again, pinned, then a watch of the new version's own answers (the `build` field of its
+//            `gateway` wide events in Workers Observability) for a bounded window.
+//   full     deployment: new 100%. The smoke unpinned, and a shorter watch.
+// A stage fails when its deployment is refused, the version does not answer within SERVED_MS, the smoke fails
+// twice, or the watch sees too many server errors (`breached`). Then: a deployment of the previous version at
+// 100%, said loudly, and a non-zero exit. Every call to `cf` and every request is bounded, and so is every wait.
+import { spawnSync } from "node:child_process";
+import { array, json, maybe, num, object, str } from "../src/core/decode.ts";
+import type { Option } from "../src/core/option.ts";
+import { andThen, getOr, head, map, match, none, option, some } from "../src/core/option.ts";
+import type { Result } from "../src/core/types.ts";
+import { err, ok } from "../src/core/types.ts";
+
+const WORKER = "issues";
+const CF_MS = 120_000; // one call to `cf` (an upload builds and sends the bundle: about 20 s when measured)
+const SMOKE_MS = 240_000; // one smoke run (about 50 requests, each bounded at 15 s by bin/smoke.ts)
+const SERVED_MS = 90_000; // until a deployment change is seen from here
+const REQUEST_MS = 5_000;
+const POLL_MS = 3_000;
+const WATCH_EVERY_MS = 15_000;
+const QUERY_MARGIN_MS = 60_000; // the watch counts from a minute before the upload
+
+const argv = process.argv.slice(2);
+const argument = (name: string): Option<string> => (argv.includes(`--${name}`) ? option(argv[argv.indexOf(`--${name}`) + 1]) : none);
+const number = ({ name, fallback }: Readonly<{ name: string; fallback: number }>): number => getOr(map(argument(name), Number), fallback);
+const message = getOr(argument("message"), "release");
+const secretsFile = argument("secrets-file");
+const canaryPercent = number({ name: "canary-percent", fallback: 10 });
+const canaryWatchMs = number({ name: "canary-watch-seconds", fallback: 60 }) * 1_000;
+const fullWatchMs = number({ name: "full-watch-seconds", fallback: 45 }) * 1_000;
+const base = getOr(option(process.env["ISSUES_URL"]), "https://issues.ivar.workers.dev");
+
+const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+const clock = (): string => new Date().toISOString().slice(11, 19);
+const say = (text: string): void => console.log(`release ${clock()} ${text}`);
+
+// ---- cf -----------------------------------------------------------------------------------------------------
+const cf = (args: readonly string[]): Result<string, string> => {
+  const ran = spawnSync("pnpm", ["exec", "cf", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: CF_MS });
+  const said = `${getOr(option(ran.stdout), "")}\n${getOr(option(ran.stderr), "")}`;
+  return ran.status === 0 ? ok(said) : err(ran.signal === "SIGTERM" ? `cf ${args.slice(0, 3).join(" ")} did not finish within ${CF_MS / 1000} s` : `cf ${args.slice(0, 3).join(" ")} failed: ${said.trim().split("\n").slice(-6).join(" | ")}`);
+};
+
+type Share = Readonly<{ version_id: string; percentage: number }>;
+const deploymentsOf = object({ deployments: array(object({ id: str, versions: array(object({ version_id: str, percentage: num })) })) });
+// The JSON follows a `result_info:` line.
+const jsonIn = (text: string): Option<unknown> => json(text.slice(Math.max(0, text.indexOf("\n{"))));
+
+// The version serving all traffic now. A split means an earlier release did not finish: nothing is changed.
+const serving = (): Result<string, string> => {
+  const listed = cf(["workers", "deployments", "list", "--worker", WORKER, "--per-page", "1"]);
+  switch (listed.t) {
+    case "err":
+      return listed;
+    case "ok": {
+      const versions = getOr(map(andThen(andThen(jsonIn(listed.value), deploymentsOf), (d) => head(d.deployments)), (d) => d.versions), []);
+      const whole = versions.length === 1 ? head(versions.filter((v) => v.percentage === 100)) : none;
+      return match<Share, Result<string, string>>(whole, {
+        some: (v) => ok(v.version_id),
+        none: () => err(`the current deployment is not one version at 100% (${JSON.stringify(versions)}): finish or undo it first`),
+      });
+    }
+  }
+};
+
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+const upload = (): Result<string, string> => {
+  const created = cf(["workers", "versions", "create", "--message", message, ...getOr(map(secretsFile, (file) => ["--secrets-file", file]), [])]);
+  switch (created.t) {
+    case "err":
+      return created;
+    case "ok": {
+      const line = head(created.value.split("\n").filter((l) => /version/i.test(l) && UUID.test(l)));
+      const id = andThen(andThen(line, (l) => option(l.match(UUID))), (found) => option(found[0]));
+      // The id is read from text meant for people, so the platform must confirm it before anything uses it.
+      const confirmed = andThen(id, (v) => (cf(["workers", "versions", "get", v, "--worker", WORKER]).t === "ok" ? some(v) : none));
+      return match<string, Result<string, string>>(confirmed, { some: (v) => ok(v), none: () => err(`no version id in the upload's output: ${created.value.trim().split("\n").slice(-6).join(" | ")}`) });
+    }
+  }
+};
+
+type Mode = "deferred" | "immediate";
+const deploy = ({ shares, mode }: Readonly<{ shares: readonly Share[]; mode: Mode }>): Result<string, string> => {
+  const done = cf(["workers", "deployments", "create", "--worker", WORKER, "--strategy", "percentage", "--versions", JSON.stringify(shares), "--durable-objects-code-update-mode", mode]);
+  return done.t === "ok" ? ok(shares.map((s) => `${s.version_id.slice(0, 8)} ${s.percentage}%`).join(", ")) : done;
+};
+
+// ---- what answers ---------------------------------------------------------------------------------------------
+// The build that answers one unauthenticated request (a 401: nothing is touched), pinned or not.
+const answeredBy = async (pinned: Option<string>): Promise<string> => {
+  const headers = getOr(map(pinned, (id): Record<string, string> => ({ "cloudflare-workers-version-overrides": `${WORKER}="${id}"` })), {});
+  const res = await fetch(`${base}/v1/namespaces`, { headers, signal: AbortSignal.timeout(REQUEST_MS) }).catch(() => new Response("", { status: 599 }));
+  await res.text().catch(() => "");
+  return getOr(option(res.headers.get("x-build")), "");
+};
+
+type Wanted = Readonly<{ t: "pinned"; version: string }> | Readonly<{ t: "all"; version: string }> | Readonly<{ t: "not"; version: string }>;
+// Pinned: one answer from the version. All, or not: three answers in a row from it, or from anything else.
+const served = async ({ wanted, deadline, run }: Readonly<{ wanted: Wanted; deadline: number; run: number }>): Promise<boolean> => {
+  const pinned = wanted.t === "pinned" ? some(wanted.version) : none;
+  const build = await answeredBy(pinned);
+  const good = wanted.t === "not" ? build !== wanted.version : build === wanted.version;
+  const needed = wanted.t === "pinned" ? 1 : 3;
+  const streak = good ? run + 1 : 0;
+  const waiting = streak < needed && Date.now() < deadline;
+  await pause(waiting ? POLL_MS : 0);
+  return waiting ? served({ wanted, deadline, run: streak }) : streak >= needed;
+};
+const seen = async (wanted: Wanted): Promise<Result<string, string>> => {
+  const started = Date.now();
+  const got = await served({ wanted, deadline: started + SERVED_MS, run: 0 });
+  return got ? ok(`${wanted.t} ${wanted.version.slice(0, 8)} seen after ${Math.round((Date.now() - started) / 1000)} s`) : err(`${wanted.t} ${wanted.version.slice(0, 8)} not seen within ${SERVED_MS / 1000} s`);
+};
+
+// ---- smoke --------------------------------------------------------------------------------------------------
+// Up to two runs: a real fault fails both. A run pinned to a version fails any answer from another.
+const smoke = async ({ pinned, attempt }: Readonly<{ pinned: Option<string>; attempt: number }>): Promise<Result<string, string>> => {
+  const ran = spawnSync("node", ["--env-file=.env", "bin/smoke.ts", ...getOr(map(pinned, (id) => ["--version", id]), [])], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: SMOKE_MS });
+  const lines = getOr(option(ran.stdout), "").trim().split("\n");
+  const failed = lines.filter((l) => l.startsWith("FAIL"));
+  console.log([...failed.slice(0, 8), ...lines.slice(-1)].map((l) => `    ${l}`).join("\n"));
+  const passed = ran.status === 0;
+  await pause(passed || attempt >= 2 ? 0 : 5_000);
+  return passed ? ok(`smoke passed (run ${attempt})`) : attempt >= 2 ? err(`smoke failed twice (${failed.length} failed calls in the second run${ran.signal === "SIGTERM" ? `, cut at ${SMOKE_MS / 1000} s` : ""})`) : smoke({ pinned, attempt: attempt + 1 });
+};
+
+// ---- watch: the new version's own answers, from its `gateway` wide events ------------------------------------
+type Counts = Readonly<{ requests: number; unavailable: number; broken: number }>;
+const resultOf = object({ calculations: array(object({ aggregates: array(object({ groupKey: maybe(str), value: num })) })) });
+const filter = ({ key, operation, type, value }: Readonly<{ key: string; operation: string; type: string; value: string }>): Readonly<Record<string, string>> => ({ key, operation, type, value });
+const counts = ({ version, since }: Readonly<{ version: string; since: number }>): Result<Counts, string> => {
+  const body = {
+    queryId: "adhoc",
+    timeframe: { from: since - QUERY_MARGIN_MS, to: Date.now() },
+    view: "calculations",
+    limit: 100,
+    parameters: {
+      filters: [
+        filter({ key: "$metadata.service", operation: "eq", type: "string", value: WORKER }),
+        filter({ key: "$metadata.type", operation: "eq", type: "string", value: "span" }),
+        filter({ key: "build", operation: "eq", type: "string", value: version }),
+        { key: "status", operation: "exists", type: "number" },
+      ],
+      calculations: [{ operator: "count", alias: "n" }],
+      groupBys: [{ type: "number", value: "status" }],
+    },
+  };
+  const queried = cf(["o11y", "telemetry", "query", "--body", JSON.stringify(body)]);
+  switch (queried.t) {
+    case "err":
+      return queried;
+    case "ok": {
+      const byStatus = getOr(
+        map(andThen(json(queried.value.slice(queried.value.indexOf("{"))), resultOf), (r) => r.calculations.flatMap((c) => c.aggregates.map((a) => ({ status: getOr(andThen(a.groupKey, (k) => option(Number(k))), 0), n: a.value })))),
+        [],
+      );
+      const sum = (chosen: (status: number) => boolean): number => byStatus.filter((s) => chosen(s.status)).reduce((total, s) => total + s.n, 0);
+      return ok({ requests: sum(() => true), unavailable: sum((s) => s === 503), broken: sum((s) => s >= 500 && s !== 503) });
+    }
+  }
+};
+// The threshold. Any 5xx but a 503 is a bug (docs/internals.md "Reliability"), so one is enough. A 503 is a bound
+// that expired; one in a small sample is the platform's background (a 2 s Durable Object stall, notebook
+// 2026-12-08 22:00), so 503s break the threshold at 2 or more and above 1% of the version's requests.
+const breached = (c: Counts): Option<string> =>
+  c.broken > 0 ? some(`${c.broken} answers 5xx other than 503`) : c.unavailable >= 2 && c.unavailable > c.requests / 100 ? some(`${c.unavailable} answers 503 of ${c.requests}`) : none;
+
+const watch = async ({ version, since, until, polls }: Readonly<{ version: string; since: number; until: number; polls: number }>): Promise<Result<string, string>> => {
+  const now = counts({ version, since });
+  const verdict: Result<Option<string>, string> = now.t === "ok" ? ok(breached(now.value)) : polls > 0 ? ok(none) : now;
+  const line = now.t === "ok" ? `${now.value.requests} answers, ${now.value.unavailable} 503, ${now.value.broken} other 5xx` : now.error;
+  say(`  watch ${version.slice(0, 8)}: ${line}`);
+  const again = verdict.t === "ok" && verdict.value.t === "none" && Date.now() < until;
+  await pause(again ? Math.min(WATCH_EVERY_MS, Math.max(0, until - Date.now())) : 0);
+  return again
+    ? watch({ version, since, until, polls: polls + (now.t === "ok" ? 1 : 0) })
+    : verdict.t === "err"
+      ? err(`the watch could not read the version's answers: ${verdict.error}`)
+      : match(verdict.value, { some: (why) => err(`error threshold broken: ${why}`), none: () => (polls + (now.t === "ok" ? 1 : 0) > 0 ? ok(`watch clean: ${line}`) : err("the watch never read the version's answers")) });
+};
+
+// ---- the stages ---------------------------------------------------------------------------------------------
+type Stage = "dark" | "canary" | "full";
+type Check = () => Promise<Result<string, string>>;
+const steps = async (checks: readonly Check[]): Promise<Result<string, string>> => {
+  const [first, ...rest] = checks;
+  const done = await getOr(map(option(first), (check) => check()), Promise.resolve(ok("")));
+  say(`  ${done.t === "ok" ? done.value : `FAILED: ${done.error}`}`);
+  return done.t === "err" || rest.length === 0 ? done : steps(rest);
+};
+
+const stage = ({ name, version, previous, since }: Readonly<{ name: Stage; version: string; previous: string; since: number }>): Promise<Result<string, string>> => {
+  say(`stage ${name}`);
+  switch (name) {
+    case "dark":
+      return steps([
+        () => Promise.resolve(deploy({ shares: [{ version_id: version, percentage: 0 }, { version_id: previous, percentage: 100 }], mode: "deferred" })),
+        () => seen({ t: "pinned", version }),
+        () => smoke({ pinned: some(version), attempt: 1 }),
+      ]);
+    case "canary":
+      return steps([
+        () => Promise.resolve(deploy({ shares: [{ version_id: version, percentage: canaryPercent }, { version_id: previous, percentage: 100 - canaryPercent }], mode: "deferred" })),
+        () => smoke({ pinned: some(version), attempt: 1 }),
+        () => watch({ version, since, until: Date.now() + canaryWatchMs, polls: 0 }),
+      ]);
+    case "full":
+      return steps([
+        () => Promise.resolve(deploy({ shares: [{ version_id: version, percentage: 100 }], mode: "deferred" })),
+        () => seen({ t: "all", version }),
+        () => smoke({ pinned: none, attempt: 1 }),
+        () => watch({ version, since, until: Date.now() + fullWatchMs, polls: 0 }),
+      ]);
+  }
+};
+
+type Ending =
+  | Readonly<{ t: "promoted"; version: string; previous: string }>
+  | Readonly<{ t: "not_started"; reason: string }>
+  | Readonly<{ t: "rolled_back"; version: string; previous: string; stage: Stage; reason: string }>
+  | Readonly<{ t: "rollback_failed"; version: string; previous: string; stage: Stage; reason: string; rollback: string }>;
+
+// Back to the previous version at 100%. From the dark stage no object ran the new code, so the default update
+// applies; after it, objects on the new version are moved back at once (`immediate`), not up to 300 s later.
+const rollBack = async ({ version, previous, stage: failed, reason }: Readonly<{ version: string; previous: string; stage: Stage; reason: string }>): Promise<Ending> => {
+  say(`ROLLING BACK to ${previous} (the ${failed} stage failed: ${reason})`);
+  const back = await steps([() => Promise.resolve(deploy({ shares: [{ version_id: previous, percentage: 100 }], mode: failed === "dark" ? "deferred" : "immediate" })), () => seen({ t: "not", version })]);
+  return back.t === "ok" ? { t: "rolled_back", version, previous, stage: failed, reason } : { t: "rollback_failed", version, previous, stage: failed, reason, rollback: back.error };
+};
+
+const stages = async ({ version, previous, since, left }: Readonly<{ version: string; previous: string; since: number; left: readonly Stage[] }>): Promise<Ending> => {
+  const [name, ...rest] = left;
+  const passed = await getOr(map(option(name), (n) => stage({ name: n, version, previous, since })), Promise.resolve(ok("")));
+  return passed.t === "err"
+    ? rollBack({ version, previous, stage: getOr(option(name), "full"), reason: passed.error })
+    : rest.length === 0
+      ? { t: "promoted", version, previous }
+      : stages({ version, previous, since, left: rest });
+};
+
+const release = async (): Promise<Ending> => {
+  const previous = serving();
+  const since = Date.now();
+  say(previous.t === "ok" ? `serving ${previous.value}; uploading` : `not started: ${previous.error}`);
+  const version = previous.t === "ok" ? upload() : previous;
+  say(version.t === "ok" ? `uploaded ${version.value} (serves nothing yet)` : `not started: ${version.error}`);
+  return previous.t === "err"
+    ? { t: "not_started", reason: previous.error }
+    : version.t === "err"
+      ? { t: "not_started", reason: version.error }
+      : stages({ version: version.value, previous: previous.value, since, left: ["dark", "canary", "full"] });
+};
+
+const ending = await release();
+const banner = (lines: readonly string[]): string => ["", "#".repeat(100), ...lines.map((l) => `## ${l}`), "#".repeat(100), ""].join("\n");
+switch (ending.t) {
+  case "promoted":
+    say(`PROMOTED ${ending.version} to 100% (was ${ending.previous})`);
+    process.exitCode = 0;
+    break;
+  case "not_started":
+    console.error(banner([`RELEASE NOT STARTED: ${ending.reason}`, "Production is unchanged."]));
+    process.exitCode = 1;
+    break;
+  case "rolled_back":
+    console.error(banner([`ROLLED BACK: version ${ending.version} failed the ${ending.stage} stage`, ending.reason, `Production is back on ${ending.previous} at 100%.`]));
+    process.exitCode = 2;
+    break;
+  case "rollback_failed":
+    console.error(banner([`ROLLBACK FAILED: version ${ending.version} failed the ${ending.stage} stage (${ending.reason})`, `and putting ${ending.previous} back failed: ${ending.rollback}`, "Production may be split. Act now: cf workers deployments list --worker issues"]));
+    process.exitCode = 3;
+    break;
+}

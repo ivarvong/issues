@@ -1,10 +1,21 @@
 // Smoke the API end to end and print one line per call: status, time, what it touched.
-//   node --env-file=.env bin/smoke.ts [base-url]       (default: ISSUES_URL from .env)
+//   node --env-file=.env bin/smoke.ts [--base <url>] [--version <id>]
+//   --base     the service (default: ISSUES_URL from .env)
+//   --version  send every request to this Worker version (the Cloudflare-Workers-Version-Overrides header), and
+//              fail any answer from another version (its `x-build`). bin/release.ts smokes a version this way
+//              while it serves no other traffic.
+// Every call is bounded (CALL_MS). Any answer that carries `x-ship-drill` fails: the ship drill (src/settings.ts).
 import { array, int, json, object, str } from "../src/core/decode.ts";
 import { andThen, getOr, map, none, option, some } from "../src/core/option.ts";
 import type { Option } from "../src/core/option.ts";
 
-const base = getOr(option(process.argv[2]), getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787"));
+const argv = process.argv.slice(2);
+const argument = (name: string): Option<string> => (argv.includes(`--${name}`) ? option(argv[argv.indexOf(`--${name}`) + 1]) : none);
+const base = getOr(argument("base"), getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787"));
+const WORKER = "issues";
+const CALL_MS = 15_000;
+const pinnedVersion = argument("version");
+const override: Readonly<Record<string, string>> = getOr(map(pinnedVersion, (id): Readonly<Record<string, string>> => ({ "cloudflare-workers-version-overrides": `${WORKER}="${id}"` })), {});
 const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
 const run = `smoke-${Date.now().toString(36)}`;
 
@@ -13,15 +24,21 @@ let failures = 0;
 
 const call = async ({ token, method, path, body, headers, want }: Readonly<{ token: string; method: string; path: string; body: Option<unknown>; headers: Readonly<Record<string, string>>; want: number }>): Promise<Got> => {
   const started = performance.now();
-  const init = { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers } };
-  const res = await fetch(`${base}${path}`, body.t === "some" ? { ...init, body: JSON.stringify(body.value) } : init);
+  const init = { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...override, ...headers }, signal: AbortSignal.timeout(CALL_MS) };
+  // A call that is not answered within CALL_MS, or not at all, is status 0: a failure like any other.
+  const res = await fetch(`${base}${path}`, body.t === "some" ? { ...init, body: JSON.stringify(body.value) } : init).catch((e: unknown) => new Response(`no answer: ${e instanceof Error ? e.name : "unknown"}`, { status: 599 }));
+  const status = res.status === 599 ? 0 : res.status;
   const text = await res.text();
   const ms = Math.round(performance.now() - started);
-  const ok = res.status === want;
+  const build = getOr(option(res.headers.get("x-build")), "");
+  const wrongBuild = getOr(map(pinnedVersion, (id) => build !== id), false);
+  const drill = option(res.headers.get("x-ship-drill"));
+  const ok = status === want && !wrongBuild && drill.t === "none";
   failures += ok ? 0 : 1;
+  const why = [status === want ? "" : `wanted ${want}`, wrongBuild ? `answered by ${build === "" ? "no build" : build}, not ${getOr(pinnedVersion, "")}` : "", getOr(map(drill, (d) => `x-ship-drill: ${d}`), "")].filter((w) => w !== "");
   const extra = ["x-indexed", "etag", "x-touched"].flatMap((h) => getOr(map(option(res.headers.get(h)), (v) => [`${h}=${v}`]), []));
-  console.log(`${ok ? "ok  " : "FAIL"} ${String(res.status).padEnd(4)} ${String(ms).padStart(5)}ms ${method.padEnd(6)} ${path} ${extra.join(" ")}${ok ? "" : ` (wanted ${want}) ${text.slice(0, 300)}`}`);
-  return { status: res.status, body: json(text), headers: res.headers, ms };
+  console.log(`${ok ? "ok  " : "FAIL"} ${String(status).padEnd(4)} ${String(ms).padStart(5)}ms ${method.padEnd(6)} ${path} ${extra.join(" ")}${ok ? "" : ` (${why.join("; ")}) ${status === want ? "" : text.slice(0, 300)}`}`);
+  return { status, body: json(text), headers: res.headers, ms };
 };
 
 // What a client does to list its own write (README, "Seeing your own write"): a write that answered
@@ -117,5 +134,5 @@ await call({ token: plain, method: "GET", path: `${pinned}/issues/resident`, bod
 await call({ token: plain, method: "GET", path: `${pinned}/audit?shard=0`, body: none, headers: {}, want: 200 });
 await call({ token: plain, method: "PATCH", path: pinned, body: some({ jurisdiction: "us" }), headers: {}, want: 400 });
 
-console.log(`${failures === 0 ? "PASS" : `FAILED ${failures}`} against ${base}; created=${created.status}`);
+console.log(`${failures === 0 ? "PASS" : `FAILED ${failures}`} against ${base}${getOr(map(pinnedVersion, (id) => ` (version ${id})`), "")}; created=${created.status}`);
 process.exitCode = failures === 0 ? 0 : 1;
