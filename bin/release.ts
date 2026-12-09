@@ -27,6 +27,7 @@ const CF_MS = 120_000; // one call to `cf` (an upload builds and sends the bundl
 const SMOKE_MS = 240_000; // one smoke run (about 50 requests, each bounded at 15 s by bin/smoke.ts)
 const SERVED_MS = 90_000; // until a deployment change is seen from here
 const REQUEST_MS = 5_000;
+const SERVED_IN_A_ROW = 3;
 const POLL_MS = 3_000;
 const WATCH_EVERY_MS = 15_000;
 const QUERY_MARGIN_MS = 60_000; // the watch counts from a minute before the upload
@@ -58,21 +59,37 @@ const cf = ({ args, read }: Readonly<{ args: readonly string[]; read: Read }>): 
 type Share = Readonly<{ version_id: string; percentage: number }>;
 const deploymentsOf = object({ deployments: array(object({ id: str, versions: array(object({ version_id: str, percentage: num })) })) });
 
+// The live deployment's versions.
+const live = (): Result<readonly Share[], string> => {
+  const listed = cf({ args: ["workers", "deployments", "list", "--worker", WORKER, "--per-page", "1"], read: "stdout" });
+  const versions = listed.t === "ok" ? map(andThen(andThen(json(listed.value), deploymentsOf), (d) => head(d.deployments)), (d) => d.versions) : none;
+  return listed.t === "err" ? listed : match<readonly Share[], Result<readonly Share[], string>>(versions, { some: (v) => ok(v), none: () => err("the deployment list did not decode") });
+};
+
 // The version serving all traffic now. A split means an earlier release did not finish: nothing is changed.
 const serving = (): Result<string, string> => {
-  const listed = cf({ args: ["workers", "deployments", "list", "--worker", WORKER, "--per-page", "1"], read: "stdout" });
-  switch (listed.t) {
-    case "err":
-      return listed;
-    case "ok": {
-      const versions = getOr(map(andThen(andThen(json(listed.value), deploymentsOf), (d) => head(d.deployments)), (d) => d.versions), []);
-      const whole = versions.length === 1 ? head(versions.filter((v) => v.percentage === 100)) : none;
-      return match<Share, Result<string, string>>(whole, {
+  const versions = live();
+  const whole = versions.t === "ok" && versions.value.length === 1 ? head(versions.value.filter((v) => v.percentage === 100)) : none;
+  return versions.t === "err"
+    ? versions
+    : match<Share, Result<string, string>>(whole, {
         some: (v) => ok(v.version_id),
-        none: () => err(`the current deployment is not one version at 100% (${JSON.stringify(versions)}): finish or undo it first`),
+        none: () => err(`the current deployment is not one version at 100% (${JSON.stringify(versions.value)}): finish or undo it first`),
       });
-    }
-  }
+};
+
+// Another deploy while a release runs (on 2026-12-09 a session shipped with the old bin/ship.sh during this
+// script's canary stage, and the full stage then replaced its version): the release stops where it is, and
+// does not roll back over it either. The check runs before each deployment this script makes.
+type Failure = Readonly<{ t: "failed"; reason: string }> | Readonly<{ t: "interrupted"; reason: string }>;
+const alone = ({ version, previous }: Readonly<{ version: string; previous: string }>): Result<string, Failure> => {
+  const versions = live();
+  const foreign = versions.t === "ok" ? versions.value.filter((v) => v.version_id !== version && v.version_id !== previous) : [];
+  return versions.t === "err"
+    ? err({ t: "failed", reason: versions.error })
+    : foreign.length > 0
+      ? err({ t: "interrupted", reason: `someone else deployed ${foreign.map((v) => `${v.version_id} at ${v.percentage}%`).join(", ")} while this release ran` })
+      : ok("no other deploy since this release began");
 };
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
@@ -107,12 +124,14 @@ const answeredBy = async (pinned: Option<string>): Promise<string> => {
 };
 
 type Wanted = Readonly<{ t: "pinned"; version: string }> | Readonly<{ t: "all"; version: string }> | Readonly<{ t: "not"; version: string }>;
-// Pinned: one answer from the version. All, or not: three answers in a row from it, or from anything else.
+// Three answers in a row from the version (pinned to it, or not), or from anything else: an override is ignored
+// where the deployment has not arrived yet (measured on 2026-12-09: one pinned answer came from the old version
+// after the first pinned answer had come from the new one).
 const served = async ({ wanted, deadline, run }: Readonly<{ wanted: Wanted; deadline: number; run: number }>): Promise<boolean> => {
   const pinned = wanted.t === "pinned" ? some(wanted.version) : none;
   const build = await answeredBy(pinned);
   const good = wanted.t === "not" ? build !== wanted.version : build === wanted.version;
-  const needed = wanted.t === "pinned" ? 1 : 3;
+  const needed = SERVED_IN_A_ROW;
   const streak = good ? run + 1 : 0;
   const waiting = streak < needed && Date.now() < deadline;
   await pause(waiting ? POLL_MS : 0);
@@ -193,35 +212,44 @@ const watch = async ({ version, since, until, polls }: Readonly<{ version: strin
 
 // ---- the stages ---------------------------------------------------------------------------------------------
 type Stage = "dark" | "canary" | "full";
-type Check = () => Promise<Result<string, string>>;
-const steps = async (checks: readonly Check[]): Promise<Result<string, string>> => {
+type Check = () => Promise<Result<string, Failure>>;
+const failing = (result: Result<string, string>): Result<string, Failure> => (result.t === "ok" ? result : err({ t: "failed", reason: result.error }));
+const step =
+  (run: () => Result<string, string> | Promise<Result<string, string>>): Check =>
+  async () =>
+    failing(await run());
+const steps = async (checks: readonly Check[]): Promise<Result<string, Failure>> => {
   const [first, ...rest] = checks;
   const done = await getOr(map(option(first), (check) => check()), Promise.resolve(ok("")));
-  say(`  ${done.t === "ok" ? done.value : `FAILED: ${done.error}`}`);
+  say(`  ${done.t === "ok" ? done.value : `${done.error.t.toUpperCase()}: ${done.error.reason}`}`);
   return done.t === "err" || rest.length === 0 ? done : steps(rest);
 };
 
-const stage = ({ name, version, previous, since }: Readonly<{ name: Stage; version: string; previous: string; since: number }>): Promise<Result<string, string>> => {
+const stage = ({ name, version, previous, since }: Readonly<{ name: Stage; version: string; previous: string; since: number }>): Promise<Result<string, Failure>> => {
   say(`stage ${name}`);
+  const unchanged: Check = () => Promise.resolve(alone({ version, previous }));
   switch (name) {
     case "dark":
       return steps([
-        () => Promise.resolve(deploy({ shares: [{ version_id: version, percentage: 0 }, { version_id: previous, percentage: 100 }], mode: "deferred" })),
-        () => seen({ t: "pinned", version }),
-        () => smoke({ pinned: some(version), attempt: 1 }),
+        unchanged,
+        step(() => deploy({ shares: [{ version_id: version, percentage: 0 }, { version_id: previous, percentage: 100 }], mode: "deferred" })),
+        step(() => seen({ t: "pinned", version })),
+        step(() => smoke({ pinned: some(version), attempt: 1 })),
       ]);
     case "canary":
       return steps([
-        () => Promise.resolve(deploy({ shares: [{ version_id: version, percentage: canaryPercent }, { version_id: previous, percentage: 100 - canaryPercent }], mode: "deferred" })),
-        () => smoke({ pinned: some(version), attempt: 1 }),
-        () => watch({ version, since, until: Date.now() + canaryWatchMs, polls: 0 }),
+        unchanged,
+        step(() => deploy({ shares: [{ version_id: version, percentage: canaryPercent }, { version_id: previous, percentage: 100 - canaryPercent }], mode: "deferred" })),
+        step(() => smoke({ pinned: some(version), attempt: 1 })),
+        step(() => watch({ version, since, until: Date.now() + canaryWatchMs, polls: 0 })),
       ]);
     case "full":
       return steps([
-        () => Promise.resolve(deploy({ shares: [{ version_id: version, percentage: 100 }], mode: "deferred" })),
-        () => seen({ t: "all", version }),
-        () => smoke({ pinned: none, attempt: 1 }),
-        () => watch({ version, since, until: Date.now() + fullWatchMs, polls: 0 }),
+        unchanged,
+        step(() => deploy({ shares: [{ version_id: version, percentage: 100 }], mode: "deferred" })),
+        step(() => seen({ t: "all", version })),
+        step(() => smoke({ pinned: none, attempt: 1 })),
+        step(() => watch({ version, since, until: Date.now() + fullWatchMs, polls: 0 })),
       ]);
   }
 };
@@ -230,21 +258,33 @@ type Ending =
   | Readonly<{ t: "promoted"; version: string; previous: string }>
   | Readonly<{ t: "not_started"; reason: string }>
   | Readonly<{ t: "rolled_back"; version: string; previous: string; stage: Stage; reason: string }>
-  | Readonly<{ t: "rollback_failed"; version: string; previous: string; stage: Stage; reason: string; rollback: string }>;
+  | Readonly<{ t: "rollback_failed"; version: string; previous: string; stage: Stage; reason: string; rollback: string }>
+  | Readonly<{ t: "interrupted"; version: string; previous: string; stage: Stage; reason: string }>;
 
 // Back to the previous version at 100%. From the dark stage no object ran the new code, so the default update
 // applies; after it, objects on the new version are moved back at once (`immediate`), not up to 300 s later.
 const rollBack = async ({ version, previous, stage: failed, reason }: Readonly<{ version: string; previous: string; stage: Stage; reason: string }>): Promise<Ending> => {
   say(`ROLLING BACK to ${previous} (the ${failed} stage failed: ${reason})`);
-  const back = await steps([() => Promise.resolve(deploy({ shares: [{ version_id: previous, percentage: 100 }], mode: failed === "dark" ? "deferred" : "immediate" })), () => seen({ t: "not", version })]);
-  return back.t === "ok" ? { t: "rolled_back", version, previous, stage: failed, reason } : { t: "rollback_failed", version, previous, stage: failed, reason, rollback: back.error };
+  const back = await steps([
+    () => Promise.resolve(alone({ version, previous })),
+    step(() => deploy({ shares: [{ version_id: previous, percentage: 100 }], mode: failed === "dark" ? "deferred" : "immediate" })),
+    step(() => seen({ t: "not", version })),
+  ]);
+  return back.t === "ok"
+    ? { t: "rolled_back", version, previous, stage: failed, reason }
+    : back.error.t === "interrupted"
+      ? { t: "interrupted", version, previous, stage: failed, reason: `${reason}; not rolled back: ${back.error.reason}` }
+      : { t: "rollback_failed", version, previous, stage: failed, reason, rollback: back.error.reason };
 };
 
 const stages = async ({ version, previous, since, left }: Readonly<{ version: string; previous: string; since: number; left: readonly Stage[] }>): Promise<Ending> => {
   const [name, ...rest] = left;
   const passed = await getOr(map(option(name), (n) => stage({ name: n, version, previous, since })), Promise.resolve(ok("")));
+  const failedStage = getOr(option(name), "full");
   return passed.t === "err"
-    ? rollBack({ version, previous, stage: getOr(option(name), "full"), reason: passed.error })
+    ? passed.error.t === "interrupted"
+      ? { t: "interrupted", version, previous, stage: failedStage, reason: passed.error.reason }
+      : rollBack({ version, previous, stage: failedStage, reason: passed.error.reason })
     : rest.length === 0
       ? { t: "promoted", version, previous }
       : stages({ version, previous, since, left: rest });
@@ -281,5 +321,9 @@ switch (ending.t) {
   case "rollback_failed":
     console.error(banner([`ROLLBACK FAILED: version ${ending.version} failed the ${ending.stage} stage (${ending.reason})`, `and putting ${ending.previous} back failed: ${ending.rollback}`, "Production may be split. Act now: cf workers deployments list --worker issues"]));
     process.exitCode = 3;
+    break;
+  case "interrupted":
+    console.error(banner([`RELEASE INTERRUPTED in the ${ending.stage} stage: ${ending.reason}`, `Nothing more was deployed. Neither ${ending.version} (new) nor ${ending.previous} (previous) may be what serves now.`, "Look now: cf workers deployments list --worker issues"]));
+    process.exitCode = 4;
     break;
 }
