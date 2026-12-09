@@ -1564,7 +1564,9 @@ export default class Gateway extends WorkerEntrypoint {
     const decided = firing({ cron: controller.cron, scheduled_time: controller.scheduledTime });
     switch (decided.t) {
       case "run":
-        await runCanary(this.ctx, this.env, handle);
+        // Each of the canary's requests goes through `fetch`, as a real one does: its own scope, its own wide
+        // event and its own Analytics Engine point (account internal-canary).
+        await runCanary({ env: this.env, answer: (request) => this.fetch(request) });
         break;
       case "skip":
         annotate("canary.skipped", { op: "canary.skipped", cron: decided.cron, scheduled_time: new Date(controller.scheduledTime).toISOString() });

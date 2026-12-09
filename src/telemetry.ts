@@ -41,6 +41,12 @@ export const mark = (attrs: Attrs): void => {
   note(attrs);
 };
 
+// A span of its own under the invocation's, for the work `work` does: while it runs, `mark` and `annotate` set
+// attributes on this span and not on the invocation's root. It ends when the work's promise settles; anything
+// marked after that is dropped (its log lines are still written). For several units of work in one invocation
+// (the canary's requests), so that each has its own span and their attributes do not overwrite each other.
+export const spanned = <T>({ name, work }: Readonly<{ name: string; work: () => Promise<T> }>): Promise<T> => tracing.enterSpan(name, () => work());
+
 // Sets attributes as `mark` does, and logs the same line so the local loop and prod read the same vocabulary.
 export const annotate = (span: string, attrs: Attrs): void => {
   mark(attrs);
