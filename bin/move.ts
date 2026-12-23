@@ -10,6 +10,7 @@
 //          account lives: --jurisdiction, and --location-hint if it has one. thaw puts them back.
 // import   makes the account and brings everything in. The new Worker must be deployed with IMPORT=on.
 // compare  exports the new account into --moved and compares every field of every item with the two exports.
+// Both take --rehearsal in place of --after: one export, of an account that was not frozen, into an account to throw away.
 // The exports are bin/export.ts's. No token is taken from the command line, and none is printed.
 import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -18,11 +19,11 @@ import type { Result } from "../src/core/types.ts";
 import { err, ok } from "../src/core/types.ts";
 import { exportTo, itemsIn } from "./export-file.ts";
 import type { Home, Plan } from "./moving.ts";
-import { accountFor, differencesFrom, freeze, homeOf, importPlan, planOf, sizeOfPlan, wholeOf } from "./moving.ts";
+import { accountFor, differencesFrom, freeze, homeOf, importPlan, planOf, rehearsalOf, sizeOfPlan, wholeOf } from "./moving.ts";
 import { apiOf, minted, network } from "./transfer.ts";
 
 const text = { type: "string", default: "" } as const;
-const { values: given, positionals } = parseArgs({ allowPositionals: true, options: { base: text, before: text, after: text, moved: text, name: text, account: text, jurisdiction: text, "location-hint": text, cap: { type: "string", default: "1000000" }, "at-once": { type: "string", default: "8" } } });
+const { values: given, positionals } = parseArgs({ allowPositionals: true, options: { base: text, before: text, after: text, moved: text, name: text, account: text, jurisdiction: text, "location-hint": text, cap: { type: "string", default: "1000000" }, "at-once": { type: "string", default: "8" }, rehearsal: { type: "boolean", default: false } } });
 const secret = (name: string): string => getOr(option(process.env[name]), "");
 const cap = Number(given.cap);
 const at_once = Number(given["at-once"]);
@@ -30,7 +31,8 @@ const itemsOf = (file: string) => (file !== "" && existsSync(file) ? itemsIn(fil
 
 type Said = Readonly<{ lines: readonly string[]; ok: boolean }>;
 const refused = (lines: readonly string[]): Said => ({ lines, ok: false });
-const planned = (): Result<Plan, readonly string[]> => planOf({ before: itemsOf(given.before), after: itemsOf(given.after) });
+const planned = (): Result<Plan, readonly string[]> =>
+  given.rehearsal ? (given.after === "" ? rehearsalOf(itemsOf(given.before)) : err(["--rehearsal takes no --after: the move itself takes --after and no --rehearsal"])) : planOf({ before: itemsOf(given.before), after: itemsOf(given.after) });
 
 // An account's jurisdiction is where its data must stay, so it is never assumed: `none` has to be said.
 const home: Home = { jurisdiction: given.jurisdiction === "none" ? "" : given.jurisdiction, location_hint: given["location-hint"] };

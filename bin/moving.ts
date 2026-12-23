@@ -54,6 +54,13 @@ export const planOf = ({ before, after }: Readonly<{ before: readonly Item[]; af
   return was.t === "ok" && is.t === "ok" && problems.length === 0 ? ok({ import_id: is.value.id, namespaces: was.value.namespaces, issues: is.value.issues, comments: is.value.comments }) : err(problems);
 };
 
+// One export of an account that goes on taking writes, for a rehearsal: how long the move takes, and that it comes
+// out the same. Never for the move itself, which would lose what is written after the export.
+export const rehearsalOf = (export_items: readonly Item[]): Result<Plan, readonly string[]> => {
+  const whole = wholeOf(export_items);
+  return whole.t === "ok" ? ok({ import_id: whole.value.id, namespaces: whole.value.namespaces, issues: whole.value.issues, comments: whole.value.comments }) : err([`--before: ${whole.error}`]);
+};
+
 // ---- the freeze, and its undoing ----------------------------------------------------------------------------------
 // Every namespace that was active in the export made before the freeze, archived (`on`) or put back. Archiving
 // carries If-Match with the revision that export holds, so a namespace somebody changed since is refused, not frozen

@@ -3,7 +3,7 @@
 import { env, exports } from "cloudflare:workers";
 import { afterEach, expect, test } from "vitest";
 import type { Plan } from "../../bin/moving.ts";
-import { accountFor, batches, differencesFrom, freeze, homeOf, importPlan, planOf, wholeOf } from "../../bin/moving.ts";
+import { accountFor, batches, differencesFrom, freeze, homeOf, importPlan, planOf, rehearsalOf, wholeOf } from "../../bin/moving.ts";
 import type { Api, Item } from "../../bin/transfer.ts";
 import { anything, array, int, object, record, str } from "../../src/core/decode.ts";
 import { getOr, map, none } from "../../src/core/option.ts";
@@ -46,6 +46,9 @@ test("an account frozen, exported, imported and exported again is the same in ev
   // 3 namespaces, 3 issues, 2 comments; the freeze; and the same again.
   const before = await exported(from, 8);
   const whole = wholeOf(before);
+  // An account that was not frozen is no plan for a move, and is one for a rehearsal.
+  expect(planOf({ before, after: before })).toMatchObject({ t: "err" });
+  expect(rehearsalOf(before)).toMatchObject({ t: "ok" });
   expect(whole.t === "ok" ? await freeze({ api: apiFor(from), before: whole.value, on: true }) : ["not whole"]).toEqual([]);
   const plan = planned(before, await exported(from, 8));
 
