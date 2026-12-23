@@ -5,7 +5,7 @@
 An issue tracker you talk to over HTTPS and JSON, built for programs and agents: every write is safe to retry, every refusal says what was wrong, and a single issue is always read current.
 
 ```sh
-B=https://issues.example.com               # the service's address, which comes with your token
+B=https://issues.ivar.workers.dev           # the service's address
 H="Authorization: Bearer $ISSUES_TOKEN"     # see "Tokens" for how to get one
 
 curl -X PUT   "$B/v1/namespaces/backend" -H "$H" -H "Idempotency-Key: namespace-backend"
@@ -226,7 +226,7 @@ GET /v1/namespaces/docs/issues?state=all&per_page=2
 
 200
 ETag: "9459f170.f622fb00"
-Link: <https://issues.example.com/v1/namespaces/docs/issues?state=all&per_page=2&after=c3552e17.WzE3OTY0OTk1MDUwODQsInNlY29uZCJd>; rel="next"
+Link: <https://issues.ivar.workers.dev/v1/namespaces/docs/issues?state=all&per_page=2&after=c3552e17.WzE3OTY0OTk1MDUwODQsInNlY29uZCJd>; rel="next"
 {"items":[
    {"key":"third","namespace":"docs","title":"Third","state":"open","labels":[],"assignee":null,
     "creator":"a0650925-d34b-4284-ae31-416381b08030","comment_count":0,
@@ -297,7 +297,7 @@ GET /v1/namespaces?per_page=1
 
 200
 ETag: "4f3cd93a.a14847cb"
-Link: <https://issues.example.com/v1/namespaces?per_page=1&after=67e7e14c.WzE3OTY0OTk1MDMwMjIsImRvY3MtbXhhdGYzcmsiXQ>; rel="next"
+Link: <https://issues.ivar.workers.dev/v1/namespaces?per_page=1&after=67e7e14c.WzE3OTY0OTk1MDMwMjIsImRvY3MtbXhhdGYzcmsiXQ>; rel="next"
 {"items":[{"name":"Docs","state":"active","creator":"a0650925-d34b-4284-ae31-416381b08030",
            "created_at":"2026-12-05T19:38:23.022Z","updated_at":"2026-12-05T19:38:23.022Z","revision":1}]}
 ```
@@ -313,7 +313,7 @@ its data lives), every issue with all its fields, and every comment.
 GET /v1/export?per_page=3
 
 200
-Link: <https://issues.example.com/v1/export?per_page=3&after=eyJ0IjoiY29tbWVudHMiLC...>; rel="next"
+Link: <https://issues.ivar.workers.dev/v1/export?per_page=3&after=eyJ0IjoiY29tbWVudHMiLC...>; rel="next"
 {"items":[
  {"kind":"namespace","name":"Docs","state":"active","jurisdiction":null,"location_hint":null,
   "creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
@@ -398,7 +398,7 @@ Needs `admin` on scope `*`. Lists every token minted in the account that has not
 GET /v1/tokens?per_page=1
 
 200
-Link: <https://issues.example.com/v1/tokens?per_page=1&after=eyJpc3N1ZWRfYXQiOjE3OTY2MDk2MTQxOTMsInRva2VuX2lkIjoiMGIwZDc0ZmEtYmVkYy00M2YzLThkNWYtYTZkYjcwODU5YTg2In0>; rel="next"
+Link: <https://issues.ivar.workers.dev/v1/tokens?per_page=1&after=eyJpc3N1ZWRfYXQiOjE3OTY2MDk2MTQxOTMsInRva2VuX2lkIjoiMGIwZDc0ZmEtYmVkYy00M2YzLThkNWYtYTZkYjcwODU5YTg2In0>; rel="next"
 {"items":[{"token_id":"0b0d74fa-bedc-43f3-8d5f-a6db70859a86","parent":null,"scope":"*","actions":["read","write","admin","mint"],
            "issued_at":"2026-12-07T02:13:34.193Z","expires_at":"2026-12-07T02:23:34.000Z","revoked":false,"revocation":null}]}
 ```

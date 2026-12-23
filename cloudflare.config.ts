@@ -9,8 +9,13 @@ import { RATE } from "./src/core/rate.ts";
 const setting = (name: string): string => [process.env[name]].join("");
 
 const at = deployment(process.env);
-// Said here too, and not only by bin/configured.ts, because a `cf deploy` typed by hand reads this file.
-if (at.worker === RETIRED.worker) throw new Error(`not deployable to "${RETIRED.worker}": this code can reach none of the issues stored there (docs/production.md)`);
+// The retired Worker's name is free only once that Worker is deleted. bin/configured.ts asks Cloudflare and passes the
+// answer on; a `cf deploy` typed by hand has not asked, and reads this file too, so it stops here. `cf` reads this
+// file for every command, the one that asks included, so those that only read the platform go through: `cf` itself,
+// with neither `deploy` nor `create` in it. Whatever builds this Worker is another program (measured with cf 1.0.0-rc.7).
+const [, program = "", ...words] = process.argv;
+const onlyReads = /[/\\]cf[/\\]bin[/\\]cf$/.test(program) && !words.includes("deploy") && !words.includes("create");
+if (at.worker === RETIRED.worker && !onlyReads && setting("NAME_CHECKED") !== at.worker) throw new Error(`"${RETIRED.worker}" may still be the Worker this code replaces: deploy with bin/ship.sh, or through bin/configured.ts, which ask Cloudflare first (docs/production.md)`);
 
 export default defineConfig({
   worker: {
@@ -21,6 +26,8 @@ export default defineConfig({
     observability: { enabled: true, traces: { enabled: true, headSamplingRate: 1 } },
     // AsyncLocalStorage alone (node:async_hooks): one request's RPC tally, see src/telemetry.ts.
     compatibilityFlags: ["nodejs_als"],
+    // It answers at https://<name>.<the account's subdomain>.workers.dev.
+    workersDev: true,
     env: {
       MODE: bindings.text("production"),
       // The id of the Worker version this code was uploaded as: the build id every RPC carries both ways (docs/rpc.md).

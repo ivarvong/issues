@@ -115,7 +115,7 @@ pnpm run dev            # serve locally on :8787
 bin/ship.sh            # every gate, then a staged release with automatic rollback (below)
 ```
 
-The first thing `bin/ship.sh` does is ask [`bin/configured.ts`](../bin/configured.ts) whether the settings may be deployed: the Worker's name, streams, dataset and rate-limit ids must be its own ([`ops/deployment.ts`](../ops/deployment.ts), [production.md](production.md)). Two of its gates are about what is already out there: `bin/schema.ts` (stored data: no object's name changes, and stored shapes change only by migration steps, [migrations.md](migrations.md)) and `bin/rpc-lock.ts` (objects running the previous build, [rpc.md](rpc.md)).
+The first thing `bin/ship.sh` does is ask [`bin/configured.ts`](../bin/configured.ts) whether the settings may be deployed: the Worker's name, streams, dataset and rate-limit ids must be its own, and the name `issues` only once the Worker that had it before is deleted ([`ops/deployment.ts`](../ops/deployment.ts), [production.md](production.md)). Two of its gates are about what is already out there: `bin/schema.ts` (stored data: no object's name changes, and stored shapes change only by migration steps, [migrations.md](migrations.md)) and `bin/rpc-lock.ts` (objects running the previous build, [rpc.md](rpc.md)).
 
 ### Deploying
 

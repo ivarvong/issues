@@ -4,7 +4,7 @@ Issues is an issue tracker you use over HTTPS and JSON. There is no web page to 
 
 ```sh
 export TOKEN=...                                # the token you were given
-B=https://issues.example.com                    # and the address that came with it
+B=https://issues.ivar.workers.dev               # and the address that came with it
 H="Authorization: Bearer $TOKEN"
 ```
 
@@ -145,7 +145,7 @@ curl -i "$B/v1/namespaces/web/issues?state=all&per_page=1" -H "$H"
 ```
 200
 ETag: "606a2b97.8299221a"
-Link: <https://issues.example.com/v1/namespaces/web/issues?state=all&per_page=1&after=2809dc41.WzE3OTY...>; rel="next"
+Link: <https://issues.ivar.workers.dev/v1/namespaces/web/issues?state=all&per_page=1&after=2809dc41.WzE3OTY...>; rel="next"
 {"items":[{"key":"fix-login","namespace":"web","title":"Fix login redirect","state":"closed","labels":["bug"],
    "assignee":"sam","creator":"afac7943-8206-4773-91e1-61637b937a8e","comment_count":1,
    "created_at":"2026-12-06T20:26:25.218Z","updated_at":"2026-12-06T20:26:25.709Z","revision":3}]}
@@ -235,7 +235,7 @@ Report anything wrong, surprising or missing as a [GitHub issue](https://github.
 ## For your coding agent
 
 ```
-Base URL   https://issues.example.com
+Base URL   https://issues.ivar.workers.dev
 Auth       Authorization: Bearer $TOKEN            (no other place is accepted)
 Bodies     JSON objects. Unknown fields and query parameters are refused with 400.
 Errors     {"error":{"code":"...","message":"..."}}  Read `message`: it says what to fix.

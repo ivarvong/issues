@@ -26,13 +26,28 @@ grep -E "^(TOKEN_KEY_[A-Za-z0-9]+|MAGIC_TOKEN_HASHES)=" .env >"$secrets"
 if grep -qE "^ALERT_CHANNEL=." .env; then grep -E "^(ALERT_TARGET|ANALYTICS_TOKEN)=" .env >>"$secrets"; fi
 message="${1:-$(git log -1 --format=%s)} ($(git rev-parse --short HEAD))"
 if [ "${DIRECT:-}" = 1 ]; then
-  timeout 300 node --env-file=.env bin/configured.ts pnpm exec cf deploy --secrets-file "$secrets" --message "$message" | grep -E "Version ID|Uploaded|error" || true
-  sleep 15
+  deployed=0
+  said=$(timeout 300 node --env-file=.env bin/configured.ts pnpm exec cf deploy --secrets-file "$secrets" --message "$message" 2>&1) || deployed=$?
+  if [ "$deployed" != 0 ]; then
+    echo "$said" | tail -20
+    echo "NOT DEPLOYED (exit $deployed)"
+    exit 1
+  fi
+  echo "$said" | grep -E "Version ID|Uploaded" || true
+  # A new Worker's address takes a while to answer. This code says X-Request-Id on every answer; nothing before it did.
+  url=$(node --env-file=.env -p process.env.ISSUES_URL)
+  up=0
+  for _ in $(seq 60); do
+    if curl -s -m 5 -o /dev/null -D - "$url/v1/tokens/self" | grep -qi "^x-request-id:"; then up=$((up + 1)); else up=0; fi
+    if [ "$up" = 3 ]; then break; fi
+    sleep 3
+  done
+  if [ "$up" != 3 ]; then echo "DEPLOYED, but $url does not answer as this code does"; exit 1; fi
   released=0
   timeout 300 node --env-file=.env bin/smoke.ts | tail -4 || released=$?
 else
   released=0
-  timeout 1800 node --env-file=.env bin/release.ts --message "$message" --secrets-file "$secrets" || released=$?
+  timeout 1800 node --env-file=.env bin/configured.ts node --env-file=.env bin/release.ts --message "$message" --secrets-file "$secrets" || released=$?
 fi
 # Promoted: the new surface is out there from now. Record it; commit rpc.lock, and the next deploy is checked against it.
 if [ "$released" = 0 ]; then node bin/rpc-lock.ts --write; fi

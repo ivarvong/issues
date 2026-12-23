@@ -13,20 +13,25 @@
 //                            1001, 7101, 7103, 7301, 7302, 991111
 // And who it tells when it is in trouble (src/entry/alerts.ts). Not set: nobody.
 //   ALERT_CHANNEL            webhook or pagerduty; needs the secrets ALERT_TARGET and ANALYTICS_TOKEN
+import type { Option } from "../src/core/option.ts";
+import { getOr } from "../src/core/option.ts";
+
 type Env = Readonly<Record<string, unknown>>;
 export type Deployment = Readonly<{ worker: string; url: string; account: string; dataset: string; reads: string; events: string; bucket: string; rates: Readonly<{ read: string; write: string; tight: string }>; alerts: string }>;
 
 // The Worker that was deployed before object names were made of IDs, and what belongs to it. This code cannot
 // read its data (every object there has a name this code never makes), and deployed over it would strand all of it.
+// Its name may be used again once it is deleted (`nameProblems`); the rest never, because that outlives it.
 export const RETIRED = {
   worker: "issues",
+  class: "AccountConfigDO", // a Durable Object class it has and this code does not
   dataset: "issues_requests",
   streams: ["24a34d86fe7f478bb212e1065cff3cb0", "7c6fea3d38c347d892dfe751b718c38c"],
   bucket: "issues-events",
   rates: ["4201", "4202", "4203"],
 } as const;
 
-const DEFAULT_WORKER = "issues-prod";
+export const TRIAL = "issues-prod"; // the throwaway name of bin/trial.sh, and what a tool means when nothing is set
 // Not a stream: what the local runtime is given, and what a deploy without the setting is refused for.
 const NO_STREAM = "0".repeat(32);
 
@@ -35,7 +40,7 @@ export const deployment = (env: Env): Deployment => {
     const value = [env[name]].join("");
     return value === "" ? fallback : value;
   };
-  const worker = given("ISSUES_WORKER", DEFAULT_WORKER);
+  const worker = given("ISSUES_WORKER", TRIAL);
   const [read = "", write = "", tight = "", ...more] = given("ISSUES_RATE_NAMESPACES", "4211,4212,4213").split(",");
   return {
     worker,
@@ -55,7 +60,6 @@ export const problemsOf = (d: Deployment): readonly string[] => {
   const rates = Object.values(d.rates);
   return [
     ...(/^[a-z][a-z0-9-]{0,62}$/.test(d.worker) ? [] : [`ISSUES_WORKER is "${d.worker}": a Worker's name is lower-case letters, digits and hyphens.`]),
-    ...(d.worker === RETIRED.worker ? [`ISSUES_WORKER is "${RETIRED.worker}", the Worker this code replaces. Deployed there it could reach none of the stored issues. Deploy to a new name (docs/production.md).`] : []),
     ...(d.dataset === RETIRED.dataset ? [`ISSUES_REQUESTS_DATASET is "${RETIRED.dataset}", which belongs to the Worker "${RETIRED.worker}".`] : []),
     ...Object.entries({ ISSUES_READS_STREAM: d.reads, ISSUES_EVENTS_STREAM: d.events }).flatMap(([name, id]) => {
       const taken: readonly string[] = RETIRED.streams;
@@ -69,4 +73,32 @@ export const problemsOf = (d: Deployment): readonly string[] => {
     ...(/^[0-9a-f]{32}$/.test(d.account) ? [] : ["CLOUDFLARE_ACCOUNT_ID is not set."]),
     ...(/^https:\/\/[^/]+$/.test(d.url) ? [] : ["ISSUES_URL must be the https origin this Worker answers at, with no path."]),
   ];
+};
+
+// ---- the retired Worker's name, used again ------------------------------------------------------------------------
+// What is behind a Worker's name is told by its Durable Object namespaces, as Cloudflare lists them: they are where
+// its data is, and they go when it is deleted.
+export type Held = Readonly<{ script: string; class: string }>;
+export const OURS = "PoolDO"; // a class this code has and the retired Worker does not
+export const LISTED = 1_000; // asked for in one page (bin/held.ts): an answer this long may have been cut
+
+// Why this must not be deployed under its name. `listed`: every Durable Object namespace of the Cloudflare account,
+// none when Cloudflare could not be asked. Only an answer that can be believed says that the name is free.
+export const nameProblems = ({ worker, listed }: Readonly<{ worker: string; listed: Option<readonly Held[]> }>): readonly string[] => {
+  const all = getOr(listed, []);
+  const classes = all.filter((held) => held.script === worker).map((held) => held.class);
+  const cannotTell = `whether the retired Worker "${RETIRED.worker}" is gone cannot be told:`;
+  return worker !== RETIRED.worker
+    ? []
+    : listed.t === "none"
+      ? [`${cannotTell} Cloudflare did not list the account's Durable Object namespaces. Is \`cf\` logged in?`]
+      : all.length === 0
+        ? [`${cannotTell} the account has no Durable Object namespace at all. Is CLOUDFLARE_ACCOUNT_ID the right one?`]
+        : all.length >= LISTED
+          ? [`${cannotTell} the account has ${LISTED} Durable Object namespaces or more, and only the first ${LISTED} were read.`]
+          : classes.includes(RETIRED.class)
+            ? [`the retired Worker "${RETIRED.worker}" is still there with what it stored, and this code can reach none of it. Delete it first (docs/production.md).`]
+            : classes.length === 0 || classes.includes(OURS)
+              ? []
+              : [`"${worker}" is a Worker this code does not know: its Durable Object classes are ${classes.join(", ")}.`];
 };
