@@ -1,6 +1,6 @@
 # Reading one Durable Object through Workers Cache: measurements
 
-Measured on 2026-12-05 and 2026-12-06 against production (`issues.ivar.workers.dev`). The raw log is
+Measured on 2026-12-05 and 2026-12-06 against the Worker before this one (`issues.ivar.workers.dev`). The raw log is
 `notebook/2026-12-05-build-log.md`; this page is the citable summary.
 
 **The claim.** A Durable Object read through Workers Cache is loaded by how often its cache entry expires,
@@ -13,7 +13,7 @@ written record fresh.
 
 ## What was measured
 
-- **The record.** An account's revocation list, held in one `AccountConfigDO` and served by the `ConfigEntry`
+- **The record.** An account's revocation list, held in one `AccountDO` and served by the `ConfigEntry`
   entrypoint with a `Cache-Control` header. Every authenticated request reads it.
 - **The read.** The gateway fetches the record through Workers Cache. Each fetch is timed where the caller
   waits (layer `cache`, with its `cf-cache-status`) and again where the entrypoint runs (layer `origin`).

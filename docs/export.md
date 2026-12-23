@@ -40,7 +40,7 @@ reaches nothing outside that account. A row whose name is not of this account an
 | Comments in one read | 100, and 1 MiB of bodies (the comment list's own bound) | |
 
 A read that is not answered ends the page where it stands. If the page holds anything it is answered `200`
-with a cursor at the first thing not read; if it holds nothing, `503 export_unavailable` with `Retry-After: 1`.
+with a cursor at the first thing not read; if it holds nothing, `503` with `Retry-After: 1`.
 Either way nothing is skipped and nothing is given twice. So a page may hold fewer than `per_page` items, or
 none, and still have a next page: go by `Link`.
 
@@ -52,11 +52,11 @@ none, and still have a next page: go by `Link`.
 - **Something created while the export runs** is in the export if its place in the walk was still ahead, and
   absent if the walk had passed it. Within one shard rows are walked in creation order, so a new issue in the
   shard being walked is ahead; one that lands in a shard already finished is not seen.
-- **Enumeration is through the list index.** A write that answered `X-Indexed: false` is not in an export until
+- **Enumeration is through the list index.** A write the index has not taken yet is not in an export until
   the index has it (the same seconds-long window as lists). The item's *content* never comes from the index.
 - **An issue and its comments are read separately.** A comment added between the two reads appears in the
   export though the issue's `comment_count` does not count it yet, and the reverse for one removed.
-- To get an export that is a true snapshot: stop writing (or archive the namespaces), wait 20 seconds, export.
+- To get an export that is a true snapshot: stop writing (or archive the namespaces), wait 60 seconds, export.
 
 ### Telemetry
 
@@ -131,8 +131,7 @@ Also true of a restore:
 - If a restored comment is later removed in the target, restoring the same file again adds it again.
 - An account's own place (the jurisdiction on its first token) is the target token's, not the export's.
 
-**The gap.** Keeping original timestamps would need an import field only an operator may set. It is
-deliberately not built; until it is, a restore is a faithful copy of content and not of history.
+**Keeping history too** takes an import only an operator can make, and only while a deploy allows it: [`bin/move.ts`](../bin/move.ts) and [production.md](production.md). It is for moving an account whole into another deployment, not for restoring over a living one.
 
 ## The restore drill
 

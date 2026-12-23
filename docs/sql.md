@@ -2,7 +2,7 @@
 
 Every Durable Object uses its own SQLite database. This file lists every `CREATE` statement and every query, with how each query is answered.
 
-Stored data survives every deploy. The naming epoch (`src/core/names.ts`) is frozen at 9, a table keeps the shape it first shipped with unless a migration step adds a column to it, and every object applies the steps it lacks when it wakes, before its first statement: see [migrations.md](migrations.md). `bin/schema.ts` refuses a deploy that breaks any of this, against `schema.lock`. No step has shipped: every table below is as it was first shipped.
+Stored data survives every deploy. What each object is named never changes (`src/core/names.ts`), a table keeps the shape it first shipped with unless a migration step adds a column to it, and every object applies the steps it lacks when it wakes, before its first statement: see [migrations.md](migrations.md). `bin/schema.ts` refuses a deploy that breaks any of this, against `schema.lock`. No step has shipped: every table below is as it was first shipped.
 
 Query plans were checked with `EXPLAIN QUERY PLAN` on SQLite 3.51 against 200,000 rows.
 
@@ -15,7 +15,7 @@ The whole issue is one row of one table: its identity (the first line of columns
 ```sql
 CREATE TABLE IF NOT EXISTS issue (
   one INTEGER PRIMARY KEY CHECK (one = 1),
-  account TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL,
+  account_id TEXT NOT NULL, namespace_id TEXT NOT NULL, key TEXT NOT NULL, display_key TEXT NOT NULL, namespace TEXT NOT NULL,
   create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL, title TEXT NOT NULL, body TEXT, state TEXT NOT NULL,
   labels TEXT NOT NULL, assignee TEXT,
@@ -33,13 +33,15 @@ CREATE TABLE IF NOT EXISTS body (one INTEGER PRIMARY KEY CHECK (one = 1), body T
 ```sql
 CREATE TABLE IF NOT EXISTS namespace (
   one INTEGER PRIMARY KEY CHECK (one = 1),
-  account TEXT NOT NULL, namespace TEXT NOT NULL, display_key TEXT NOT NULL,
+  account_id TEXT NOT NULL, namespace_id TEXT NOT NULL, namespace TEXT NOT NULL, display_key TEXT NOT NULL,
   create_token TEXT NOT NULL, create_hash TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL, archived INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL, archived INTEGER NOT NULL, importing INTEGER NOT NULL,
   jurisdiction TEXT NOT NULL, location_hint TEXT NOT NULL,
   revision INTEGER NOT NULL, shard TEXT, indexed_revision INTEGER NOT NULL,
   last_op TEXT NOT NULL);
 ```
+
+`importing` is 1 from the first step of an operator's import until its last ([production.md](production.md)).
 
 ### Tables an issue or namespace object may never need (`src/do/entity.ts`)
 
@@ -74,28 +76,33 @@ CREATE TABLE IF NOT EXISTS meta (
   version INTEGER NOT NULL, pool_version INTEGER NOT NULL, writable INTEGER NOT NULL);
 ```
 
-### Account config object (`src/do/account-config.ts`)
+### Pool object (`src/do/pool.ts`)
 
 ```sql
-CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pool (one INTEGER PRIMARY KEY CHECK (one = 1), record TEXT NOT NULL);
+```
+
+One object per pool, so one row. It is made by the pool's first growth: a pool that never grew stores nothing.
+
+### Account object (`src/do/account.ts`)
+
+```sql
+CREATE TABLE IF NOT EXISTS account (one INTEGER PRIMARY KEY CHECK (one = 1), name TEXT NOT NULL,
+  create_token TEXT NOT NULL, create_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
+-- Made together by the first revocation or flag override:
 CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS revocation_version (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL);
-```
-
-All five are made together by the object's first write of any kind, so an object has all of them or none, and it asks `sqlite_master` once per wake whether it has them (until 2026-12-06 every read asked, once per table: 10 of the 13 rows a revocations read counted). `flag_overrides` and `revocation_version` were added inside epoch 8 without a new epoch; since epoch 9 no object lacks them.
-
-The record of mints (README "Listing tokens") is three more, made together by the first mint the object records, whether or not it holds the five above. They are new tables, not a change to a shipped one: no migration step ([migrations.md](migrations.md)).
-
-```sql
+-- Made together by the first mint:
 CREATE TABLE IF NOT EXISTS minted (issued_at INTEGER NOT NULL, token_id TEXT NOT NULL, ancestors TEXT NOT NULL, root_issued_at INTEGER NOT NULL,
   scope TEXT NOT NULL, actions TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (issued_at, token_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS minted_expiry ON minted (expires_at);
-CREATE TABLE IF NOT EXISTS minted_since (one INTEGER PRIMARY KEY CHECK (one = 1), since INTEGER NOT NULL);
 ```
 
-`ancestors` and `actions` are JSON lists. No column holds the token or a hash of it. `minted_since` is when the object began recording, as the issue time of the first token it recorded: every token issued since is in `minted`.
+`account` is the account's own row: it exists if and only if the account was created (a reserved `internal-*` account needs none). The object asks `sqlite_master` once per wake which of these it has.
+
+`ancestors` and `actions` are JSON lists. No column holds a token or a hash of one.
 
 ### Flag replica (`src/do/flag-replica.ts`)
 
@@ -104,9 +111,9 @@ CREATE TABLE IF NOT EXISTS ruleset (one INTEGER PRIMARY KEY CHECK (one = 1), ver
 CREATE TABLE IF NOT EXISTS proposal (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, promised TEXT NOT NULL, accepted TEXT NOT NULL);
 ```
 
-`proposal` was added inside epoch 8 in the same way as `flag_overrides` (2026-12-06): a replica written before it has promised and accepted nothing. `promised` is a ballot as JSON; `accepted` is a JSON list holding no ruleset or one, with the ballot it was accepted under ([flags.md](flags.md)).
+`promised` is a ballot as JSON; `accepted` is a JSON list holding no ruleset or one, with the ballot it was accepted under ([flags.md](flags.md)).
 
-Three objects (`flags-0`, `flags-1`, `flags-2`) each hold this one row: see [flags.md](flags.md). Their names carry no epoch.
+Three objects (`flags-0`, `flags-1`, `flags-2`) each hold this one row: see [flags.md](flags.md).
 
 An issue or namespace object creates its one table in the transaction that creates the entity, and each further table in the first write that needs it. A shard creates its schema on its first write. A read of a name that was never written creates nothing.
 
@@ -149,16 +156,17 @@ An issue or namespace object creates its one table in the transaction that creat
 
 `state`, `assignee`, `creator` and `since` are filters applied while walking the order index. A filter that matches few rows reads many: see Known costs.
 
-### Account config object
+### Pool and account objects
 
 | When | Query | How it is answered |
 |---|---|---|
-| Pool read | `SELECT record FROM pool WHERE name = ?` | primary key seek |
-| Pool change | `INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)` | 1 row |
+| Pool read | `SELECT record FROM pool` | one row |
+| Pool change | `INSERT OR REPLACE INTO pool (one, record) VALUES (1, ?)` | 1 row |
+| Mint, and every revocations read: the account | `SELECT name, create_token, create_hash, created_at FROM account` | one row |
 | Revocations read | `SELECT version FROM revocation_version`, `SELECT revoked_before FROM revocation`, `SELECT token_id FROM revoked WHERE expires_at > ?` | at most 1,000 rows |
 | Revoke | `DELETE FROM revoked WHERE expires_at <= ?`, the `revocation_version` upsert (version + 1), `SELECT count(*) AS n FROM revoked WHERE token_id != ?`, then `INSERT OR REPLACE INTO revoked ...` or the `revocation` upsert | at most 1,000 rows read |
 | Record a mint | `DELETE FROM minted WHERE (issued_at, token_id) IN (SELECT ... WHERE expires_at <= ? ORDER BY expires_at LIMIT 100) RETURNING token_id`, then `INSERT OR IGNORE INTO minted ...` | the expired rows through `minted_expiry`, at most 100 dropped; 1 row and its index entry written |
-| List tokens | `SELECT ... FROM minted WHERE (issued_at, token_id) > (?, ?) AND expires_at > ? ORDER BY issued_at, token_id LIMIT ?`, `SELECT since FROM minted_since`, `SELECT revoked_before FROM revocation`, `SELECT token_id, expires_at FROM revoked WHERE token_id IN (SELECT value FROM json_each(?)) AND expires_at > ?` | a primary key range, plus the expired rows not yet tidied inside it; the revocations by key, for the page's tokens and their ancestors only |
+| List tokens | `SELECT ... FROM minted WHERE (issued_at, token_id) > (?, ?) AND expires_at > ? ORDER BY issued_at, token_id LIMIT ?`, `SELECT revoked_before FROM revocation`, `SELECT token_id, expires_at FROM revoked WHERE token_id IN (SELECT value FROM json_each(?)) AND expires_at > ?` | a primary key range, plus the expired rows not yet tidied inside it; the revocations by key, for the page's tokens and their ancestors only |
 
 | Flag overrides read | `SELECT version, flags FROM flag_overrides` | 1 row, at most 16 KiB |
 | Flag overrides replace | the read above, then `INSERT OR REPLACE INTO flag_overrides (one, version, flags) VALUES (1, ?, ?)` | 1 row, in one transaction |

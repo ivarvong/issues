@@ -177,7 +177,7 @@ code { font-family: var(--mono); font-size: 0.88em; }
         <text class="s" x="696" y="469">archived? · where its issues live</text>
 
         <rect class="box" x="680" y="540" width="250" height="76" rx="3"/>
-        <text class="t" x="696" y="569">Account config object</text>
+        <text class="t" x="696" y="569">Account and pool objects</text>
         <text class="s" x="696" y="589">shard pools · revoked tokens</text>
 
         <!-- data -->
@@ -248,7 +248,7 @@ code { font-family: var(--mono); font-size: 0.88em; }
       <ol>
         <li>The gateway verifies the token's signature and checks every field of the body. Nothing unknown is accepted.</li>
         <li>The issue object commits the change and its <code>Idempotency-Key</code> in one transaction.</li>
-        <li>It puts its row into one shard and waits briefly. The response says whether the index confirmed: <code>X-Indexed</code>.</li>
+        <li>It puts its row into one shard and waits briefly. Its wide event says whether the index confirmed.</li>
         <li>If the index did not confirm, the issue sets an alarm and sends the row again by itself.</li>
       </ol>
     </section>
@@ -258,7 +258,7 @@ code { font-family: var(--mono); font-size: 0.88em; }
         <li>The gateway turns the query into one canonical URL. That URL is the cache key.</li>
         <li>On a miss, the list route reads a page from every shard of the namespace and merges them.</li>
         <li>If any shard does not answer, the list is refused whole. It is never partial.</li>
-        <li>A write that answered <code>X-Indexed: true</code> is in every list sent 10 seconds or more after it (20 on a pool of more than 8 shards): a list can share the answer of one that was already being computed, and computing is cut off at 10 seconds.</li>
+        <li>A write is in every list sent 10 seconds or more after it: a list can share the answer of one that was already being computed, and computing is cut off at 3 seconds.</li>
       </ol>
     </section>
     <section>

@@ -6,7 +6,7 @@ Flags for this service's own behaviour, set by an operator and targeted at accou
 |---|---|
 | [`src/core/flags.ts`](../src/core/flags.ts) | the registry, the two records, evaluation, the replica's part in a write (`replicaStep`), validation. Pure |
 | [`src/do/flag-replica.ts`](../src/do/flag-replica.ts) | `FlagReplicaDO`: one replica of the global ruleset, served through the RPC library ([rpc.md](rpc.md)): one wire method, the messages `read`, `prepare`, `accept`, `store` |
-| [`src/do/account-config.ts`](../src/do/account-config.ts) | the account's overrides, beside its pool and revocation records |
+| [`src/do/account.ts`](../src/do/account.ts) | the account's overrides, beside its pool and revocation records |
 | [`src/entry/flags.ts`](../src/entry/flags.ts) | asking the three replicas; the operator's read and write protocol |
 | [`src/entry/config.ts`](../src/entry/config.ts) | the two cached routes, and how a request loads the records |
 | [`src/entry/gateway.ts`](../src/entry/gateway.ts) | deciding once per request; the operator endpoints |
@@ -18,7 +18,7 @@ Code is the source of truth for which flags exist. A flag has a name, a rollout 
 | Flag | Unit | Default | When `false` |
 |---|---|---|---|
 | `hedge_entity_reads` | account | `true` | The gateway's read of an issue object (`GET` of an issue, or of its comments) is not sent a second time for being late (no hedge). A send that fails with a retryable error is still sent once more |
-| `index_await_put` | issue | `true` | An issue write (create, patch, comment add or remove) does not wait for its index put to be acknowledged. It answers at once, as if the awaited put had not answered in time: `X-Indexed: false`, unless the row was already confirmed (a replay). The put has still left, and is confirmed or retried by the issue's timer exactly as before |
+| `index_await_put` | issue | `true` | An issue write (create, patch, comment add or remove) does not wait for its index put to be acknowledged. It answers at once, as if the awaited put had not answered in time (`indexed` false), unless the row was already confirmed (a replay). The put has still left, and is confirmed or retried by the issue's timer exactly as before |
 
 Adding a flag: add it to `REGISTRY`, `FLAG_NAMES`, `decideAll` and `DEFAULT_DECISIONS` in `src/core/flags.ts` (the compiler and a core test insist on all four), then name the endpoints that act on it in `flagsUsed` in the gateway.
 
@@ -40,7 +40,7 @@ The global ruleset also carries a second section, `faults`: the fault rules of [
 
 Only a ruleset the replicas agreed on is ever sent to `store`, and they agree on one per version. So a version names one document, everywhere and for good, and `store` only carries it to the replicas that do not hold it yet: stores may be lost, repeated or arrive in any order. (The `change_id` in the comparison no longer decides anything between two writers. It is kept so that replicas converge whatever they are handed.)
 
-**An account's overrides**, one per account, in a table of its `AccountConfigDO`:
+**An account's overrides**, one per account, in a table of its `AccountDO`:
 
 ```json
 { "version": 3, "flags": { "index_await_put": { "account": false, "namespaces": { "main": true }, "issues": { "main/fix-login": false } } } }
@@ -90,7 +90,7 @@ A read the request stopped waiting for is not abandoned: it carries on behind th
 
 Flags are decided once per request (`flagged` in the gateway) into a plain value, `{ hedge_entity_reads, index_await_put }`, which is passed down. Nothing evaluates a flag inside a Durable Object: `index_await_put` reaches the issue as the field `await_index` of the RPC argument. That field is additive: an issue object running older code ignores it, and one running newer code that receives no such field waits, as before.
 
-**Behind the cache**, the ruleset's route asks all three replicas at once, each within `LIMITS.rpc_flag_replica_ms` (300 ms), and answers the greatest `(version, change_id)` among those that answered. One answer is enough. If none answered it answers `503`, so the cache goes on serving what it has (`stale-if-error`). A replica that answered with less is sent the greater ruleset behind the answer (read repair). It is sent what another replica holds, never what one has only accepted. The overrides' route reads the account's `AccountConfigDO`, as the revocation route does.
+**Behind the cache**, the ruleset's route asks all three replicas at once, each within `LIMITS.rpc_flag_replica_ms` (300 ms), and answers the greatest `(version, change_id)` among those that answered. One answer is enough. If none answered it answers `503`, so the cache goes on serving what it has (`stale-if-error`). A replica that answered with less is sent the greater ruleset behind the answer (read repair). It is sent what another replica holds, never what one has only accepted. The overrides' route reads the account's `AccountDO`, as the revocation route does.
 
 ## Telemetry
 
@@ -118,10 +118,10 @@ Operator tokens only (the tokens that mint for any account). An account token ge
 |---|---|
 | `GET /v1/flags` | The global ruleset: `{ version, flags, registry }`. `ETag` is the version |
 | `PUT /v1/flags` | Replace it. Body `{ "flags": { name: { "percentage": 0-100, "salt": optional } } }`. `If-Match` required |
-| `GET /v1/accounts/{account}/flags` | One account's overrides: `{ version, flags, registry }` |
-| `PUT /v1/accounts/{account}/flags` | Replace them. Body `{ "flags": { name: { "account": optional boolean, "namespaces": { name: boolean }, "issues": { "namespace/key": boolean } } } }`. `If-Match` required |
+| `GET /v1/accounts/{account_id}/flags` | One account's overrides: `{ version, flags, registry }` |
+| `PUT /v1/accounts/{account_id}/flags` | Replace them. Body `{ "flags": { name: { "account": optional boolean, "namespaces": { name: boolean }, "issues": { "namespace/key": boolean } } } }`. `If-Match` required |
 
-The two account endpoints take `?jurisdiction=…&location_hint=…`, with the values given when minting for that account. The same account name in another jurisdiction is another account, with its own overrides: give the jurisdiction the account's tokens carry. `location_hint` only matters the first time the account's config object is reached.
+The two account endpoints take `?jurisdiction=…&location_hint=…`, with the values given when minting for that account. The same account ID in another jurisdiction is another account, with its own overrides: give the jurisdiction the account's tokens carry. `location_hint` only matters the first time the account object is reached.
 
 Every write is a whole-document replace, and strict: an unknown field or flag is refused by name. `If-Match` carries the version being replaced (`"3"`, `W/"3"` or `3`; `"0"` when nothing was ever written).
 
@@ -132,7 +132,7 @@ Every write is a whole-document replace, and strict: an unknown field or flag is
 | `403` | `forbidden` | Not an operator token |
 | `409` | `conflict` | Global ruleset only: another change was written at the same time and is the one that stands, or was being written and this one gave way. Either way this change was not written. Read again |
 | `412` | `precondition_failed` | `If-Match` is not the current version. Read again |
-| `503` | `unavailable` | Global ruleset: fewer than two of the three replicas answered at some step. Overrides: the account's config object did not answer. On a write the outcome is unknown: send the same request again |
+| `503` | `unavailable` | Global ruleset: fewer than two of the three replicas answered at some step. Overrides: the account object did not answer. On a write the outcome is unknown: send the same request again |
 
 A write is safe to send again. If the first attempt did happen, the retry finds its own document current, one version past its `If-Match`, and is answered `200` with it instead of writing a second time.
 
@@ -146,7 +146,7 @@ curl -si -X PUT https://$HOST/v1/flags -H "Authorization: Bearer $OPERATOR_TOKEN
   -H 'Content-Type: application/json' -d '{"flags":{"index_await_put":{"percentage":75,"salt":"a"}}}'
 
 # Keep it on for one account whatever the percentage says, and off for one of its issues.
-curl -si -X PUT "https://$HOST/v1/accounts/acme/flags?jurisdiction=eu" -H "Authorization: Bearer $OPERATOR_TOKEN" -H 'If-Match: "0"' \
+curl -si -X PUT "https://$HOST/v1/accounts/acct_n3hultaofpzhdcvusmtbmxfmca/flags?jurisdiction=eu" -H "Authorization: Bearer $OPERATOR_TOKEN" -H 'If-Match: "0"' \
   -H 'Content-Type: application/json' -d '{"flags":{"index_await_put":{"account":true,"issues":{"main/fix-login":false}}}}'
 
 # Back to the defaults: an empty document, on the current version.
@@ -225,7 +225,7 @@ A replica is degraded on purpose with a fault rule ([chaos.md](chaos.md)), on a 
 - **A `503` on a write says nothing about whether it happened**, and neither does a write that was never answered. Its document may already be the next version, or may become it later: when the next write finds it accepted by a replica and finishes it, or when read repair spreads it from the one replica that stored it. It can only ever become the version after the one its `If-Match` named, and never once another document is that version. Send the same request again to find out: it is answered `200` if the document is that version, `412` if another is.
 - **Two writes at the same time can both fail.** Each can outrank the other at a different step, and then both are answered `409` or `503` and neither is written. Nothing is retried for the operator: read again and send one of them.
 - **The replicas must keep what they stored.** The agreement rests on a replica remembering its promises, as any such protocol does. Durable Object storage is the only place they are kept.
-- **`X-Indexed: false` from `index_await_put` is not a failure.** The row is sent either way; the answer only stops waiting for it.
+- **`indexed` false from `index_await_put` is not a failure.** The row is sent either way; the answer only stops waiting for it.
 
 ## Measured in production (2026-12-06, 07:10-07:40 UTC)
 
