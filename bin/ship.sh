@@ -18,7 +18,8 @@ node bin/rpc-lock.ts
 pnpm exec tsc --noEmit
 pnpm exec oxlint --type-aware --deny-warnings
 if [ "${FULL:-}" = 1 ]; then pnpm exec vitest run; else pnpm exec vitest run test/core; fi
-pnpm exec vitest run --config vitest.workers.config.ts
+# The tests are of the code as customers get it: a drill's header, or importing left on, is not theirs to trip over.
+SHIP_DRILL='' IMPORT='' pnpm exec vitest run --config vitest.workers.config.ts
 secrets=$(mktemp)
 trap 'rm -f "$secrets"' EXIT
 grep -E "^(TOKEN_KEY_[A-Za-z0-9]+|MAGIC_TOKEN_HASHES)=" .env >"$secrets"
