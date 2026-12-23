@@ -32,7 +32,7 @@ import { faultInjection, importing, shipDrill } from "../settings.ts";
 import type { Attrs } from "../telemetry.ts";
 import { annotate, armedHere, costAttrs, mark, noted, scoped, summed, touchCounts } from "../telemetry.ts";
 import type { Admitted, FlagRecords, Principal } from "./auth.ts";
-import { arrive, sha256Hex, sign } from "./auth.ts";
+import { arrive, isOwn, sha256Hex, sign } from "./auth.ts";
 import { runAlerts } from "./alerts.ts";
 import { firing, runCanary } from "./canary.ts";
 import { exportPage } from "./export.ts";
@@ -1616,21 +1616,26 @@ const authenticated = async (arrived: Arrived): Promise<Handled> => {
   }
 };
 
+// A request refused by its method and path alone, before its token is looked at. The service's own callers are told the
+// build here too: a release fails any pinned answer that does not name its version (bin/steady.ts `fromAnother`).
+const early = async ({ env, request, answer }: Readonly<{ env: Cloudflare.Env; request: Request; answer: Answer }>): Promise<Handled> => ({
+  answer: (await isOwn({ env, header: option(request.headers.get("authorization")), now: Date.now() })) ? marked(answer) : answer,
+  attrs: { op: "none" },
+  discarded: none,
+});
+
 export const handle = ({ ctx, env, request, request_id }: Readonly<{ ctx: Ctx; env: Cloudflare.Env; request: Request; request_id: string }>): Promise<Handled> => {
   const r = route(request.method, new URL(request.url).pathname);
+  const refused = (answer: Answer): Promise<Handled> => early({ env, request, answer });
   return r.t === "unknown"
-    ? Promise.resolve({ answer: refuse({ status: 404, code: "not_found", message: "no such endpoint", touched: [] }), attrs: { op: "none" }, discarded: none })
+    ? refused(refuse({ status: 404, code: "not_found", message: "no such endpoint", touched: [] }))
     : r.t === "wrong_method"
-      ? Promise.resolve({
-          answer: { ...refuse({ status: 405, code: "method_not_allowed", message: `this path accepts ${r.allow.join(", ")}`, touched: [] }), headers: { "content-type": "application/json", allow: r.allow.join(", ") } },
-          attrs: { op: "none" },
-          discarded: none,
-        })
+      ? refused({ ...refuse({ status: 405, code: "method_not_allowed", message: `this path accepts ${r.allow.join(", ")}`, touched: [] }), headers: { "content-type": "application/json", allow: r.allow.join(", ") } })
       : r.t === "invalid_name"
-      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_name", message: "a namespace name is 1 to 64 characters and an issue key 1 to 128, from A-Z a-z 0-9 . _ - only", touched: [] }), attrs: { op: "none" }, discarded: none })
-      : r.t === "invalid_seq"
-      ? Promise.resolve({ answer: refuse({ status: 400, code: "invalid_request", message: "a comment is addressed by its seq: a whole number, 1 or more, in plain digits with no sign and no leading zero", touched: [] }), attrs: { op: "none" }, discarded: none })
-      : authenticated({ ctx, env, request, route: r, now: Date.now(), request_id });
+        ? refused(refuse({ status: 400, code: "invalid_name", message: "a namespace name is 1 to 64 characters and an issue key 1 to 128, from A-Z a-z 0-9 . _ - only", touched: [] }))
+        : r.t === "invalid_seq"
+          ? refused(refuse({ status: 400, code: "invalid_request", message: "a comment is addressed by its seq: a whole number, 1 or more, in plain digits with no sign and no leading zero", touched: [] }))
+          : authenticated({ ctx, env, request, route: r, now: Date.now(), request_id });
 };
 
 

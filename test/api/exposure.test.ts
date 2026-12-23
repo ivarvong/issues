@@ -3,6 +3,7 @@
 import { env, exports } from "cloudflare:workers";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { measured, tokenFor, worse } from "../../bin/gate.ts";
+import { fromAnother } from "../../bin/steady.ts";
 import { none } from "../../src/core/option.ts";
 import { accountId, call, errorCode, get, idem, mint, send } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
@@ -56,6 +57,25 @@ test("the service's own callers are told the build that answered and whether a w
   const made = await send(internal, "PUT", "/v1/namespaces/own/issues/one", { title: "One" }, idem("one"));
   expect(others(made).toSorted()).toEqual(["x-build", "x-indexed"]);
   expect(others(await get(TEST_MAGIC_TOKEN, "/v1/namespaces"))).toEqual(["x-build"]);
+});
+
+test("a request refused before its token is looked at names the build to the service's own callers, and to nobody else", async () => {
+  const [internal, customer] = [await mint("internal-exposure"), await mint("exposure")];
+  // As bin/smoke.ts sends it, and the three other refusals made from the method and path alone.
+  const refusals = async (token: string): Promise<readonly Got[]> => [
+    await send(token, "PUT", "/v1/namespaces/own/issues/bad:name", { title: "x" }, idem("bad")),
+    await get(token, "/nowhere"),
+    await call(token, "DELETE", "/v1/namespaces/own", none, {}),
+    await call(token, "DELETE", "/v1/namespaces/own/issues/one/comments/01", none, {}),
+  ];
+  const [own, operator, told, forged] = [await refusals(internal), await refusals(TEST_MAGIC_TOKEN), await refusals(customer), await refusals(`${internal.slice(0, -4)}AAAA`)];
+  expect([own, operator, told, forged].map((answers) => answers.map((got) => got.status))).toEqual([own, operator, told, forged].map(() => [400, 404, 405, 400]));
+  expect([...own, ...operator].map((got) => others(got))).toEqual([...own, ...operator].map(() => ["x-build"]));
+  // It is the build every other answer names, so a pinned smoke takes it for that version's, and not for another's.
+  const version = String((await get(internal, "/v1/namespaces")).headers.get("x-build"));
+  const judged = (asked: string): readonly boolean[] => own.map((got) => fromAnother({ version: asked, status: got.status, build: String(got.headers.get("x-build")) }));
+  expect([judged(version), judged("another")]).toEqual([own.map(() => false), own.map(() => true)]);
+  expect([...told, ...forged].flatMap(others)).toEqual([]);
 });
 
 test("the release gate's load runs against the service: every request is answered as it should be, and a second release finds its issues there", async () => {

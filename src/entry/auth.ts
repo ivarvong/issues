@@ -66,6 +66,10 @@ export type Arriving =
   | Readonly<{ t: "decided"; authn: Authn }>
   | Readonly<{ t: "pending"; claims: T.Claims; presumed: Admitted; checked: Promise<Authn> }>;
 
+// RFC 6750: the credential arrives in the Authorization header with the Bearer scheme, and nowhere else
+// (no query parameter, no body field, no cookie, no custom header). The scheme name is case-insensitive.
+const bearer = (header: Option<string>): Option<string> => andThen(header, (h) => (/^bearer /i.test(h) ? some(h.slice(7).trim()) : none));
+
 // Verified claims, keyed by the token's hash, for at most 5 minutes. Expiry and revocation are still
 // checked on every request.
 // Weights are estimates of the bytes a value holds in memory, rounded up.
@@ -79,11 +83,21 @@ const claimsOf = async ({ env, token, hash, now }: Readonly<{ env: Cloudflare.En
   return held.t === "some" ? held : good;
 };
 
+// Whether the caller is one of the service's own (an operator, or a token of an internal account), by the token alone:
+// no I/O, so a revoked token still counts until it expires. For what may be said to them in an answer that gives
+// nothing else away (entry/gateway.ts `early`), and never for what a request may do.
+export const isOwn = async ({ env, header, now }: Readonly<{ env: Cloudflare.Env; header: Option<string>; now: number }>): Promise<boolean> => {
+  const token = bearer(header);
+  const hash = token.t === "some" ? await sha256Hex(token.value) : "";
+  const magic = token.t === "some" && isMagic(env, hash);
+  const claims = token.t === "some" && !magic ? await claimsOf({ env, token: token.value, hash, now }) : none;
+  const internal = map(claims, (c) => T.validity(c, now, T.noRevocations) === "valid" && getOr(map(names.accountId(c.account_id), names.internal), false));
+  return magic || getOr(internal, false);
+};
+
 // `known`: told the account as soon as the token's MAC is good, before anything is read for it.
 export const arrive = async ({ ctx, env, header, now, known }: Readonly<{ ctx: ExecutionContext; env: Cloudflare.Env; header: Option<string>; now: number; known: (account_id: names.AccountId) => void }>): Promise<Arriving> => {
-  // RFC 6750: the credential arrives in the Authorization header with the Bearer scheme, and nowhere else
-  // (no query parameter, no body field, no cookie, no custom header). The scheme name is case-insensitive.
-  const token = andThen(header, (h) => (/^bearer /i.test(h) ? some(h.slice(7).trim()) : none));
+  const token = bearer(header);
   const hash = token.t === "some" ? await sha256Hex(token.value) : "";
   const magic = token.t === "some" && isMagic(env, hash);
   const claims = token.t === "some" && !magic ? await claimsOf({ env, token: token.value, hash, now }) : none;

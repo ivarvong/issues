@@ -10,6 +10,7 @@ import { array, int, json, object, str } from "../src/core/decode.ts";
 import { andThen, getOr, map, none, option, some } from "../src/core/option.ts";
 import type { Option } from "../src/core/option.ts";
 import { deployment } from "../ops/deployment.ts";
+import { fromAnother } from "./steady.ts";
 
 const WORKER = deployment(process.env).worker;
 const argv = process.argv.slice(2);
@@ -33,7 +34,7 @@ const call = async ({ token, method, path, body, headers, want }: Readonly<{ tok
   const text = await res.text();
   const ms = Math.round(performance.now() - started);
   const build = getOr(option(res.headers.get("x-build")), "");
-  const wrongBuild = getOr(map(pinnedVersion, (id) => build !== id && status !== 401), false);
+  const wrongBuild = getOr(map(pinnedVersion, (version) => fromAnother({ version, status, build })), false);
   const drill = option(res.headers.get("x-ship-drill"));
   const ok = status === want && !wrongBuild && drill.t === "none";
   failures += ok ? 0 : 1;

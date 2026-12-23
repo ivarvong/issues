@@ -28,14 +28,16 @@ import { err, ok } from "../src/core/types.ts";
 import { deployment } from "../ops/deployment.ts";
 import type { Sample } from "./gate.ts";
 import { REQUESTS, described, measured, tokenFor, worse } from "./gate.ts";
+import { STEADY, steady } from "./steady.ts";
 import { network } from "./transfer.ts";
 
 const WORKER = deployment(process.env).worker;
 const CF_MS = 120_000; // one call to `cf` (an upload builds and sends the bundle: about 20 s when measured)
 const SMOKE_MS = 240_000; // one smoke run (about 50 requests, each bounded at 15 s by bin/smoke.ts)
-const SERVED_MS = 90_000; // until a deployment change is seen from here
+const SERVED_MS = 300_000; // until a version is seen from here, and nothing else
+const GONE_MS = 90_000; // until a version put back is no longer seen
 const REQUEST_MS = 5_000;
-const SERVED_IN_A_ROW = 3;
+const GONE_IN_A_ROW = 3;
 const POLL_MS = 3_000;
 const WATCH_EVERY_MS = 15_000;
 const QUERY_MARGIN_MS = 60_000; // the watch counts from a minute before the upload
@@ -136,23 +138,16 @@ const answeredBy = async (pinned: Option<string>): Promise<string> => {
 };
 
 type Wanted = Readonly<{ t: "pinned"; version: string }> | Readonly<{ t: "all"; version: string }> | Readonly<{ t: "not"; version: string }>;
-// Three answers in a row from the version (pinned to it, or not), or from anything else: an override is ignored
-// where the deployment has not arrived yet (measured on 2026-12-09: one pinned answer came from the old version
-// after the first pinned answer had come from the new one).
-const served = async ({ wanted, deadline, run }: Readonly<{ wanted: Wanted; deadline: number; run: number }>): Promise<boolean> => {
-  const pinned = wanted.t === "pinned" ? some(wanted.version) : none;
-  const build = await answeredBy(pinned);
-  const good = wanted.t === "not" ? build !== wanted.version : build === wanted.version;
-  const needed = SERVED_IN_A_ROW;
-  const streak = good ? run + 1 : 0;
-  const waiting = streak < needed && Date.now() < deadline;
-  await pause(waiting ? POLL_MS : 0);
-  return waiting ? served({ wanted, deadline, run: streak }) : streak >= needed;
-};
+// From the version (pinned to it, or not): a long unbroken run of its answers (bin/steady.ts), because an override is
+// ignored where the deployment has not arrived yet, and the smoke fails on one such answer. From anything else, after a
+// rollback: three in a row, as nothing is held to it. Either fails when its bound runs out.
 const seen = async (wanted: Wanted): Promise<Result<string, string>> => {
   const started = Date.now();
-  const got = await served({ wanted, deadline: started + SERVED_MS, run: 0 });
-  return got ? ok(`${wanted.t} ${wanted.version.slice(0, 8)} seen after ${Math.round((Date.now() - started) / 1000)} s`) : err(`${wanted.t} ${wanted.version.slice(0, 8)} not seen within ${SERVED_MS / 1000} s`);
+  const pinned = wanted.t === "pinned" ? some(wanted.version) : none;
+  const good = async (): Promise<boolean> => ((await answeredBy(pinned)) === wanted.version) === (wanted.t !== "not");
+  const asked = wanted.t === "not" ? { needed: GONE_IN_A_ROW, at_once: 1, every_ms: POLL_MS, bound_ms: GONE_MS } : { ...STEADY, bound_ms: SERVED_MS };
+  const got = await steady({ ...asked, good, clock: Date.now, pause });
+  return got ? ok(`${wanted.t} ${wanted.version.slice(0, 8)} seen ${asked.needed} times in a row after ${Math.round((Date.now() - started) / 1000)} s`) : err(`${wanted.t} ${wanted.version.slice(0, 8)} not seen ${asked.needed} times in a row within ${asked.bound_ms / 1000} s`);
 };
 
 // ---- smoke --------------------------------------------------------------------------------------------------

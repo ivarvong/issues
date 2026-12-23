@@ -35,15 +35,10 @@ if [ "${DIRECT:-}" = 1 ]; then
     exit 1
   fi
   echo "$said" | grep -E "Version ID|Uploaded" || true
-  # A new Worker's address takes a while to answer. This code says X-Request-Id on every answer; nothing before it did.
-  url=$(node --env-file=.env -p process.env.ISSUES_URL)
-  up=0
-  for _ in $(seq 60); do
-    if curl -s -m 5 -o /dev/null -D - "$url/v1/tokens/self" | grep -qi "^x-request-id:"; then up=$((up + 1)); else up=0; fi
-    if [ "$up" = 3 ]; then break; fi
-    sleep 3
-  done
-  if [ "$up" != 3 ]; then echo "DEPLOYED, but $url does not answer as this code does"; exit 1; fi
+  # A new Worker's address, or a new version, takes a while to answer everywhere. The smoke waits until it does.
+  version=$(echo "$said" | sed -nE 's/.*Version ID: *([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}).*/\1/p' | head -1)
+  if [ -z "$version" ]; then echo "DEPLOYED, but cf did not say which version"; exit 1; fi
+  if ! timeout 660 node --env-file=.env bin/served.ts --version "$version"; then echo "DEPLOYED, but it does not answer as it should"; exit 1; fi
   released=0
   timeout 300 node --env-file=.env bin/smoke.ts | tail -4 || released=$?
 else
