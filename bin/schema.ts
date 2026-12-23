@@ -1,8 +1,8 @@
 // Stored data survives every deploy, and this gate is what keeps a deploy from stranding it (docs/migrations.md).
-// Until 2026-12-06 a change to a stored shape bumped the naming epoch, which started an empty world. Now:
 //
-//   1. The epoch is frozen. EPOCH in src/core/names.ts is part of every object's name: another value is every
-//      stored thing out of reach. It is 9 and stays 9.
+//   1. Object names are frozen. A name is the only way to an object, so a function in src/core/names.ts that
+//      answers differently puts everything stored out of reach. schema.lock records what each of them answers
+//      for one fixed example (EXAMPLES there), and an answer that was recorded never changes.
 //   2. A table or index keeps the shape it first shipped with, unless a migration step changes it. schema.lock
 //      records every CREATE statement as it first shipped. Its statement in the code may differ from that only
 //      by what the steps on that table add: this check builds both in SQLite (the first statement plus the
@@ -13,7 +13,7 @@
 //      each is run here to see that it adds exactly the column it names.
 //
 //   node bin/schema.ts           check (bin/ship.sh runs it first)
-//   node bin/schema.ts --write   record what is new: a new table or index, a new step. It never rewrites what
+//   node bin/schema.ts --write   record what is new: a name, a table or index, a step. It never rewrites what
 //                                is recorded, and writes nothing while anything above fails.
 //   options: --root <dir> (a tree to read instead of .)   --lock <file>
 import { createHash } from "node:crypto";
@@ -22,9 +22,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { array, json, object, record, str } from "../src/core/decode.ts";
-import { andThen, getOr, lookup, option } from "../src/core/option.ts";
-
-const FROZEN_EPOCH = "9";
+import { andThen, getOr, is, lookup, option } from "../src/core/option.ts";
 
 const argv = process.argv.slice(2);
 const argument = (name: string, fallback: string): string => (argv.includes(`--${name}`) ? getOr(option(argv[argv.indexOf(`--${name}`) + 1]), fallback) : fallback);
@@ -32,7 +30,9 @@ const root = resolve(argument("root", "."));
 const lockFile = resolve(argument("lock", join(root, "schema.lock")));
 
 // ---- what the code says ------------------------------------------------------------------------------------
-const epoch = [...readFileSync(join(root, "src/core/names.ts"), "utf8").matchAll(/const EPOCH = "([^"]+)"/g)].map((found) => getOr(option(found[1]), "")).join("");
+const loaded = async (file: string): Promise<Readonly<Record<string, unknown>>> => (await import(pathToFileURL(join(root, file)).href)) as Readonly<Record<string, unknown>>;
+const examples = andThen(lookup(await loaded("src/core/names.ts"), "EXAMPLES"), record(str));
+const named: Readonly<Record<string, string>> = getOr(examples, {});
 // Every CREATE statement of every Durable Object class, by the name of what it makes.
 const statements: readonly Readonly<{ name: string; text: string }>[] = readdirSync(join(root, "src/do"))
   .toSorted()
@@ -42,15 +42,14 @@ const created: Readonly<Record<string, string>> = Object.fromEntries(statements.
 
 const stepOf = object({ name: str, table: str, column: str, statements: array(str) });
 type Step = Readonly<{ name: string; table: string; column: string; statements: readonly string[] }>;
-const module = (await import(pathToFileURL(join(root, "src/do/migrations.ts")).href)) as Readonly<Record<string, unknown>>;
-const listed = andThen(lookup(module, "MIGRATIONS"), array(stepOf));
+const listed = andThen(lookup(await loaded("src/do/migrations.ts"), "MIGRATIONS"), array(stepOf));
 const steps: readonly Step[] = getOr(listed, []);
 const hashOf = (step: Step): string => createHash("sha256").update(JSON.stringify([step.name, step.table, step.column, step.statements.map((statement) => statement.replaceAll(/\s+/g, " ").trim())])).digest("hex").slice(0, 16);
 
 // ---- what is recorded --------------------------------------------------------------------------------------
-const lockOf = object({ epoch: str, created: record(str), migrations: array(object({ name: str, hash: str })) });
-const held = existsSync(lockFile) ? andThen(json(readFileSync(lockFile, "utf8")), lockOf) : option({ epoch: FROZEN_EPOCH, created: {}, migrations: [] });
-const lock = getOr(held, { epoch: "", created: {}, migrations: [] });
+const lockOf = object({ names: record(str), created: record(str), migrations: array(object({ name: str, hash: str })) });
+const held = existsSync(lockFile) ? andThen(json(readFileSync(lockFile, "utf8")), lockOf) : option({ names: {}, created: {}, migrations: [] });
+const lock = getOr(held, { names: {}, created: {}, migrations: [] });
 
 // ---- the checks --------------------------------------------------------------------------------------------
 // The columns of a table after `run`, as SQLite describes them: name, type, NOT NULL, default, key, in order.
@@ -68,7 +67,7 @@ const columnsAfter = (run: readonly string[]): Readonly<{ columns: string; error
   }
   return built;
 };
-const names = (columns: string): readonly string[] => getOr(andThen(json(columns), array(object({ name: str }))), []).map((column) => column.name);
+const columnNames = (columns: string): readonly string[] => getOr(andThen(json(columns), array(object({ name: str }))), []).map((column) => column.name);
 
 const IDENTIFIER = /^[a-z][a-z0-9_]*$/;
 const stepsOn = (table: string): readonly Step[] => steps.filter((step) => step.table === table);
@@ -76,8 +75,10 @@ const stepsOn = (table: string): readonly Step[] => steps.filter((step) => step.
 const before = (first: string, table: string, index: number): readonly string[] => [first, ...stepsOn(table).slice(0, index).flatMap((step) => step.statements)];
 
 const problems: readonly string[] = [
-  ...(epoch === FROZEN_EPOCH ? [] : [`EPOCH in src/core/names.ts is "${epoch}". It is frozen at "${FROZEN_EPOCH}": every stored object is named with it, and any other value leaves all of them out of reach. Change a stored shape with a step in src/do/migrations.ts instead (docs/migrations.md).`]),
-  ...(held.t === "some" && lock.epoch === FROZEN_EPOCH ? [] : [`${lockFile} is not a schema lock for epoch ${FROZEN_EPOCH}. Restore it from git: it is the record of what is deployed.`]),
+  ...(examples.t === "some" ? [] : ["src/core/names.ts must export EXAMPLES: what each naming function answers for a fixed example."]),
+  ...(held.t === "some" ? [] : [`${lockFile} is not a schema lock. Restore it from git: it is the record of what is deployed.`]),
+  // 1. Names.
+  ...Object.entries(lock.names).flatMap(([what, first]): readonly string[] => (is(lookup(named, what), first) ? [] : [`the object name \`${what}\` was \`${first}\` and src/core/names.ts now makes it \`${getOr(lookup(named, what), "(nothing)")}\`. Object names are frozen: every object stored under the old one would be out of reach. Put it back (docs/migrations.md).`])),
   ...(listed.t === "some" ? [] : ["src/do/migrations.ts must export MIGRATIONS: a list of { name, table, column, statements }."]),
   ...statements.filter((statement) => statement.name === "").map((statement) => `a CREATE statement in src/do is not \`CREATE TABLE|INDEX IF NOT EXISTS <name>\`: ${statement.text.slice(0, 60)}`),
   ...statements.filter((statement, index) => statements.findIndex((other) => other.name === statement.name) !== index).map((statement) => `two CREATE statements in src/do make \`${statement.name}\`: a name is one shape, in every class.`),
@@ -97,7 +98,7 @@ const problems: readonly string[] = [
           ? [`\`${name}\` could not be built to compare its shapes: ${migrated.error}${current.error}`]
           : migrated.columns === current.columns
             ? []
-            : [`\`${name}\` as first shipped plus its migration steps is not \`${name}\` as its CREATE statement makes it now: a migrated object and a new one would hold different shapes.\n    migrated: ${names(migrated.columns).join(", ")}\n    created:  ${names(current.columns).join(", ")}\n    (the same columns in the same order, each with the same type, NOT NULL and default)`];
+            : [`\`${name}\` as first shipped plus its migration steps is not \`${name}\` as its CREATE statement makes it now: a migrated object and a new one would hold different shapes.\n    migrated: ${columnNames(migrated.columns).join(", ")}\n    created:  ${columnNames(current.columns).join(", ")}\n    (the same columns in the same order, each with the same type, NOT NULL and default)`];
   }),
   // 3. The list.
   ...lock.migrations.flatMap((recorded, index): readonly string[] => {
@@ -125,21 +126,21 @@ const problems: readonly string[] = [
             ? said(`after the ALTER it may only \`UPDATE ${step.table} SET ...\`, and only when \`${step.table}\` is a table of one row (\`one INTEGER PRIMARY KEY CHECK (one = 1)\`): a step runs inside the call that woke the object, and a statement over a table of any size is not bounded.`)
             : was.error !== "" || after.error !== ""
               ? said(`does not run on \`${step.table}\` as it was before it: ${was.error}${after.error}`)
-              : names(was.columns).includes(step.column) || !names(after.columns).includes(step.column) || names(after.columns).length !== names(was.columns).length + 1
+              : columnNames(was.columns).includes(step.column) || !columnNames(after.columns).includes(step.column) || columnNames(after.columns).length !== columnNames(was.columns).length + 1
                 ? said(`must add exactly the column \`${step.column}\`: that column is how an object knows it has applied the step.`)
                 : [];
   }),
 ];
 
-const fresh = [...statements.filter((statement) => lookup(lock.created, statement.name).t === "none").map((statement) => statement.name), ...steps.slice(lock.migrations.length).map((step) => `step ${step.name}`)];
-const summary = `epoch ${epoch}, ${statements.length} statements, ${steps.length} migration steps`;
+const fresh = [...Object.keys(named).filter((what) => lookup(lock.names, what).t === "none").map((what) => `name ${what}`), ...statements.filter((statement) => lookup(lock.created, statement.name).t === "none").map((statement) => statement.name), ...steps.slice(lock.migrations.length).map((step) => `step ${step.name}`)];
+const summary = `${Object.keys(named).length} names, ${statements.length} statements, ${steps.length} migration steps`;
 
 if (problems.length > 0) {
   console.error(["schema: this deploy would strand or misread stored data.", ...problems.map((problem) => `  ${problem}`)].join("\n"));
   process.exit(1);
 } else if (argv.includes("--write")) {
   // Recorded statements stay as they were first recorded; new ones are added; the step list is the code's.
-  const next = { epoch: FROZEN_EPOCH, created: { ...Object.fromEntries(statements.map((statement) => [statement.name, statement.text])), ...lock.created }, migrations: steps.map((step) => ({ name: step.name, hash: hashOf(step) })) };
+  const next = { names: { ...named, ...lock.names }, created: { ...Object.fromEntries(statements.map((statement) => [statement.name, statement.text])), ...lock.created }, migrations: steps.map((step) => ({ name: step.name, hash: hashOf(step) })) };
   writeFileSync(lockFile, `${JSON.stringify(next, (_key, value: unknown) => value, 1)}\n`);
   console.log(`schema.lock: ${summary}${fresh.length > 0 ? `\n  recorded: ${fresh.join(", ")}` : ""}`);
 } else if (fresh.length > 0) {

@@ -13,13 +13,17 @@ export type Route =
   | Readonly<{ t: "token_revoke" }>
   // What the presented token is: its own claims. Any valid token may ask.
   | Readonly<{ t: "token_self" }>
-  // Every unexpired token minted in the account since it began recording mints.
+  // Every unexpired token minted in the account.
   | Readonly<{ t: "token_list" }>
-  // The operator's flag endpoints (docs/flags.md). `account` is as typed: the handler validates it.
+  // The operator's account endpoints. `account_id` is as typed: the handler validates it.
+  | Readonly<{ t: "account_create" }>
+  | Readonly<{ t: "account_import"; account_id: string }>
+  | Readonly<{ t: "namespace_audit"; account_id: string; namespace: Namespace }>
+  // The operator's flag endpoints (docs/flags.md).
   | Readonly<{ t: "flags_get" }>
   | Readonly<{ t: "flags_put" }>
-  | Readonly<{ t: "overrides_get"; account: string }>
-  | Readonly<{ t: "overrides_put"; account: string }>
+  | Readonly<{ t: "overrides_get"; account_id: string }>
+  | Readonly<{ t: "overrides_put"; account_id: string }>
   // The operator's fault-rule endpoints (docs/chaos.md). DELETE is the kill switch.
   | Readonly<{ t: "faults_get" }>
   | Readonly<{ t: "faults_put" }>
@@ -29,7 +33,6 @@ export type Route =
   | Readonly<{ t: "namespace_create"; namespace: Namespace; display_name: string }>
   | Readonly<{ t: "namespace_get"; namespace: Namespace }>
   | Readonly<{ t: "namespace_patch"; namespace: Namespace }>
-  | Readonly<{ t: "namespace_audit"; namespace: Namespace }>
   | Readonly<{ t: "issue_list"; namespace: Namespace }>
   | Readonly<{ t: "issue_post"; namespace: Namespace }>
   | (Readonly<{ t: "issue_put" }> & IssueRef)
@@ -66,14 +69,16 @@ const table: readonly Readonly<{ method: string; pattern: string; make: (vars: V
   { method: "GET", pattern: "/v1/faults", make: () => some({ t: "faults_get" }) },
   { method: "PUT", pattern: "/v1/faults", make: () => some({ t: "faults_put" }) },
   { method: "DELETE", pattern: "/v1/faults", make: () => some({ t: "faults_kill" }) },
-  { method: "GET", pattern: "/v1/accounts/:account/flags", make: (x) => some({ t: "overrides_get", account: v(x, "account") }) },
-  { method: "PUT", pattern: "/v1/accounts/:account/flags", make: (x) => some({ t: "overrides_put", account: v(x, "account") }) },
+  { method: "POST", pattern: "/v1/accounts", make: () => some({ t: "account_create" }) },
+  { method: "GET", pattern: "/v1/accounts/:account_id/flags", make: (x) => some({ t: "overrides_get", account_id: v(x, "account_id") }) },
+  { method: "PUT", pattern: "/v1/accounts/:account_id/flags", make: (x) => some({ t: "overrides_put", account_id: v(x, "account_id") }) },
+  { method: "POST", pattern: "/v1/accounts/:account_id/import", make: (x) => some({ t: "account_import", account_id: v(x, "account_id") }) },
+  { method: "GET", pattern: "/v1/accounts/:account_id/namespaces/:namespace/audit", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_audit", account_id: v(x, "account_id"), namespace })) },
   { method: "GET", pattern: "/v1/export", make: () => some({ t: "account_export" }) },
   { method: "GET", pattern: "/v1/namespaces", make: () => some({ t: "namespace_list" }) },
   { method: "PUT", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_create", namespace, display_name: v(x, "namespace") })) },
   { method: "GET", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_get", namespace })) },
   { method: "PATCH", pattern: "/v1/namespaces/:namespace", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_patch", namespace })) },
-  { method: "GET", pattern: "/v1/namespaces/:namespace/audit", make: (x) => inNamespace(x, (namespace) => ({ t: "namespace_audit", namespace })) },
   { method: "GET", pattern: "/v1/namespaces/:namespace/issues", make: (x) => inNamespace(x, (namespace) => ({ t: "issue_list", namespace })) },
   { method: "POST", pattern: "/v1/namespaces/:namespace/issues", make: (x) => inNamespace(x, (namespace) => ({ t: "issue_post", namespace })) },
   { method: "PUT", pattern: ISSUE, make: (x) => onIssue(x, (ref) => ({ t: "issue_put", ...ref })) },
@@ -119,6 +124,8 @@ export type Op =
   | "namespace.patch"
   | "namespace.list"
   | "namespace.audit"
+  | "account.create"
+  | "account.import"
   | "account.export"
   | "token.mint"
   | "token.revoke"
@@ -157,6 +164,12 @@ export const need = (r: Route): Need => {
       return { op: "overrides.get", action: "admin", resource: account };
     case "overrides_put":
       return { op: "overrides.put", action: "admin", resource: account };
+    case "account_create":
+      return { op: "account.create", action: "admin", resource: account };
+    case "account_import":
+      return { op: "account.import", action: "admin", resource: account };
+    case "namespace_audit":
+      return { op: "namespace.audit", action: "admin", resource: account };
     case "faults_get":
       return { op: "faults.get", action: "admin", resource: account };
     case "faults_put":
@@ -174,8 +187,6 @@ export const need = (r: Route): Need => {
       return { op: "namespace.get", action: "read", resource: { t: "namespace", namespace: r.namespace } };
     case "namespace_patch":
       return { op: "namespace.patch", action: "admin", resource: { t: "namespace", namespace: r.namespace } };
-    case "namespace_audit":
-      return { op: "namespace.audit", action: "admin", resource: { t: "namespace", namespace: r.namespace } };
     case "issue_list":
       return { op: "issue.list", action: "read", resource: { t: "namespace", namespace: r.namespace } };
     case "issue_post":

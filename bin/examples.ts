@@ -6,7 +6,7 @@ import { andThen, getOr, map, option } from "../src/core/option.ts";
 
 const base = getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787");
 const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
-const SHOWN = ["etag", "x-indexed", "link", "allow", "www-authenticate", "cache-control"];
+const SHOWN = ["etag", "link", "allow", "www-authenticate", "cache-control"];
 type Got = Readonly<{ status: number; text: string; headers: Headers }>;
 
 const call = async ({ token, method, path, body, headers, show }: Readonly<{ token: string; method: string; path: string; body: string; headers: Readonly<Record<string, string>>; show: boolean }>): Promise<Got> => {
@@ -22,12 +22,14 @@ const call = async ({ token, method, path, body, headers, show }: Readonly<{ tok
 const tokenOf = (g: Got): string => getOr(map(andThen(json(g.text), object({ token: str })), (b) => b.token), "");
 const h = (g: Got, name: string): string => getOr(option(g.headers.get(name)), "");
 
-const account = "readme";
 const run = Date.now().toString(36);
 const namespace = `/v1/namespaces/Docs-${run}`;
 const J = JSON.stringify;
 
-const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: J({ account, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 3600 }), headers: {}, show: true });
+// The account of these examples: the same Idempotency-Key finds it again on every later run.
+const account = await call({ token: magic, method: "POST", path: "/v1/accounts", body: J({ name: "readme" }), headers: { "idempotency-key": "readme" }, show: true });
+const account_id = getOr(map(andThen(json(account.text), object({ account_id: str })), (b) => b.account_id), "");
+const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: J({ account_id, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 3600 }), headers: {}, show: true });
 const t = tokenOf(minted);
 await call({ token: magic, method: "GET", path: "/v1/namespaces", body: "", headers: {}, show: true });
 await call({ token: magic, method: "POST", path: "/v1/tokens", body: J({ scope: "*", actions: ["read"], ttl_seconds: 60 }), headers: {}, show: true });

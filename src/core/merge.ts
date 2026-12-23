@@ -20,10 +20,8 @@ import type { Row } from "./types.ts";
 
 export type ListQ = Readonly<{ order: Order; dir: Dir; filter: Filter; after: Option<Cursor>; per_page: number }>;
 
-export type Counts = Readonly<Record<string, number>>;
-
-// What one shard answered: `top` (rows) or `summary` (counts, no rows).
-export type Read = Readonly<{ rows: readonly Row[]; version: number; pool_version: number; counts: Counts }>;
+// What one shard answered.
+export type Read = Readonly<{ rows: readonly Row[]; version: number; pool_version: number }>;
 
 export type ListMsg =
   | Readonly<{ t: "read"; shard: string; result: Option<Read> }> // none: the call failed or timed out
@@ -31,7 +29,6 @@ export type ListMsg =
 
 export type ListEffect =
   | Readonly<{ t: "top"; shard: string; q: ShardQ }>
-  | Readonly<{ t: "summary"; shard: string }>
   | Readonly<{ t: "fetch_pool"; version: number }>;
 
 export type Stats = Readonly<{ shards_read: number; rows_fetched: number; refills: number; refetched: number }>;
@@ -39,7 +36,6 @@ export type Stats = Readonly<{ shards_read: number; rows_fetched: number; refill
 export type Page = Readonly<{
   rows: readonly Row[];
   next: Option<Cursor>;
-  counts: Counts;
   etag: string;
   k: number;
   pool_version: number;
@@ -48,7 +44,7 @@ export type Page = Readonly<{
 
 export type ListReply = Readonly<{ t: "pending" }> | Readonly<{ t: "page"; page: Page }> | Readonly<{ t: "failed" }>;
 
-type Got = Readonly<{ rows: readonly Row[]; version: number; counts: Counts; full: boolean }>;
+type Got = Readonly<{ rows: readonly Row[]; version: number; full: boolean }>;
 
 export type Phase =
   | Readonly<{ t: "reading"; waiting: readonly string[]; newest: number }>
@@ -94,32 +90,15 @@ const fnv1a = (s: string): string =>
 export const etagOf = (pool_version: number, versions: readonly number[]): string =>
   `"${fnv1a(`${pool_version}:${versions.join(".")}`)}"`;
 
-export const sumCounts = (all: readonly Counts[]): Counts => {
-  const entries = all.flatMap((c) => Object.entries(c));
-  const states = [...new Set(entries.map(([state]) => state))];
-  return Object.fromEntries(
-    states.map((state) => [state, entries.filter(([s]) => s === state).reduce((sum, [, n]) => sum + n, 0)] as const),
-  );
-};
-
 // ---- the machine ---------------------------------------------------------------------------------
 
 const noStats: Stats = { shards_read: 0, rows_fetched: 0, refills: 0, refetched: 0 };
 
-const ask = (s: ListState, shard: string, after: Option<Cursor>): ListEffect =>
-  s.q.per_page === 0
-    ? { t: "summary", shard }
-    : {
-        t: "top",
-        shard,
-        q: {
-          order: s.q.order,
-          dir: s.q.dir,
-          filter: s.q.filter,
-          after,
-          limit: fetchSize(s.q.per_page, s.record.listable.length),
-        },
-      };
+const ask = (s: ListState, shard: string, after: Option<Cursor>): ListEffect => ({
+  t: "top",
+  shard,
+  q: { order: s.q.order, dir: s.q.dir, filter: s.q.filter, after, limit: fetchSize(s.q.per_page, s.record.listable.length) },
+});
 
 const begin = (q: ListQ, record: PoolRecord, stats: Stats): ListStep => {
   const state: ListState = {
@@ -190,7 +169,6 @@ const conclude = (s: ListState): ListStep => {
           page: {
             rows: page,
             next: more ? map(last(page), (r) => cursorOf(r, s.q.order)) : none,
-            counts: sumCounts(gots(s).map((g) => g.counts)),
             etag: etagOf(
               s.record.version,
               gots(s).map((g) => g.version),
@@ -210,8 +188,7 @@ const onRead = ({ state: s, phase: p, shard, read: r }: Readonly<{ state: ListSt
   const got: Got = {
     rows: [...before, ...r.rows],
     version: r.version,
-    counts: r.counts,
-    full: s.q.per_page > 0 && r.rows.length >= fetchSize(s.q.per_page, s.record.listable.length),
+    full: r.rows.length >= fetchSize(s.q.per_page, s.record.listable.length),
   };
   const waiting = p.waiting.filter((w) => w !== shard);
   const newest = Math.max(p.newest, r.pool_version);
@@ -253,6 +230,6 @@ export const listStep = (s: ListState, m: ListMsg): ListStep => {
   }
 };
 
-export const emptyRead: Read = { rows: [], version: 0, pool_version: 0, counts: {} };
+export const emptyRead: Read = { rows: [], version: 0, pool_version: 0 };
 export const noFilter: Filter = { state: none, label: none, assignee: none, creator: none, since: none };
 export const firstPage = (per_page: number): ListQ => ({ order: "created", dir: "desc", filter: noFilter, after: none, per_page });

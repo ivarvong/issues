@@ -17,7 +17,7 @@ import type { Comment, Live } from "../core/entity.ts";
 import type { Walk } from "../core/export.ts";
 import * as X from "../core/export.ts";
 import { noFilter } from "../core/merge.ts";
-import type { Account, Namespace } from "../core/names.ts";
+import type { AccountId, Namespace, NamespaceId } from "../core/names.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, head, map, match, none, option, some, when } from "../core/option.ts";
@@ -34,9 +34,13 @@ import { exportedComment, exportedIssue, exportedNamespace } from "./http.ts";
 type Ctx = ExecutionContext;
 
 // `soft`: no read is begun after it. `hard`: no read is waited for past it.
-type Run = Readonly<{ ctx: Ctx; account: Account; home: Place; bounds: X.Bounds; soft: number; hard: number }>;
-// Where a namespace's issues live, as its own record says. Held for the page, so a page reads it once.
-type Located = Readonly<{ namespace: Namespace; place: Place }>;
+type Run = Readonly<{ ctx: Ctx; account_id: AccountId; home: Place; bounds: X.Bounds; soft: number; hard: number }>;
+// A namespace's ID and where its issues live, as its own record says. Held for the page, so a page reads it once.
+type Located = Readonly<{ namespace: Namespace; id: NamespaceId; place: Place }>;
+const locatedOf = (namespace: Namespace, live: Live): Option<Located> => {
+  const data = live.data;
+  return data.t === "namespace" ? map(names.namespaceId(live.identity.namespace_id), (id) => ({ namespace, id, place: data.place })) : none;
+};
 type Page = Readonly<{
   items: readonly string[]; // each item as JSON text
   bytes: number; // of those texts, in UTF-8
@@ -116,7 +120,7 @@ const gotOf = (answer: Option<Readonly<{ entity: Option<Live>; touched: Touched 
     some: (reply) => match(reply.entity, { none: (): Got => ({ t: "absent", touched: reply.touched }), some: (live): Got => ({ t: "live", live, touched: reply.touched }) }),
   });
 const namespaceGot = async (run: Run, namespace: Namespace): Promise<Got> =>
-  gotOf(await entityRead(run, () => stubOf({ namespace: run.ctx.exports.NamespaceDO, place: run.home, name: names.namespaceName(run.account, namespace), bound_ms: LIMITS.rpc_entity_read_ms }).get()));
+  gotOf(await entityRead(run, () => stubOf({ namespace: run.ctx.exports.NamespaceDO, place: run.home, name: names.namespaceName(run.account_id, namespace), bound_ms: LIMITS.rpc_entity_read_ms }).get()));
 const issueStub = ({ run, place, name }: Readonly<{ run: Run; place: Place; name: string }>) => stubOf({ namespace: run.ctx.exports.IssueDO, place, name, bound_ms: LIMITS.rpc_entity_read_ms });
 
 // An index row whose entity says it does not exist. It should not happen (an entity is never deleted), so it
@@ -127,32 +131,34 @@ const skipped = (page: Page, phase: string): Page => {
 };
 
 // Where the namespace being walked lives: what the page already holds, or the namespace's own record.
-type Placed = Readonly<{ t: "unanswered" }> | Readonly<{ t: "absent"; page: Page }> | Readonly<{ t: "placed"; page: Page; place: Place }>;
+type Placed = Readonly<{ t: "unanswered" }> | Readonly<{ t: "absent"; page: Page }> | Readonly<{ t: "placed"; page: Page; at: Located }>;
 const placed = async (run: Run, page: Page, namespace: Namespace): Promise<Placed> => {
-  const known = andThen(page.located, (located) => when(located.namespace === namespace, () => located.place));
+  const known = andThen(page.located, (located) => when(located.namespace === namespace, () => located));
   const got: Got = known.t === "some" ? { t: "absent", touched: [] } : await namespaceGot(run, namespace);
+  const read = got.t === "live" ? locatedOf(namespace, got.live) : none;
   return known.t === "some"
-    ? { t: "placed", page, place: known.value }
+    ? { t: "placed", page, at: known.value }
     : got.t === "unanswered"
       ? got
-      : got.t === "live" && got.live.data.t === "namespace"
-        ? { t: "placed", page: { ...touching(page, got.touched), located: some({ namespace, place: got.live.data.place }) }, place: got.live.data.place }
-        : { t: "absent", page: touching(page, got.touched) };
+      : match(read, {
+          some: (at): Placed => ({ t: "placed", page: { ...touching(page, got.touched), located: read }, at }),
+          none: (): Placed => ({ t: "absent", page: touching(page, got.touched) }),
+        });
 };
 
 // ---- the segments: one step of the walk each ---------------------------------------------------------------
 
 // The next namespace of the account: its item, and into its issues.
 const namespacesSegment = async (run: Run, page: Page, walk: Extract<Walk, { t: "namespaces" }>): Promise<Step> => {
-  const pool = names.namespacePool(run.account);
+  const pool = names.namespacePool(run.account_id);
   const at = await shardAt({ run, place: run.home, pool, index: walk.shard });
   const shard = andThen(at, (pooled) => pooled.shard);
-  const read = shard.t === "some" ? await rowsOf({ run, place: run.home, pool, shard: shard.value, after: map(walk.after, (mark): Cursor => [mark.at, names.namespaceName(run.account, mark.namespace)]), limit: 1 }) : none;
+  const read = shard.t === "some" ? await rowsOf({ run, place: run.home, pool, shard: shard.value, after: map(walk.after, (mark): Cursor => [mark.at, mark.namespace]), limit: 1 }) : none;
   const seen = touching(page, [...getOr(map(at, (pooled) => pooled.touched), []), ...getOr(map(read, (rows) => rows.touched), [])]);
   const row = andThen(read, (rows) => head(rows.rows));
-  const mark = andThen(row, (found) => map(names.namespaceIn({ account: run.account, name: found.id }), (namespace): X.SpaceMark => ({ at: found.created_at, namespace })));
+  const mark = andThen(row, (found) => map(names.namespace(found.id), (namespace): X.SpaceMark => ({ at: found.created_at, namespace })));
   const got: Got = mark.t === "some" ? await namespaceGot(run, mark.value.namespace) : { t: "unanswered" };
-  // A row that names no namespace of this account cannot be passed over (there is no telling what it is), so
+  // A row whose id is no namespace's name cannot be passed over (there is no telling what it is), so
   // the page ends there, and says why.
   (row.t === "some" && mark.t === "none" ? ["namespaces"] : []).forEach((phase) => line("export.unreadable", { phase, outcome: "unreadable" }));
   return at.t === "none" || (shard.t === "some" && read.t === "none") || (row.t === "some" && (mark.t === "none" || got.t === "unanswered"))
@@ -164,7 +170,7 @@ const namespacesSegment = async (run: Run, page: Page, walk: Extract<Walk, { t: 
         : got.t === "live" && got.live.data.t === "namespace"
           ? match(give({ run, page: touching(seen, got.touched), kind: "namespaces", item: exportedNamespace(got.live) }), {
               none: () => ending(seen, "full"),
-              some: (given) => going({ ...given, walk: X.intoNamespace({ shard: walk.shard, mark: mark.value }), located: some({ namespace: mark.value.namespace, place: got.live.data.t === "namespace" ? got.live.data.place : run.home }) }),
+              some: (given) => going({ ...given, walk: X.intoNamespace({ shard: walk.shard, mark: mark.value }), located: locatedOf(mark.value.namespace, got.live) }),
             })
           : going({ ...skipped(touching(seen, got.t === "absent" ? got.touched : []), "namespaces"), walk: { t: "namespaces", shard: walk.shard, after: some(mark.value) } });
 };
@@ -179,7 +185,7 @@ const commentsSegment = async (run: Run, page: Page, walk: Extract<Walk, { t: "c
   const key = X.keyAt(walk.issue);
   const answer =
     where.t === "placed" && key.t === "some"
-      ? await entityRead(run, () => issueStub({ run, place: where.place, name: names.issueName(run.account, walk.space.namespace, key.value) }).listComments({ after: walk.after, limit: Math.min(100, room) }))
+      ? await entityRead(run, () => issueStub({ run, place: where.at.place, name: names.issueName(where.at.id, key.value) }).listComments({ after: walk.after, limit: Math.min(100, room) }))
       : none;
   const past = X.pastIssue({ space: walk.space, shard: walk.shard, issue: walk.issue });
   return room <= 0
@@ -226,7 +232,7 @@ const issuesGiven = async ({ run, page, walk, fetched, exhausted }: Readonly<{ r
         const mark: X.IssueMark = { at: row.created_at, key: row.display_id };
         const after = X.pastIssue({ space: walk.space, shard: walk.shard, issue: mark });
         const rest = (from: Page): Promise<Step> => issuesGiven({ run, page: from, walk, fetched: fetched.slice(1), exhausted });
-        const given = got.t === "live" && got.live.data.t === "issue" ? give({ run, page: touching(page, got.touched), kind: "issues", item: exportedIssue(got.live) }) : none;
+        const given = got.t === "live" && got.live.data.t === "issue" ? give({ run, page: touching(page, got.touched), kind: "issues", item: exportedIssue({ live: got.live, namespace: walk.space.namespace }) }) : none;
         const commented = got.t === "live" && got.live.data.t === "issue" && got.live.data.comment_count > 0;
         // Its comments, from the first: the walk is inside the issue until they are all given.
         const within = given.t === "some" && commented ? some(await commentsSegment(run, given.value, X.intoComments({ walk, issue: mark, after: 0 }))) : none;
@@ -247,23 +253,25 @@ const issuesGiven = async ({ run, page, walk, fetched, exhausted }: Readonly<{ r
 const issuesSegment = async (run: Run, page: Page, walk: Extract<Walk, { t: "issues" }>): Promise<Step> => {
   const namespace = walk.space.namespace;
   const where = await placed(run, page, namespace);
-  const pool = names.issuePool(run.account, namespace);
-  const at = where.t === "placed" ? await shardAt({ run, place: where.place, pool, index: walk.shard }) : none;
+  const at = where.t === "placed" ? await shardAt({ run, place: where.at.place, pool: names.issuePool(where.at.id), index: walk.shard }) : none;
   const shard = andThen(at, (pooled) => pooled.shard);
   const limit = Math.max(1, Math.min(LIMITS.export_batch, run.bounds.items - page.items.length));
-  const after = andThen(walk.after, (mark) => map(X.keyAt(mark), (key): Cursor => [mark.at, names.issueName(run.account, namespace, key)]));
-  const read = where.t === "placed" && shard.t === "some" ? await rowsOf({ run, place: where.place, pool, shard: shard.value, after, limit }) : none;
+  const after = andThen(walk.after, (mark) => map(X.keyAt(mark), (key): Cursor => [mark.at, key]));
+  const read = where.t === "placed" && shard.t === "some" ? await rowsOf({ run, place: where.at.place, pool: names.issuePool(where.at.id), shard: shard.value, after, limit }) : none;
   const fetched: readonly Fetched[] =
     where.t === "placed" && read.t === "some"
       ? await Promise.all(
           read.value.rows.map(async (row): Promise<Fetched> => ({
             row,
-            got: names.keyIn({ account: run.account, namespace, name: row.id }).t === "some" ? gotOf(await entityRead(run, () => issueStub({ run, place: where.place, name: row.id }).get())) : { t: "unanswered" },
+            got: await match(names.key(row.id), {
+              some: async (key): Promise<Got> => gotOf(await entityRead(run, () => issueStub({ run, place: where.at.place, name: names.issueName(where.at.id, key) }).get())),
+              none: (): Promise<Got> => Promise.resolve({ t: "unanswered" }),
+            }),
           })),
         )
       : [];
   const seen = (from: Page): Page => touching(from, [...getOr(map(at, (pooled) => pooled.touched), []), ...getOr(map(read, (rows) => rows.touched), [])]);
-  (fetched.some(({ row }) => names.keyIn({ account: run.account, namespace, name: row.id }).t === "none") ? ["issues"] : []).forEach((phase) => line("export.unreadable", { phase, outcome: "unreadable" }));
+  (fetched.some(({ row }) => names.key(row.id).t === "none") ? ["issues"] : []).forEach((phase) => line("export.unreadable", { phase, outcome: "unreadable" }));
   return where.t === "unanswered"
     ? ending(page, "unanswered")
     : where.t === "absent"
@@ -300,9 +308,9 @@ const advance = async (run: Run, page: Page): Promise<Exported> => {
   });
 };
 
-export type Asked = Readonly<{ ctx: Ctx; account: Account; home: Place; walk: Walk; per_page: number; now: number }>;
-export const exportPage = ({ ctx, account, home, walk, per_page, now }: Asked): Promise<Exported> =>
+export type Asked = Readonly<{ ctx: Ctx; account_id: AccountId; home: Place; walk: Walk; per_page: number; now: number }>;
+export const exportPage = ({ ctx, account_id, home, walk, per_page, now }: Asked): Promise<Exported> =>
   advance(
-    { ctx, account, home, bounds: { items: per_page, bytes: LIMITS.export_page_bytes }, soft: now + LIMITS.export_page_ms, hard: now + LIMITS.export_ms },
+    { ctx, account_id, home, bounds: { items: per_page, bytes: LIMITS.export_page_bytes }, soft: now + LIMITS.export_page_ms, hard: now + LIMITS.export_ms },
     { items: [], bytes: 0, walk, touched: [], namespaces: 0, issues: 0, comments: 0, skipped: 0, segments: 0, located: none },
   );

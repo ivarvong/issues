@@ -1,7 +1,7 @@
 // One production request, drawn as a waterfall from its Workers Observability trace.
 //
-//   node bin/trace.ts <trace-id>...                      render each trace to evidence/img/<op>-<status>-<trace8>.png
-//   node bin/trace.ts --op issue.create [--namespace <namespace>]      render the latest request with that op (and namespace)
+//   node --env-file=.env bin/trace.ts <trace-id>...                      render each trace to evidence/img/<op>-<status>-<trace8>.png
+//   node --env-file=.env bin/trace.ts --op issue.create [--namespace <namespace>]      render the latest request with that op (and namespace)
 //   options: --name <file-stem>  --theme pro-dark|pro-slate  --minutes <look-back, default 360>  --dump
 //
 // Every mark comes from a span or log line of the trace: nothing is drawn that the trace does not contain.
@@ -16,7 +16,9 @@ import type { Decoder } from "../src/core/decode.ts";
 import { array, json, num, object, record, str } from "../src/core/decode.ts";
 import type { Option } from "../src/core/option.ts";
 import { andThen, find, getOr, head, last, lookup, map, match, none, option, orElse, some, somes } from "../src/core/option.ts";
+import { deployment } from "../ops/deployment.ts";
 
+const WORKER = deployment(process.env).worker;
 registerFonts(interRegular, interSemibold);
 
 // ---- arguments -----------------------------------------------------------------------------------------
@@ -102,19 +104,19 @@ const logOf = (e: unknown): Option<Log> =>
     ? some({ span: text(e, "$metadata.spanId"), method: text(e, "source.method"), outcome: text(e, "source.outcome"), at: getOr(number(e, "timestamp"), 0) })
     : none;
 
-type Actor = "gateway" | "IssueDO" | "NamespaceDO" | "IndexShard" | "AccountConfigDO" | "ListEntry" | "ConfigEntry" | "stream" | "other";
+type Actor = "gateway" | "IssueDO" | "NamespaceDO" | "IndexShard" | "AccountDO" | "ListEntry" | "ConfigEntry" | "stream" | "other";
 const COLOR: Readonly<Record<Actor, string>> = {
   gateway: "#F6821F",
   IssueDO: "#58A6FF",
   NamespaceDO: "#A5D6FF",
   IndexShard: "#39D353",
-  AccountConfigDO: "#BC8CFF",
+  AccountDO: "#BC8CFF",
   ListEntry: "#D2A8FF",
   ConfigEntry: "#F778BA",
   stream: "#E3B341",
   other: "#7D8590",
 };
-const ACTORS: readonly Actor[] = ["gateway", "IssueDO", "NamespaceDO", "IndexShard", "AccountConfigDO", "ListEntry", "ConfigEntry", "stream"];
+const ACTORS: readonly Actor[] = ["gateway", "IssueDO", "NamespaceDO", "IndexShard", "AccountDO", "ListEntry", "ConfigEntry", "stream"];
 const actorOf = (s: string): Actor => getOr(find(ACTORS, (a) => a === s), "other");
 const HOSTS: Readonly<Record<string, Actor>> = { "config.internal": "ConfigEntry", "list.internal": "ListEntry" };
 const hostOf = (url: string): string => getOr(andThen(option(/^https:\/\/([^/]+)/.exec(url)), (m) => option(m[1])), "");
@@ -305,7 +307,7 @@ const render = (primary: string): boolean => {
 
 // ---- main ----------------------------------------------------------------------------------------------
 const latest = (op: string): readonly string[] => {
-  const base = [eq("$metadata.service", "issues"), eq("$metadata.type", "span"), eq("op", op)];
+  const base = [eq("$metadata.service", WORKER), eq("$metadata.type", "span"), eq("op", op)];
   const hits = query([...base, ...match(flag("namespace"), { some: (namespace) => [eq("namespace", namespace)], none: () => [] })]);
   const newest = last(hits.toSorted((a, b) => getOr(number(a, "$metadata.startTime"), 0) - getOr(number(b, "$metadata.startTime"), 0)));
   return match(newest, { some: (e) => [text(e, "$metadata.traceId")], none: () => [] });

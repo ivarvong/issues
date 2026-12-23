@@ -4,10 +4,9 @@ import { DurableObject } from "cloudflare:workers";
 import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
 import { array, int, jsonOf, maybe, num, object, str } from "../core/decode.ts";
-import type { Counts } from "../core/merge.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, map, match, none, nullable, some } from "../core/option.ts";
+import { andThen, getOr, map, match, none, nullable, option, some } from "../core/option.ts";
 import { LIMITS } from "../core/pool.ts";
 import type { ShardQ } from "../core/query.ts";
 import * as S from "../core/shard.ts";
@@ -60,12 +59,11 @@ const estimateOf = object({ n: maybe(num) });
 // `load` and `rows` are the shard describing itself: database bytes, write rate, estimated rows. The entity
 // forwards them in its event, so nothing else has to report them.
 export type PutReply = Readonly<{ outcome: Outcome; pool_version: number; load: Load; rows: number; touched: Touched }>;
-export type TopReply = Readonly<{ outcome: Outcome; rows: readonly Row[]; version: number; pool_version: number; counts: Counts; touched: Touched }>;
+export type TopReply = Readonly<{ outcome: Outcome; rows: readonly Row[]; version: number; pool_version: number; touched: Touched }>;
 export type SummaryReply = Readonly<{
   outcome: Outcome;
   version: number;
   pool_version: number;
-  counts: Counts;
   rows: number;
   writes_per_s: number;
   writable: boolean;
@@ -103,7 +101,7 @@ export class IndexShard extends DurableObject {
   private readonly sql: Sql = stored(this.ctx.storage).sql;
   // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).
   private served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R }>): Promise<R> {
-    return invoked({ ctx: this.ctx, object: "IndexShard", method, work, outcome: (reply) => reply.outcome, identity: () => ({}), carry: carried });
+    return invoked({ ctx: this.ctx, object: "IndexShard", method, work, outcome: (reply) => reply.outcome, identity: () => ({ pool: getOr(map(names.parseShard(getOr(option(this.ctx.id.name), "")), (ref) => ref.pool), "") }), carry: carried });
   }
 
   // Whether the schema exists: asked of SQLite once per wake (sql.ts `Tables`), and known from then on, since
@@ -155,10 +153,6 @@ export class IndexShard extends DurableObject {
     return rows;
   }
 
-  private counts(): Counts {
-    return { total: this.rows() };
-  }
-
   private apply(name: string, shard: S.Shard, effects: readonly S.ShardEffect[]): void {
     const sql = this.sql;
     const writes = effects.filter((e) => e.t !== "ask_grow" && e.t !== "ask_seal");
@@ -201,24 +195,15 @@ export class IndexShard extends DurableObject {
     effects.forEach((e) => (e.t === "ask_grow" || e.t === "ask_seal" ? background({ ctx: this.ctx, work: this.ask(name, e) }) : none));
   }
 
+  // The pool's own object is named by the pool, which a shard reads off its own name.
   private async ask(name: string, e: Extract<S.ShardEffect, { t: "ask_grow" | "ask_seal" }>): Promise<void> {
-    const ref = names.parseShard(name);
-    const account = match(ref, { some: (r) => names.poolAccount(r.pool), none: () => none });
-    await (ref.t === "some" && account.t === "some"
-      ? call(
-          "config.ask",
-          () => e.t === "ask_grow"
-            ? stubOf({ namespace: this.ctx.exports.AccountConfigDO, place: placeOf(this.ctx.id), name: names.accountName(account.value), bound_ms: LIMITS.rpc_pool_ms }).grow({
-                pool: ref.value.pool,
-                seen_version: e.seen_version,
-              })
-            : stubOf({ namespace: this.ctx.exports.AccountConfigDO, place: placeOf(this.ctx.id), name: names.accountName(account.value), bound_ms: LIMITS.rpc_pool_ms }).seal({
-                pool: ref.value.pool,
-                shard: name,
-              }),
-          LIMITS.rpc_pool_ms,
-        )
-      : Promise.resolve(none));
+    await match(names.parseShard(name), {
+      none: () => Promise.resolve<unknown>(none),
+      some: ({ pool }) => {
+        const stub = () => stubOf({ namespace: this.ctx.exports.PoolDO, place: placeOf(this.ctx.id), name: pool, bound_ms: LIMITS.rpc_pool_ms });
+        return call("config.ask", () => (e.t === "ask_grow" ? stub().grow({ seen_version: e.seen_version }) : stub().seal({ shard: name })), LIMITS.rpc_pool_ms);
+      },
+    });
   }
 
   private touched(name: string): Touched {
@@ -266,7 +251,7 @@ export class IndexShard extends DurableObject {
     const s = this.current(i.shard);
     const query = topQuery(i.q);
     const rows = this.exists() ? all({ sql: this.sql, decoder: rowOf, query: query.text, bindings: query.bindings }) : [];
-    return { outcome: "ok", rows, version: s.meta.version, pool_version: s.meta.pool_version, counts: {}, touched: this.touched(i.shard) };
+    return { outcome: "ok", rows, version: s.meta.version, pool_version: s.meta.pool_version, touched: this.touched(i.shard) };
   }
 
   summary(i: Readonly<{ shard: string }>): Promise<SummaryReply> {
@@ -278,7 +263,6 @@ export class IndexShard extends DurableObject {
       outcome: "ok",
       version: s.meta.version,
       pool_version: s.meta.pool_version,
-      counts: this.counts(),
       rows: this.rows(),
       writes_per_s: S.writesPerSecond(s.rate, Date.now(), limitsOf(this.env)),
       writable: s.meta.writable,

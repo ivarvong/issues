@@ -83,7 +83,8 @@ const eventOf = (cls: string, l: E.Live, said: Option<ShardSaid>): EventRow => {
   return {
     ts: new Date().toISOString(),
     kind: cls,
-    account: l.identity.account,
+    account_id: l.identity.account_id,
+    namespace_id: l.identity.namespace_id,
     namespace: l.identity.namespace,
     key: r.id,
     display_key: r.display_id,
@@ -133,7 +134,11 @@ type Watch = { readonly since: number; readonly op: Option<string>; readonly tou
 const opOf = (m: E.Msg): Option<string> => {
   switch (m.t) {
     case "create":
+    case "import":
       return some(m.identity.create_token);
+    case "import_comments":
+    case "import_finish":
+      return some(m.token);
     case "patch":
     case "comment_add":
     case "comment_remove":
@@ -191,10 +196,11 @@ export abstract class EntityDO extends DurableObject {
   protected served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R | Promise<R> }>): Promise<R> {
     return invoked({ ctx: this.ctx, object: this.kind().object, method, work, outcome: (reply) => reply.outcome, identity: () => this.whose(), carry: carried });
   }
-  // Whose work an invocation was: the account and namespace the gateway's own event names, once the entity exists.
+  // Whose work an invocation was, once the entity exists. An object's name is made of IDs, so its event also
+  // says what the namespace is called; the account's name is on the gateway's event, beside the same ID.
   private whose(): Attrs {
     const entity = getOr(map(this.state, (state) => state.entity), E.absent);
-    return entity.t === "live" ? { account: entity.identity.account, namespace: entity.identity.namespace } : {};
+    return entity.t === "live" ? { account_id: entity.identity.account_id, namespace_id: entity.identity.namespace_id, namespace: entity.identity.namespace } : {};
   }
 
   private current(): E.State {
@@ -349,10 +355,8 @@ export abstract class EntityDO extends DurableObject {
   private async callShard(e: Extract<E.Effect, { t: "call_shard" }>): Promise<void> {
     this.sent += 1;
     const seq = this.sent;
-    // The row is filed under this object's own name, so the shard's row leads straight back here.
-    const row = { ...e.row, id: getOr(option(this.ctx.id.name), e.row.id) };
     // The stub is made for this one send. A put that is sent again (the retry alarm) comes back through here and gets its own.
-    const answer = await call("shard.put", () => stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: e.shard, bound_ms: LIMITS.rpc_shard_write_ms }).put({ shard: e.shard, row }), LIMITS.rpc_shard_write_ms);
+    const answer = await call("shard.put", () => stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: e.shard, bound_ms: LIMITS.rpc_shard_write_ms }).put({ shard: e.shard, row: e.row }), LIMITS.rpc_shard_write_ms);
     const result: E.ShardResult = match(answer, { some: (a) => a.outcome, none: () => "error" });
     [...this.watches].filter((w) => seq > w.since).forEach((w) => {
       // What the put cost, as the shard said on its own entry (nothing said, or no answer: one call).

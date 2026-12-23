@@ -28,11 +28,6 @@ export const RATE: Readonly<Record<Allowance, Simple>> = {
   tight: { limit: 5, period: 60 },
 };
 
-// The namespace ids of the three bindings: unique in the Cloudflare account. Bindings with the same id share
-// counts, across Workers too (developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/). Ids in use
-// elsewhere in the account on 2026-12-09: 1001, 7101, 7103, 7301, 7302, 991111.
-export const NAMESPACE: Readonly<Record<Allowance, string>> = { read: "4201", write: "4202", tight: "4203" };
-
 // How long a request waits for the binding. It answers from a count held in the location, normally in well
 // under a millisecond; past this the request goes on unchecked.
 export const CHECK_MS = 50;
@@ -47,14 +42,14 @@ export const PROBE = "internal-ratelimit-";
 // exempt, unless it is named in the tight list, which is how the production check holds one to 5 a minute, or
 // is a probe (internal-ratelimit-*), which is held to the read and write allowances a customer has.
 export type Counted = Readonly<{ t: "counted"; allowance: Allowance }> | Readonly<{ t: "exempt" }>;
-export const countedAs = ({ account, method, tight, internal }: Readonly<{ account: string; method: string; tight: readonly string[]; internal: boolean }>): Counted =>
-  tight.includes(account)
+export const countedAs = ({ account_id, method, tight, internal }: Readonly<{ account_id: string; method: string; tight: readonly string[]; internal: boolean }>): Counted =>
+  tight.includes(account_id)
     ? { t: "counted", allowance: "tight" }
-    : internal && !account.startsWith(PROBE)
+    : internal && !account_id.startsWith(PROBE)
       ? { t: "exempt" }
       : { t: "counted", allowance: method === "GET" || method === "HEAD" ? "read" : "write" };
 
-// The names in a RATE_LIMIT_TIGHT_ACCOUNTS value: comma-separated, at most MAX_TIGHT of them.
+// The account IDs in a RATE_LIMIT_TIGHT_ACCOUNTS value: comma-separated, at most MAX_TIGHT of them.
 export const tightList = (value: string): readonly string[] =>
   value
     .split(",")

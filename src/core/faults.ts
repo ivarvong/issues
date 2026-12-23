@@ -16,7 +16,7 @@ import type { Context, Invalid } from "./flags.ts";
 import { exactIssue, exactNamespace, inRollout } from "./flags.ts";
 import * as names from "./names.ts";
 import type { Option } from "./option.ts";
-import { andThen, getOr, head, lookup, map, none, option, some, somes } from "./option.ts";
+import { andThen, getOr, head, isSome, lookup, map, none, option, some, somes } from "./option.ts";
 import type { Result } from "./types.ts";
 import { err, ok } from "./types.ts";
 import { MAX_ATTEMPTS } from "../rpc/policy.ts";
@@ -43,8 +43,6 @@ export const FAULT_LIMITS = {
 // Why a rule exists. Enumerated: a rule carries no free text.
 export const NOTE_CODES = ["chaos_experiment", "game_day", "incident_reproduction", "verification"] as const;
 export type NoteCode = (typeof NOTE_CODES)[number];
-export const INTERNAL = "internal-";
-export const internal = (account: string): boolean => account.startsWith(INTERNAL);
 
 // ---- a rule ------------------------------------------------------------------------------------------------
 const SIDES = ["client", "server"] as const;
@@ -54,7 +52,7 @@ export type Side = (typeof SIDES)[number];
 // `object` is given. `message_kind` is a library message's kind, or a config read's kind (`namespace`,
 // `revocations`, ...). `attempt`: 1 is the first send; a hedge or a retry is 2, and a retry after a hedge 3.
 export type Where = Readonly<{ side: Side; site: Option<Site>; object: Option<string>; message_kind: Option<string>; attempt: Option<number> }>;
-// Whose requests. An empty list narrows nothing; `accounts` empty is every account, and with every list empty
+// Whose requests. `accounts` holds account IDs. An empty list narrows nothing; `accounts` empty is every account, and with every list empty
 // the rule also applies to calls made for no request at all (the ruleset's own cached route). `percentage` of
 // the units aimed at are drawn, the same ones for as long as the rule stands (the unit is the most specific
 // name the request has: account, account/namespace or account/namespace/key). `per_attempt`: drawn again,
@@ -136,10 +134,10 @@ const issueOf = (context: Context): Option<string> => andThen(context.namespace,
 // none: a call made for no request. Only a rule that names nobody is aimed at it.
 const aimed = ({ target, context }: Readonly<{ target: Target; context: Option<Context> }>): boolean =>
   context.t === "some"
-    ? within({ allowed: target.accounts, name: some(context.value.account) }) && within({ allowed: target.namespaces, name: context.value.namespace }) && within({ allowed: target.issues, name: issueOf(context.value) })
+    ? within({ allowed: target.accounts, name: some(context.value.account_id) }) && within({ allowed: target.namespaces, name: context.value.namespace }) && within({ allowed: target.issues, name: issueOf(context.value) })
     : target.accounts.length + target.namespaces.length + target.issues.length === 0;
 const unitOf = (context: Option<Context>): string =>
-  getOr(map(context, (held) => [held.account, ...somes([held.namespace]), ...somes([andThen(held.namespace, () => held.issue_key)])].join("/")), "system");
+  getOr(map(context, (held) => [held.account_id, ...somes([held.namespace]), ...somes([andThen(held.namespace, () => held.issue_key)])].join("/")), "system");
 // The same bucket as a flag's percentage (core/flags.ts `inRollout`), keyed by the rule: a unit is in or out
 // for as long as the rule stands, so a call that is sent again meets the same decision.
 const drawn = ({ rule, context }: Readonly<{ rule: FaultRule; context: Option<Context> }>): boolean =>
@@ -194,7 +192,7 @@ const unknownField = (raw: unknown): Option<string> =>
   );
 
 const library = (where: Where): boolean => where.object.t === "some" || getOr(map(where.site, (site) => LIBRARY_SITES.includes(site)), false);
-const exactAccount = (name: string): boolean => getOr(map(names.account(name), (folded) => folded === name), false);
+const exactAccount = (account_id: string): boolean => isSome(names.accountId(account_id));
 const percentageOk = (percentage: number): boolean => percentage >= 0 && percentage <= 100 && Math.abs(percentage * 100 - Math.round(percentage * 100)) < 1e-6;
 const listOk = ({ list, good }: Readonly<{ list: readonly string[]; good: (name: string) => boolean }>): boolean => list.length <= FAULT_LIMITS.names && list.every(good) && new Set(list).size === list.length;
 // What is wrong with a rule that decoded. Empty: it may be written.
@@ -212,11 +210,11 @@ const problemsOf = ({ rule, now }: Readonly<{ rule: FaultRule; now: number }>): 
     { wrong: !library(where) && (fault.t === "unsupported" || fault.t === "reply_lost"), say: "`unsupported` and `reply_lost` are for calls to a library-based object" },
     { wrong: getOr(map(where.message_kind, (kind) => !KIND.test(kind)), false), say: "`where.message_kind` is 1 to 32 characters from a-z _ ." },
     { wrong: getOr(map(where.attempt, (attempt) => attempt < 1 || attempt > MAX_ATTEMPTS), false), say: `\`where.attempt\` is from 1 to ${MAX_ATTEMPTS}` },
-    { wrong: !listOk({ list: target.accounts, good: exactAccount }), say: `\`target.accounts\` is at most ${FAULT_LIMITS.names} distinct account names in lower case` },
+    { wrong: !listOk({ list: target.accounts, good: exactAccount }), say: `\`target.accounts\` is at most ${FAULT_LIMITS.names} distinct account IDs` },
     { wrong: !listOk({ list: target.namespaces, good: exactNamespace }), say: `\`target.namespaces\` is at most ${FAULT_LIMITS.names} distinct namespace names in lower case` },
     { wrong: !listOk({ list: target.issues, good: exactIssue }), say: `\`target.issues\` is at most ${FAULT_LIMITS.names} distinct "{namespace}/{key}" in lower case` },
     { wrong: !percentageOk(target.percentage), say: "`target.percentage` is a number from 0 to 100 with at most two decimals" },
-    { wrong: !rule.widened && (target.accounts.length === 0 || !target.accounts.every(internal)), say: `every account in \`target.accounts\` starts with \`${INTERNAL}\`, and at least one is named, unless the rule says \`widened: true\`` },
+    { wrong: !rule.widened && (target.accounts.length === 0 || !target.accounts.every(names.internal)), say: `every account in \`target.accounts\` starts with \`${names.INTERNAL}\`, and at least one is named, unless the rule says \`widened: true\`` },
     { wrong: expires.t === "none", say: "`expires_at` is an ISO 8601 time with a zone, such as 2026-12-06T14:30:00Z" },
     { wrong: getOr(map(expires, (at) => at <= now), false), say: "`expires_at` is in the future" },
     { wrong: getOr(map(expires, (at) => at > now + FAULT_LIMITS.horizon_ms), false), say: `\`expires_at\` is at most ${FAULT_LIMITS.horizon_ms / 60_000} minutes ahead` },

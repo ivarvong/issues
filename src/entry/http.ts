@@ -9,11 +9,13 @@ export const iso = (ms: number): string => new Date(ms).toISOString();
 
 type Json = Readonly<Record<string, unknown>>;
 
-export const issueJson = (l: Live): Json =>
+// `namespace`: what the request called the issue's namespace. The issue holds only its namespace's ID and, as a
+// label, the name from the day it was created, which is not an answer.
+export const issueJson = ({ live: l, namespace }: Readonly<{ live: Live; namespace: string }>): Json =>
   l.data.t === "issue"
     ? {
         key: l.identity.display,
-        namespace: l.identity.namespace,
+        namespace,
         title: l.data.title,
         body: l.data.body,
         state: l.data.state,
@@ -74,14 +76,15 @@ export const commentJson = (c: Comment): Json => ({
 // One item of an account export (README "Export"): the thing in its public shape, and which kind of thing it
 // is. A comment also says which issue it is on, as the issue's own item names it.
 export const exportedNamespace = (l: Live): Json => ({ kind: "namespace", ...namespaceJson(l) });
-export const exportedIssue = (l: Live): Json => ({ kind: "issue", ...issueJson(l) });
+export const exportedIssue = (shown: Readonly<{ live: Live; namespace: string }>): Json => ({ kind: "issue", ...issueJson(shown) });
 export const exportedComment = ({ namespace, key, comment }: Readonly<{ namespace: string; key: string; comment: Comment }>): Json => ({ kind: "comment", namespace, key, ...commentJson(comment) });
 
-// GET /v1/tokens/self: the presented token's own claims, never the token. `parent` is the token that minted it,
+// GET /v1/tokens/self: the presented token's own claims, never the token, and what its account is called. `parent` is the token that minted it,
 // `ancestors` its whole line, oldest first (none for a token an operator minted). A place not set is null.
-export const tokenSelfJson = (c: Claims): Json => ({
+export const tokenSelfJson = ({ claims: c, account }: Readonly<{ claims: Claims; account: string }>): Json => ({
   token_id: c.token_id,
-  account: c.account,
+  account_id: c.account_id,
+  account_name: nullable(account === "" ? none : some(account)),
   scope: c.scope,
   actions: c.actions,
   issued_at: iso(c.issued_at),

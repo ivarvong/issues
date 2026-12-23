@@ -4,7 +4,7 @@ import * as M from "../../src/core/merge.ts";
 import * as names from "../../src/core/names.ts";
 import * as E from "../../src/core/entity.ts";
 import * as S from "../../src/core/shard.ts";
-import { getOr, head, map, none, some } from "../../src/core/option.ts";
+import { andThen, getOr, head, map, none, some } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
 import { LIMITS, defaultRecord } from "../../src/core/pool.ts";
 import type { Limits } from "../../src/core/pool.ts";
@@ -19,10 +19,26 @@ test("names: validate first, then fold; reserved and non-ASCII characters are re
   expect(names.key("FIX-LOGIN")).toEqual(names.key("fix-login"));
   expect(["a/b", "a#1", "a:b", "ａ", "é", "", "x".repeat(129)].map(names.key)).toEqual(Array(7).fill(none));
   expect(names.namespace("x".repeat(65))).toEqual(none);
-  expect(names.parseShard("idx:acme/main#12")).toEqual(some({ pool: "idx:acme/main", n: 12 }));
 });
 
-const claims: T.Claims = { token_id: "t", ancestors: [], account: "acme", jurisdiction: "", location_hint: "", scope: "main", actions: ["read", "write", "mint"], issued_at: 100, root_issued_at: 100, expires_at: 1_000_000 };
+const ACCOUNT_ID = "acct_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NAMESPACE_ID = "ns_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+test("IDs: 128 bits in base32, told apart by their prefix; a reserved account is the only other account ID", () => {
+  const [zeros, ones] = [new Uint8Array(names.ID_BYTES), new Uint8Array(names.ID_BYTES).fill(255)];
+  expect([names.accountIdFrom(zeros), names.namespaceIdFrom(ones)]).toEqual([some(ACCOUNT_ID), some("ns_7777777777777777777777777y".replace("y", "4"))]);
+  expect([names.accountId(NAMESPACE_ID), names.namespaceId(ACCOUNT_ID), names.accountId("acme"), names.accountId("internal-"), names.accountId("internal-a/b"), names.accountId(ACCOUNT_ID.toUpperCase())]).toEqual(Array(6).fill(none));
+  expect([names.accountId("internal-canary"), names.internal("internal-canary"), names.internal(ACCOUNT_ID)]).toEqual([some("internal-canary"), true, false]);
+});
+
+test("object names: built from IDs, with no class, version or namespace name in them, and a shard's name gives its pool back", () => {
+  const made = andThen(names.accountId(ACCOUNT_ID), (a) => andThen(names.namespaceId(NAMESPACE_ID), (id) => andThen(names.namespace("Main"), (n) => map(names.key("Fix-Login"), (k) => [
+    names.accountName(a), names.namespaceName(a, n), names.issueName(id, k), names.shardName(names.issuePool(id), 0), names.shardName(names.namespacePool(a), 12),
+  ]))));
+  expect(made).toEqual(some([ACCOUNT_ID, `${ACCOUNT_ID}/main`, `${NAMESPACE_ID}/fix-login`, `${NAMESPACE_ID}/0`, `${ACCOUNT_ID}/12`]));
+  expect([`${NAMESPACE_ID}/0`, `${ACCOUNT_ID}/12`, `${NAMESPACE_ID}/01`, NAMESPACE_ID, "a/b/0"].map(names.parseShard)).toEqual([some({ pool: NAMESPACE_ID, n: 0 }), some({ pool: ACCOUNT_ID, n: 12 }), none, none, none]);
+});
+
+const claims: T.Claims = { token_id: "t", ancestors: [], account_id: ACCOUNT_ID, jurisdiction: "", location_hint: "", scope: "main", actions: ["read", "write", "mint"], issued_at: 100, root_issued_at: 100, expires_at: 1_000_000 };
 
 test("tokens: scope levels and actions", () => {
   expect(T.allows(claims, "read", "main")).toBe(true);
@@ -56,11 +72,11 @@ test("tokens: two roots issued in the same millisecond are kept or ended togethe
 test("tokens: a revocation by time is judged on the root's issue time, so a rotation keeps the replacement and ends the old family", () => {
   const ask = { scope: "*", actions: ["read", "admin", "mint"] as const, ttl_seconds: 600, jurisdiction: none, location_hint: none };
   const rootAt = (now: number, token_id: string): T.Claims => {
-    const made = T.mint({ t: "magic" }, { ...ask, account: some("acme") }, { now, token_id });
+    const made = T.mint({ t: "magic" }, { ...ask, account_id: some(ACCOUNT_ID) }, { now, token_id });
     return made.t === "ok" ? made.value : claims;
   };
   const childAt = (parent: T.Claims, now: number): T.Claims => {
-    const made = T.mint({ t: "token", claims: parent }, { ...ask, account: none, ttl_seconds: 60 }, { now, token_id: `${parent.token_id}-child-${now}` });
+    const made = T.mint({ t: "token", claims: parent }, { ...ask, account_id: none, ttl_seconds: 60 }, { now, token_id: `${parent.token_id}-child-${now}` });
     return made.t === "ok" ? made.value : claims;
   };
   // Two roots one millisecond apart in the same second. The operator revokes before the replacement's issue time.
@@ -80,29 +96,29 @@ test("tokens: a revocation by time is judged on the root's issue time, so a rota
 test("tokens: parse round-trips and rejects malformed input", () => {
   const token = `${T.signingInput("k1", claims)}.mac`;
   expect(T.parse(token)).toMatchObject({ t: "some", value: { kid: "k1", mac: "mac", claims } });
-  expect([token.replace("iss_v5", "iss_v4"), "a.b.c", `iss_v5.k1.${btoa("{}")}.m`, ""].map(T.parse)).toEqual(Array(4).fill(none));
+  expect([token.replace("iss_v6", "iss_v5"), "a.b.c", `iss_v6.k1.${btoa("{}")}.m`, ""].map(T.parse)).toEqual(Array(4).fill(none));
 });
 
 test("tokens: a token cannot mint wider scope, more actions, a later expiry or another account", () => {
   const minter: T.Minter = { t: "token", claims };
   const env = { now: 200, token_id: "new" };
   const ask = (over: Partial<T.MintRequest>): string =>
-    T.mint(minter, { account: none, scope: "main/k1", actions: ["read"], ttl_seconds: 100, jurisdiction: none, location_hint: none, ...over }, env).t;
+    T.mint(minter, { account_id: none, scope: "main/k1", actions: ["read"], ttl_seconds: 100, jurisdiction: none, location_hint: none, ...over }, env).t;
   expect(ask({})).toBe("ok");
   expect(ask({ scope: "main" })).toBe("ok");
-  expect([ask({ scope: "*" }), ask({ scope: "other" }), ask({ actions: ["admin"] }), ask({ ttl_seconds: 1001 }), ask({ account: some("evil") })]).toEqual(
+  expect([ask({ scope: "*" }), ask({ scope: "other" }), ask({ actions: ["admin"] }), ask({ ttl_seconds: 1001 }), ask({ account_id: some("internal-evil") })]).toEqual(
     Array(5).fill("err"),
   );
-  expect(T.mint({ t: "token", claims: { ...claims, actions: ["read"] } }, { account: none, scope: "main", actions: ["read"], ttl_seconds: 1, jurisdiction: none, location_hint: none }, env).t).toBe("err");
-  expect(T.mint({ t: "magic" }, { account: some("any"), scope: "*", actions: ["admin", "mint"], ttl_seconds: T.MAX_TTL_S, jurisdiction: none, location_hint: none }, env).t).toBe("ok");
-  expect(T.mint({ t: "magic" }, { account: some("any"), scope: "*", actions: ["admin"], ttl_seconds: T.MAX_TTL_S + 1, jurisdiction: none, location_hint: none }, env).t).toBe("err");
+  expect(T.mint({ t: "token", claims: { ...claims, actions: ["read"] } }, { account_id: none, scope: "main", actions: ["read"], ttl_seconds: 1, jurisdiction: none, location_hint: none }, env).t).toBe("err");
+  expect(T.mint({ t: "magic" }, { account_id: some("internal-any"), scope: "*", actions: ["admin", "mint"], ttl_seconds: T.MAX_TTL_S, jurisdiction: none, location_hint: none }, env).t).toBe("ok");
+  expect(T.mint({ t: "magic" }, { account_id: some("internal-any"), scope: "*", actions: ["admin"], ttl_seconds: T.MAX_TTL_S + 1, jurisdiction: none, location_hint: none }, env).t).toBe("err");
 });
 
 test("tokens: a child that overshoots its minter only by rounding to the second is given the minter's expiry", () => {
   // Minted 1 ms before a second ends, for 60 s: it expires on the whole second, 999 ms sooner than 60 s imply.
   const parent: T.Claims = { ...claims, scope: "*", issued_at: 5_000_999, root_issued_at: 5_000_999, expires_at: 5_060_000 };
   const child = ({ now, ttl_seconds }: Readonly<{ now: number; ttl_seconds: number }>): number | T.MintError => {
-    const made = T.mint({ t: "token", claims: parent }, { account: none, scope: "*", actions: ["read"], ttl_seconds, jurisdiction: none, location_hint: none }, { now, token_id: "child" });
+    const made = T.mint({ t: "token", claims: parent }, { account_id: none, scope: "*", actions: ["read"], ttl_seconds, jurisdiction: none, location_hint: none }, { now, token_id: "child" });
     return made.t === "ok" ? made.value.expires_at : made.error;
   };
   // The same 60 s: 0 ms after, 1 ms after across a second, 999 ms after.
@@ -125,7 +141,7 @@ const rows: readonly Row[] = Array.from({ length: 1000 }, (_, i) => ({
   comment_count: 0,
   labels: [],
 }));
-const record = defaultRecord("idx:acme/main");
+const record = defaultRecord(NAMESPACE_ID);
 const shardRows = (shard: string): readonly Row[] => rows.filter((_, i) => (i % 5 < 2 ? 0 : 1) === record.listable.indexOf(shard));
 
 const page = (q: M.ListQ): M.Page => {
@@ -140,7 +156,7 @@ const page = (q: M.ListQ): M.Page => {
                 ? M.listStep(st.state, {
                     t: "read",
                     shard: e.value.shard,
-                    result: some({ rows: selectTop(shardRows(e.value.shard), e.value.q), version: 1, pool_version: 0, counts: {} }),
+                    result: some({ rows: selectTop(shardRows(e.value.shard), e.value.q), version: 1, pool_version: 0 }),
                   })
                 : M.listStep(st.state, { t: "pool", record: none });
             return [next, [...pending.slice(1), ...next.effects]];
@@ -148,7 +164,7 @@ const page = (q: M.ListQ): M.Page => {
         );
   const start = M.listStart(q, record);
   const reply = run(start, start.effects);
-  return reply.t === "page" ? reply.page : { rows: [], next: none, counts: {}, etag: "", k: 0, pool_version: 0, stats: start.state.stats };
+  return reply.t === "page" ? reply.page : { rows: [], next: none, etag: "", k: 0, pool_version: 0, stats: start.state.stats };
 };
 
 const walk = (order: Order, dir: Dir, after: Option<Cursor>, seen: readonly string[]): readonly string[] => {
@@ -178,8 +194,8 @@ test("cursor round-trips; garbage decodes to none", () => {
 test("index retries are bounded without a counter: waits grow with the change's age and stop at the horizon", () => {
   const live = (updated_at: number): E.Live => ({
     t: "live",
-    identity: { account: "a", namespace: "n", id: "k", display: "k", create_token: "t", create_hash: "", creator: "u", created_at: 0 },
-    data: { t: "namespace", archived: false, place: T.ANYWHERE },
+    identity: { account_id: "a", namespace_id: "i", namespace: "n", id: "k", display: "k", create_token: "t", create_hash: "", creator: "u", created_at: 0 },
+    data: { t: "namespace", archived: false, importing: false, place: T.ANYWHERE },
     updated_at,
     last_op: "t",
     sync: { revision: 1, indexed_revision: 0, home: none },
@@ -226,18 +242,18 @@ test("RPC bounds nest: a call made inside another gives up first, and a second s
 
 test("tokens: a place is set by an operator, inherited by every minted token, and never changed", () => {
   const env = { now: 200, token_id: "new" };
-  const ask = { account: some("acme"), scope: "*", actions: ["read", "mint"] as const, ttl_seconds: 100 };
+  const ask = { account_id: some(ACCOUNT_ID), scope: "*", actions: ["read", "mint"] as const, ttl_seconds: 100 };
   const root = T.mint({ t: "magic" }, { ...ask, jurisdiction: some("eu"), location_hint: some("weur") }, env);
   const rootClaims = root.t === "ok" ? root.value : claims;
   expect([rootClaims.jurisdiction, rootClaims.location_hint]).toEqual(["eu", "weur"]);
   const child = (jurisdiction: Option<T.Jurisdiction>, location_hint: Option<T.Location>) =>
-    T.mint({ t: "token", claims: rootClaims }, { account: none, scope: "*", actions: ["read"], ttl_seconds: 10, jurisdiction, location_hint }, { now: 201, token_id: "c" });
+    T.mint({ t: "token", claims: rootClaims }, { account_id: none, scope: "*", actions: ["read"], ttl_seconds: 10, jurisdiction, location_hint }, { now: 201, token_id: "c" });
   const inherited = child(none, none);
   expect(inherited.t === "ok" ? [inherited.value.jurisdiction, inherited.value.location_hint] : []).toEqual(["eu", "weur"]);
   expect([child(some("eu"), some("weur")).t, child(some("us"), none).t, child(none, some("apac")).t, child(some(""), none).t]).toEqual(["ok", "err", "err", "err"]);
   // a token from before places existed decodes as placed nowhere
-  expect(map(T.decodeClaims({ token_id: "t", ancestors: [], account: "acme", scope: "*", actions: ["read"], issued_at: 1, root_issued_at: 1, expires_at: 2 }), (c) => [c.jurisdiction, c.location_hint])).toEqual(some(["", ""]));
-  expect(T.decodeClaims({ token_id: "t", ancestors: [], account: "acme", jurisdiction: "mars", scope: "*", actions: ["read"], issued_at: 1, root_issued_at: 1, expires_at: 2 })).toEqual(none);
+  expect(map(T.decodeClaims({ token_id: "t", ancestors: [], account_id: ACCOUNT_ID, scope: "*", actions: ["read"], issued_at: 1, root_issued_at: 1, expires_at: 2 }), (c) => [c.jurisdiction, c.location_hint])).toEqual(some(["", ""]));
+  expect(T.decodeClaims({ token_id: "t", ancestors: [], account_id: ACCOUNT_ID, jurisdiction: "mars", scope: "*", actions: ["read"], issued_at: 1, root_issued_at: 1, expires_at: 2 })).toEqual(none);
 });
 
 test("the isolate memo holds a byte budget: oldest entries go first, and a value over the budget is not kept", async () => {
@@ -250,13 +266,13 @@ test("the isolate memo holds a byte budget: oldest entries go first, and a value
 });
 
 test("rate: a probe account (internal-ratelimit-*) is counted like a customer; other internal accounts are exempt", () => {
-  const counted = ({ account, method }: Readonly<{ account: string; method: string }>) => R.countedAs({ account, method, tight: ["internal-ratelimit-held"], internal: account.startsWith("internal-") });
+  const counted = ({ account_id, method }: Readonly<{ account_id: string; method: string }>) => R.countedAs({ account_id, method, tight: ["internal-ratelimit-held"], internal: names.internal(account_id) });
   expect([
-    counted({ account: "c1", method: "PATCH" }),
-    counted({ account: "internal-ratelimit-probe", method: "PATCH" }),
-    counted({ account: "internal-ratelimit-probe", method: "GET" }),
-    counted({ account: "internal-smoke", method: "PATCH" }),
-    counted({ account: "internal-ratelimit-held", method: "GET" }),
+    counted({ account_id: "c1", method: "PATCH" }),
+    counted({ account_id: "internal-ratelimit-probe", method: "PATCH" }),
+    counted({ account_id: "internal-ratelimit-probe", method: "GET" }),
+    counted({ account_id: "internal-smoke", method: "PATCH" }),
+    counted({ account_id: "internal-ratelimit-held", method: "GET" }),
   ]).toEqual([
     { t: "counted", allowance: "write" },
     { t: "counted", allowance: "write" },

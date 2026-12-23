@@ -5,7 +5,7 @@ import { expect, test } from "vitest";
 import { array, int, json, object, str } from "../../src/core/decode.ts";
 import { getOr, map, none, some } from "../../src/core/option.ts";
 import { firing, runCanary } from "../../src/entry/canary.ts";
-import { call, errorCode, get, header, idem, mint, narrow, raw, read, send, world } from "../support/client.ts";
+import { accountId, call, errorCode, get, header, idem, mint, narrow, raw, read, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -333,7 +333,7 @@ test("revoking a token revokes every token minted from it", async () => {
 test("rotation: revoking before the replacement's issue time ends the old root and everything minted from it, and keeps the replacement", async () => {
   const minted = object({ token: str, issued_at: str });
   const root = async (): Promise<Readonly<{ token: string; issued_at: string }>> =>
-    getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "rotation", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), minted), { token: "", issued_at: "" });
+    getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account_id: await accountId("rotation"), scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), minted), { token: "", issued_at: "" });
   const old = await root();
   await new Promise((done) => setTimeout(done, 2)); // two roots issued in the same millisecond are not told apart by time
   const replacement = await root();
@@ -414,7 +414,7 @@ test("the body survives writes that do not touch it, and an eviction", async () 
 test("a place is set at mint, shown on the token, inherited, and cannot be changed by a minted token", async () => {
   const minted = object({ token: str, location_hint: str });
   const unset = { token: "", location_hint: "" };
-  const ask = { account: "placed", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 };
+  const ask = { account_id: await accountId("placed"), scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 };
   const hinted = getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, location_hint: "weur" }), minted), unset);
   expect(hinted.location_hint).toBe("weur");
   const namespace = "/v1/namespaces/home";
@@ -434,7 +434,7 @@ test("a place is set at mint, shown on the token, inherited, and cannot be chang
   // which this runtime cannot reach, so here it answers 503 and issues no token (bin/smoke.ts mints in the EU in
   // production). An unknown one is refused by name, before anything is reached.
   const eu = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, jurisdiction: "eu" });
-  expect([eu.status, JSON.stringify(eu.body).includes("iss_v5")]).toEqual([503, false]);
+  expect([eu.status, JSON.stringify(eu.body).includes("iss_v6")]).toEqual([503, false]);
   const bad = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { ...ask, jurisdiction: "mars" });
   expect([bad.status, JSON.stringify(bad.body).includes("eu, us, fedramp")]).toEqual([400, true]);
 });
@@ -518,9 +518,9 @@ test("a create takes no If-Match, and a revocation that cannot mean what was int
 test("a refused mint says which part is wrong, and a chain ends after its last generation with a 403", async () => {
   const w = await world("mint-says");
   const scope = await send(w.token, "POST", "/v1/tokens", { scope: "mint-says/P1", actions: ["read"], ttl_seconds: 60 });
-  const account = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "Acme", scope: "*", actions: ["read"], ttl_seconds: 60 });
-  expect([scope.status, message(scope).includes("`scope`"), message(scope).includes("`account`")]).toEqual([400, true, false]);
-  expect([account.status, message(account).includes("`account`"), message(account).includes("`scope`")]).toEqual([400, true, false]);
+  const account = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account_id: "Acme", scope: "*", actions: ["read"], ttl_seconds: 60 });
+  expect([scope.status, message(scope).includes("`scope`"), message(scope).includes("`account_id`")]).toEqual([400, true, false]);
+  expect([account.status, message(account).includes("`account_id`"), message(account).includes("`scope`")]).toEqual([400, true, false]);
   // Each generation 4 s shorter-lived than its minter: expiry is on a whole second and may not pass the
   // minter's, so a generation as long-lived as its minter is refused once the clock has crossed a second.
   const next = ({ token, left }: Readonly<{ token: string; left: number }>): Promise<Got> => send(token, "POST", "/v1/tokens", { scope: "*", actions: ["mint"], ttl_seconds: 100 + 4 * left });
@@ -656,9 +656,13 @@ test("review round: a patch is not mistaken for a comment's replay; an archived 
 
 test("audit refuses a parameter it does not know, like every other endpoint", async () => {
   const w = await world("api-audit-strict");
-  const got = await Promise.all(["shard=0&limit=1", "shards=0", "shard=0&shard=1", "limit=0", "after=zz"].map((query) => get(w.token, `${w.namespace}/audit?${query}`)));
+  const audit = `/v1/accounts/${await accountId("acme")}/namespaces/${w.name}/audit`;
+  const got = await Promise.all(["shard=0&limit=1", "shards=0", "shard=0&shard=1", "limit=0", "after=zz"].map((query) => get(TEST_MAGIC_TOKEN, `${audit}?${query}`)));
   expect(got.map((g) => g.status)).toEqual([200, 400, 400, 400, 400]);
-  expect(got.map(message)[1]).toContain("unknown parameter `shards`. Known parameters: shard, limit, after");
+  expect(got.map(message)[1]).toContain("unknown parameter `shards`. Known parameters: jurisdiction, location_hint, shard, limit, after");
+  // It is an operator's: a customer's token is refused it, and there is no such path among the customer's own.
+  expect([(await get(w.token, audit)).status, (await get(w.token, `${w.namespace}/audit`)).status]).toEqual([403, 404]);
+  expect((await get(TEST_MAGIC_TOKEN, audit.replace(w.name, "nowhere"))).status).toBe(404);
 });
 
 test("a page of comments ends at 1 MiB of body text and Link gives the rest", async () => {

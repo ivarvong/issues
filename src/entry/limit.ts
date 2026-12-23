@@ -5,10 +5,10 @@
 //
 // Bounded, and never fails a request: a binding that throws or does not answer within CHECK_MS lets the
 // request through, and the wide event says so (`limit.outcome`: `unchecked`, with `limit.reason`).
-import type { Account } from "../core/names.ts";
+import type { AccountId } from "../core/names.ts";
+import { internal } from "../core/names.ts";
 import type { Allowance } from "../core/rate.ts";
 import { CHECK_MS, RATE, countedAs } from "../core/rate.ts";
-import { internal } from "../core/faults.ts";
 import { bounded } from "../rpc.ts";
 import { tightAccounts } from "../settings.ts";
 import type { Attrs } from "../telemetry.ts";
@@ -31,9 +31,9 @@ const bindingOf = ({ env, allowance }: Readonly<{ env: Cloudflare.Env; allowance
 };
 
 // Called inside `then`, so a synchronous throw (a missing binding, a bad argument) is a rejection like any other.
-const asked = ({ env, allowance, account }: Readonly<{ env: Cloudflare.Env; allowance: Allowance; account: Account }>): Promise<"allowed" | "refused" | "error"> =>
+const asked = ({ env, allowance, account_id }: Readonly<{ env: Cloudflare.Env; allowance: Allowance; account_id: AccountId }>): Promise<"allowed" | "refused" | "error"> =>
   Promise.resolve()
-    .then(() => bindingOf({ env, allowance }).limit({ key: account }))
+    .then(() => bindingOf({ env, allowance }).limit({ key: account_id }))
     .then(
       (outcome): "allowed" | "refused" => (outcome.success ? "allowed" : "refused"),
       (): "error" => "error",
@@ -41,14 +41,14 @@ const asked = ({ env, allowance, account }: Readonly<{ env: Cloudflare.Env; allo
 
 // Each allowance has its own binding, so the key is the account alone. The binding does not say when its
 // window ends: Retry-After is the whole period, the longest a client can have to wait.
-export const checkLimit = async ({ env, account, method }: Readonly<{ env: Cloudflare.Env; account: Account; method: string }>): Promise<Limited> => {
-  const counted = countedAs({ account, method, tight: tightAccounts(), internal: internal(account) });
+export const checkLimit = async ({ env, account_id, method }: Readonly<{ env: Cloudflare.Env; account_id: AccountId; method: string }>): Promise<Limited> => {
+  const counted = countedAs({ account_id, method, tight: tightAccounts(), internal: internal(account_id) });
   switch (counted.t) {
     case "exempt":
       return { t: "exempt" };
     case "counted": {
       const allowance = counted.allowance;
-      const answer = await bounded(asked({ env, allowance, account }), CHECK_MS);
+      const answer = await bounded(asked({ env, allowance, account_id }), CHECK_MS);
       return answer.t === "none"
         ? { t: "unchecked", allowance, reason: "timeout" }
         : answer.value === "allowed"

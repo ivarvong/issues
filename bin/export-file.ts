@@ -12,10 +12,11 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { anything, array, json, object, oneOf, record, str } from "../src/core/decode.ts";
 import type { Option } from "../src/core/option.ts";
 import { andThen, getOr, map, none, option, some, somes } from "../src/core/option.ts";
-import type { Api, Held } from "./transfer.ts";
+import type { Api, Held, Item } from "./transfer.ts";
 import { NOTHING, errorCode, heldOf, kindOf, request } from "./transfer.ts";
 
-export const heldIn = (file: string): Held => heldOf(somes(readFileSync(file, "utf8").split("\n").map((text) => andThen(json(text), record(anything)))));
+export const itemsIn = (file: string): readonly Item[] => somes(readFileSync(file, "utf8").split("\n").map((text) => andThen(json(text), record(anything))));
+export const heldIn = (file: string): Held => heldOf(itemsIn(file));
 const pageOf = object({ items: array(record(anything)) });
 const nextOf = (link: string): Option<string> => andThen(option(/<([^>]+)>; rel="next"/.exec(link)), (found) => map(option(found[1]), (url) => `${new URL(url).pathname}${new URL(url).search}`));
 

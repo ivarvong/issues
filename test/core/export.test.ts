@@ -24,7 +24,7 @@ test("an export cursor is the walk's position: it reads back as written, and nam
   expect([
     forged({ t: "issues", space: { ...space, namespace: "Alpha" }, shard: 0, after: { t: "none" } }), // not as the service folds it
     forged({ t: "issues", space: { ...space, namespace: "a/b" }, shard: 0, after: { t: "none" } }),
-    forged({ t: "comments", space, shard: 0, issue: { at: 0, key: "issue:9/other/alpha/x" }, after: 0 }), // an object's name is not a key
+    forged({ t: "comments", space, shard: 0, issue: { at: 0, key: "ns_aaaaaaaaaaaaaaaaaaaaaaaaaa/x" }, after: 0 }), // an object's name is not a key
     forged({ t: "comments", space, shard: -1, issue: { at: 0, key: "x" }, after: 0 }),
     forged({ t: "elsewhere" }),
     forged({ t: "comments", space, shard: 0, issue: { at: 0, key: "x" }, after: 0 }),

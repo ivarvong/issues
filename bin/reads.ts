@@ -1,5 +1,5 @@
 // Latency of reads that go through Workers Cache to an object, by which layer answered.
-//   node bin/reads.ts [minutes]     default 60
+//   node --env-file=.env bin/reads.ts [minutes]     default 60
 // Two sources, printed one after the other so they can be compared:
 //   Workers Observability: log lines `read`, percentiles to p99.9, kept 7 days.
 //   Basin table issues.reads: exact percentiles to p99.99, kept for good (rows arrive about a minute late).
@@ -7,7 +7,9 @@
 import { execFileSync } from "node:child_process";
 import { array, json, num, object, str } from "../src/core/decode.ts";
 import { andThen, getOr, map, option } from "../src/core/option.ts";
+import { deployment } from "../ops/deployment.ts";
 
+const WORKER = deployment(process.env).worker;
 const minutes = Number(getOr(option(process.argv[2]), "60"));
 const to = Date.now();
 const from = to - minutes * 60_000;
@@ -19,7 +21,7 @@ const body = {
   view: "calculations",
   limit: 500,
   parameters: {
-    filters: [text("$metadata.service", "issues"), text("span", "read")],
+    filters: [text("$metadata.service", WORKER), text("span", "read")],
     calculations: OPERATORS.map((operator) => (operator === "count" ? { operator, alias: operator } : { operator, alias: operator, key: "read.took_ms", keyType: "number" })),
     groupBys: ["read.kind", "read.policy", "read.layer", "read.cache"].map((value) => ({ type: "string", value })),
   },

@@ -5,7 +5,7 @@
 import { expect, test } from "vitest";
 import { int, object, record, anything } from "../../src/core/decode.ts";
 import { getOr, map, none } from "../../src/core/option.ts";
-import { call, errorCode, get, header, idem, mint, read, send } from "../support/client.ts";
+import { accountId, call, errorCode, get, header, idem, mint, read, send } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -43,14 +43,15 @@ test("the operator reads and replaces the global ruleset; a stale If-Match is 41
   expect((await put("/v1/flags", { index_await_put: { percentage: 1.005 } }, version + 1)).status).toBe(400);
   expect((await send(TEST_MAGIC_TOKEN, "PUT", "/v1/flags", { flags: {}, extra: 1 }, { "if-match": `"${version + 1}"` })).status).toBe(400);
   const token = await mint("flags-forbidden");
-  const denied = [await get(token, "/v1/flags"), await send(token, "PUT", "/v1/flags", { flags: {} }, { "if-match": '"0"' }), await get(token, "/v1/accounts/flags-forbidden/flags"), await send(token, "PUT", "/v1/accounts/flags-forbidden/flags", { flags: {} }, { "if-match": '"0"' })];
+  const own = `/v1/accounts/${await accountId("flags-forbidden")}/flags`;
+  const denied = [await get(token, "/v1/flags"), await send(token, "PUT", "/v1/flags", { flags: {} }, { "if-match": '"0"' }), await get(token, own), await send(token, "PUT", own, { flags: {} }, { "if-match": '"0"' })];
   expect(denied.map((d) => [d.status, errorCode(d)])).toEqual(denied.map(() => [403, "forbidden"]));
   expect((await replace("/v1/flags", {})).status).toBe(200);
 });
 
 test("an account override turns index_await_put off for one issue and not for another", async () => {
   const w = await fresh("flags-override", "main");
-  const path = "/v1/accounts/flags-override/flags";
+  const path = `/v1/accounts/${await accountId("flags-override")}/flags`;
   expect([versionOf(await get(TEST_MAGIC_TOKEN, path)), (await put(path, { index_await_put: { issues: { "main/quiet": false } } }, 0)).status]).toEqual([0, 200]);
   expect(flagsOf(await get(TEST_MAGIC_TOKEN, path))).toEqual({ index_await_put: { namespaces: {}, issues: { "main/quiet": false } } });
   expect(await indexed(w.token, `${w.issues}/quiet`, "PUT", "quiet")).toEqual([201, "false"]);
@@ -67,7 +68,7 @@ test("index_await_put at 0% makes a fresh account's creates answer X-Indexed: fa
   expect((await replace("/v1/flags", { index_await_put: { percentage: 0 } })).status).toBe(200);
   const during = [await indexed(w.token, `${w.issues}/during`, "PUT", "during"), await indexed(w.token, w.issues, "POST", "generated")];
   // an account-wide override is more specific than the percentage
-  expect((await replace("/v1/accounts/flags-fresh/flags", { index_await_put: { account: true } })).status).toBe(200);
+  expect((await replace(`/v1/accounts/${await accountId("flags-fresh")}/flags`, { index_await_put: { account: true } })).status).toBe(200);
   const overridden = await indexed(w.token, `${w.issues}/overridden`, "PUT", "overridden");
   expect((await replace("/v1/flags", {})).status).toBe(200);
   expect([during, overridden, await indexed(w.token, `${w.issues}/after`, "PUT", "after")]).toEqual([[[201, "false"], [201, "false"]], [201, "true"], [201, "true"]]);

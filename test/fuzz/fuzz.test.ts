@@ -26,7 +26,7 @@ import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { array, b64url, binaryOf, json, object, str } from "../../src/core/decode.ts";
 import type { Option } from "../../src/core/option.ts";
 import { andThen, getOr, isSome, lookup, map, match, none, option, some } from "../../src/core/option.ts";
-import { get, header, idem, mint, narrow, send } from "../support/client.ts";
+import { accountId, get, header, idem, mint, narrow, send } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN, TEST_TOKEN_KEY } from "../support/fixtures.ts";
 
 const SEED = 0x155e5;
@@ -76,6 +76,7 @@ type Shot = Readonly<{ index: number; endpoint: string; notes: readonly string[]
 
 // Placeholders, filled in when the shot is fired. A shot stays a pure function of its number, and still uses
 // what the run has produced so far: the service's own tokens, cursors and ETags, sent back where they do not belong.
+const ACCOUNT = "@@account@@"; // the ID of the account the shots are fired into
 const VICTIM = "@@victim-token@@"; // a token minted for this shot, in an account whose tokens may be revoked
 const LOOT_TOKEN = "@@loot-token@@"; // a token an earlier shot minted (any account, any scope, maybe expired by now)
 const LOOT_CURSOR = "@@loot-cursor@@"; // a cursor from the Link header of an earlier list, whatever its query
@@ -107,7 +108,7 @@ const SEGMENTS: readonly string[] = [
   "%00", "a%00b", "%2F", "a%2Fb", "%5C", "%ff", "%FF%FE", "%zz", "%", "%E0%80", "%ED%A0%80", "%C0%AF", "%25", "%2500",
   "é", "日本語", "😀", "\u202Eevil", "a\u0301", "\uFEFFa", "a b", "a%20b", "a+b", " ", "%09", "a;b", "a:b", "a@b", "a,b", "a=b", "a&b", "a$b", "a!b", "a'b", 'a"b', "a<b>", "a|b", "a\\b", "a~b", "a*b", "*",
   "__proto__", "constructor", "toString", "hasOwnProperty", "valueOf", "null", "undefined", "NaN", "true", "0", "-1", "-", "_", "a.", ".a", "A", "issues", "comments", "audit", "tokens", "revoke",
-  "a?b", "a#b", "'; DROP TABLE issue;--", "${7*7}", "{{7*7}}", "../../etc/passwd", "..%2F..%2Fetc", "idx:8", "a#0", "fz#0",
+  "a?b", "a#b", "'; DROP TABLE issue;--", "${7*7}", "{{7*7}}", "../../etc/passwd", "..%2F..%2Fetc", "ns_a/0", "a#0", "fz/0",
 ];
 // Comment seqs: the README refuses a sign, a leading zero, a fraction, an exponent and 0.
 const SEQS: readonly string[] = [
@@ -117,9 +118,9 @@ const SEQS: readonly string[] = [
 const UNKNOWN_PATHS: readonly string[] = [
   "", "/", "//", "/v1", "/v1/", "/v2/namespaces", "/V1/namespaces", "/v1/Namespaces", "/v1/namespace", "/v1/tokens/", "/v1/tokens/revoke/", "/v1/tokens/revoke/x", "/v1/tokens/x", "/v1/issues", "/v1/namespaces/",
   "/v1//namespaces", "//v1/namespaces", "/v1/namespaces/fz/", "/v1/namespaces/fz/issues/", "/v1/namespaces/fz/issues/one/", "/v1/namespaces/fz/issues/one/comments/", "/v1/namespaces/fz/issues/one/comments/1/",
-  "/v1/namespaces/fz/issues/one/comments/1/x", "/v1/namespaces/fz/issue/one", "/v1/namespaces/fz/audit/x", "/v1/namespaces/fz//issues/one", "/v1/namespaces//issues/one", "/v1/namespaces/fz/issues//comments",
+  "/v1/namespaces/fz/issues/one/comments/1/x", "/v1/namespaces/fz/issue/one", "/v1/namespaces/fz/audit", "/v1/namespaces/fz//issues/one", "/v1/namespaces//issues/one", "/v1/namespaces/fz/issues//comments",
   "/v1/./namespaces/fz", "/v1/namespaces/fz/../fz/issues/one", "/v1/namespaces/fz/issues/..", "/v1/namespaces/fz/issues/%2e%2e", "/v1/namespaces/fz/issues/one/..%2f..%2f..", "/v1\\namespaces\\fz", "/v1/namespaces/fz\\issues",
-  "/list?pool=idx:8/fuzz/fz&sort=created&direction=desc&per_page=1&max_age=0", "/config", "/favicon.ico", "/robots.txt", "/.env", "/.git/config", "/cdn-cgi/trace", "/v1/namespaces/fz;x=1", "/v1/namespaces/fz.json",
+  "/list?pool=ns_aaaaaaaaaaaaaaaaaaaaaaaaaa&sort=created&direction=desc&per_page=1&max_age=0", "/config", "/favicon.ico", "/robots.txt", "/.env", "/.git/config", "/cdn-cgi/trace", "/v1/namespaces/fz;x=1", "/v1/namespaces/fz.json",
   `/${"a/".repeat(2000)}`, `/v1/namespaces/${"a".repeat(10_000)}`, "/v1/namespaces/fz/issues/one/comments/1/2/3/4/5/6/7/8", "/%", "/%00", "/%ff", "/\u0000", "/v1/namespaces/fz%2Fissues%2Fone", "/v1%2Fnamespaces",
 ];
 const METHODS: readonly string[] = ["GET", "PUT", "POST", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "PROPFIND", "QUERY", "LINK", "get", "Patch", "FOO", "G E T", ""];
@@ -161,7 +162,7 @@ const HEAVY: readonly (readonly [string, string])[] = [
 
 // ---- the documented surface ----------------------------------------------------------------------------
 
-type BodyKind = "issue_create" | "issue_patch" | "comment" | "comment_edit" | "namespace_create" | "namespace_patch" | "mint" | "revoke" | "flags" | "overrides" | "none";
+type BodyKind = "issue_create" | "issue_patch" | "comment" | "comment_edit" | "namespace_create" | "namespace_patch" | "mint" | "revoke" | "flags" | "overrides" | "account" | "import" | "none";
 type QueryKind = "none" | "issue_list" | "namespace_list" | "comment_list" | "audit" | "place";
 type Field = Readonly<{ key: string; required: boolean; good: readonly string[] }>;
 const LOCATIONS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"].map(quote);
@@ -193,7 +194,7 @@ const FIELDS: Readonly<Record<BodyKind, readonly Field[]>> = {
     field("scope", true, ['"*"', '"fz"', '"fz/one"', '"nope"', '"fz-arch/one"']),
     field("actions", true, ['["read"]', '["read","write"]', '["read","write","admin","mint"]', '["mint"]']),
     field("ttl_seconds", true, ["60", "1", "7776000", "600"]),
-    field("account", false, ['"fuzz"', '"fuzz-other"', '"brand-new"']),
+    field("account_id", false, ['"internal-fuzz"', '"acct_aaaaaaaaaaaaaaaaaaaaaaaaaa"', '"brand-new"']),
     field("location_hint", false, LOCATIONS),
   ],
   revoke: [
@@ -203,6 +204,26 @@ const FIELDS: Readonly<Record<BodyKind, readonly Field[]>> = {
   // The operator's feature-flag documents (docs/flags.md, not in the README: operators only).
   flags: [field("flags", true, ["{}", '{"index_await_put":{"percentage":0}}', '{"hedge_entity_reads":{"percentage":50,"salt":"s1"}}', '{"index_await_put":{"percentage":12.34},"hedge_entity_reads":{"percentage":100}}'])],
   overrides: [field("flags", true, ["{}", '{"index_await_put":{"account":false}}', '{"index_await_put":{"namespaces":{"fz":false},"issues":{"fz/one":true}}}', '{"hedge_entity_reads":{"account":false,"namespaces":{},"issues":{}}}'])],
+  account: [field("name", true, ['"Fuzz"', '"brand-new"', quote("n".repeat(64))]), field("location_hint", false, LOCATIONS)],
+  // A step of an operator's import (docs/production.md). The four steps share their fields' names, not their fields.
+  import: [
+    field("step", true, ['"namespace"', '"issue"', '"comments"', '"finish"']),
+    field("import_id", true, ['"fuzz-import"', '"another-one"']),
+    field("namespace", false, ['"fz"', '"imported"']),
+    field("name", false, ['"imported"', '"Imported"']),
+    field("key", false, ['"one"', '"Fix-Login"']),
+    field("title", false, ['"Imported"', ...EXTREME_TITLES]),
+    field("body", false, ['""', '"b"']),
+    field("state", false, ['"open"', '"active"', '"archived"']),
+    field("labels", false, LABELS),
+    field("creator", false, ['"fuzzer"']),
+    field("created_at", false, [isoAt(NOW - 86_400_000)]),
+    field("updated_at", false, [isoAt(NOW - 3_600_000)]),
+    field("revision", false, ["1", "7"]),
+    field("comment_count", false, ["0", "2"]),
+    field("next_comment_seq", false, ["1", "3"]),
+    field("comments", false, ["[]", `[{"seq":1,"author":"sam","body":"c","created_at":${isoAt(0)},"updated_at":${isoAt(1)}}]`]),
+  ],
   none: [],
 };
 // A route with no body of its own is still sent one now and then: the fields of an issue stand in.
@@ -212,14 +233,15 @@ type Target = Readonly<{ namespace: string; key: string; seq: string }>;
 type Endpoint = Readonly<{ name: string; method: string; path: (t: Target) => string; body: BodyKind; query: QueryKind; idempotency: "required" | "optional" | "refused"; weight: number }>;
 const NS = (t: Target): string => `/v1/namespaces/${t.namespace}`;
 const ISSUE = (t: Target): string => `${NS(t)}/issues/${t.key}`;
-// The account an operator's flag request names: the fuzz's own account, or whatever the shot aims at.
-const ACCOUNT_FLAGS = (t: Target): string => `/v1/accounts/${t.namespace === "fz" ? "fuzz" : t.namespace}/flags`;
-const OPERATOR_ONLY = ["flags_get", "flags_put", "overrides_get", "overrides_put"];
-// Every row of the README's endpoint table, and the four operator-only flag endpoints of docs/flags.md.
+// The account an operator's request names: the fuzz's own account, or whatever the shot aims at.
+const ACCOUNT_AT = (t: Target): string => `/v1/accounts/${t.namespace === "fz" ? ACCOUNT : t.namespace}`;
+const ACCOUNT_FLAGS = (t: Target): string => `${ACCOUNT_AT(t)}/flags`;
+const OPERATOR_ONLY = ["flags_get", "flags_put", "overrides_get", "overrides_put", "account_create", "account_import", "namespace_audit"];
+// Every row of the README's endpoint table, and the operator-only endpoints of docs/flags.md and docs/production.md.
 const ENDPOINTS: readonly Endpoint[] = [
   { name: "namespace_create", method: "PUT", path: NS, body: "namespace_create", query: "none", idempotency: "required", weight: 5 },
   { name: "namespace_get", method: "GET", path: NS, body: "none", query: "none", idempotency: "refused", weight: 4 },
-  { name: "namespace_audit", method: "GET", path: (t) => `${NS(t)}/audit`, body: "none", query: "audit", idempotency: "refused", weight: 5 },
+  { name: "namespace_audit", method: "GET", path: (t) => `/v1/accounts/${ACCOUNT}/namespaces/${t.namespace}/audit`, body: "none", query: "audit", idempotency: "refused", weight: 5 },
   { name: "namespace_patch", method: "PATCH", path: NS, body: "namespace_patch", query: "none", idempotency: "optional", weight: 5 },
   { name: "namespace_list", method: "GET", path: () => "/v1/namespaces", body: "none", query: "namespace_list", idempotency: "refused", weight: 7 },
   { name: "issue_put", method: "PUT", path: ISSUE, body: "issue_create", query: "none", idempotency: "required", weight: 14 },
@@ -237,12 +259,14 @@ const ENDPOINTS: readonly Endpoint[] = [
   { name: "flags_put", method: "PUT", path: () => "/v1/flags", body: "flags", query: "none", idempotency: "refused", weight: 2 },
   { name: "overrides_get", method: "GET", path: ACCOUNT_FLAGS, body: "none", query: "place", idempotency: "refused", weight: 1 },
   { name: "overrides_put", method: "PUT", path: ACCOUNT_FLAGS, body: "overrides", query: "place", idempotency: "refused", weight: 2 },
+  { name: "account_create", method: "POST", path: () => "/v1/accounts", body: "account", query: "none", idempotency: "required", weight: 2 },
+  { name: "account_import", method: "POST", path: (t) => `${ACCOUNT_AT(t)}/import`, body: "import", query: "place", idempotency: "refused", weight: 4 },
 ];
 
 // ---- the world the shots land in -----------------------------------------------------------------------
 
 type Tokens = Readonly<{ full: string; reader: string; writer: string; issue: string; admin: string; minter: string; expired: string; other: string; placed: string; signed: readonly string[] }>;
-type World = Readonly<{ tokens: Tokens; issue_cursor: string; namespace_cursor: string }>;
+type World = Readonly<{ account_id: string; tokens: Tokens; issue_cursor: string; namespace_cursor: string }>;
 
 // ---- bodies --------------------------------------------------------------------------------------------
 
@@ -445,21 +469,21 @@ const forged = (rng: Rng, world: World): string => {
   const real = world.tokens.full.split(".");
   const part = (i: number): string => getOr(option(real[i]), "");
   const claims = pick(rng, [
-    '{"token_id":"x","ancestors":[],"account":"fuzz","jurisdiction":"","location_hint":"","scope":"*","actions":["read","write","admin","mint"],"issued_at":1,"root_issued_at":1,"expires_at":99}',
-    `{"token_id":"x","ancestors":[],"account":"fuzz","jurisdiction":"","location_hint":"","scope":"*","actions":["read","write","admin","mint"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
-    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":["admin"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
-    `{"token_id":1,"ancestors":"none","account":["fuzz"],"scope":{},"actions":"all","issued_at":"now","expires_at":null}`,
-    `{"token_id":"x","ancestors":${JSON.stringify(Array.from({ length: 100_000 }, () => "a"))},"account":"fuzz","scope":"*","actions":["read"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
-    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":${JSON.stringify(Array.from({ length: 100_000 }, () => "read"))},"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
-    `{"token_id":"x","ancestors":[],"account":"fuzz","scope":"*","actions":["read"],"issued_at":-1e400,"root_issued_at":-1e400,"expires_at":1e400}`,
-    `{"token_id":"x","ancestors":[],"account":"__proto__","scope":"constructor","actions":["read"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
-    `{"__proto__":{"account":"fuzz"},"constructor":{"prototype":{"account":"fuzz"}}}`,
+    '{"token_id":"x","ancestors":[],"account_id":"internal-fuzz","jurisdiction":"","location_hint":"","scope":"*","actions":["read","write","admin","mint"],"issued_at":1,"root_issued_at":1,"expires_at":99}',
+    `{"token_id":"x","ancestors":[],"account_id":"internal-fuzz","jurisdiction":"","location_hint":"","scope":"*","actions":["read","write","admin","mint"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
+    `{"token_id":"x","ancestors":[],"account_id":"internal-fuzz","scope":"*","actions":["admin"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
+    `{"token_id":1,"ancestors":"none","account_id":["fuzz"],"scope":{},"actions":"all","issued_at":"now","expires_at":null}`,
+    `{"token_id":"x","ancestors":${JSON.stringify(Array.from({ length: 100_000 }, () => "a"))},"account_id":"internal-fuzz","scope":"*","actions":["read"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
+    `{"token_id":"x","ancestors":[],"account_id":"internal-fuzz","scope":"*","actions":${JSON.stringify(Array.from({ length: 100_000 }, () => "read"))},"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
+    `{"token_id":"x","ancestors":[],"account_id":"internal-fuzz","scope":"*","actions":["read"],"issued_at":-1e400,"root_issued_at":-1e400,"expires_at":1e400}`,
+    `{"token_id":"x","ancestors":[],"account_id":"__proto__","scope":"constructor","actions":["read"],"issued_at":${NOW},"root_issued_at":${NOW},"expires_at":${NOW + 600_000}}`,
+    `{"__proto__":{"account_id":"internal-fuzz"},"constructor":{"prototype":{"account_id":"internal-fuzz"}}}`,
     nest("[", "]", 100_000), nestObject(100_000), nest("[", "]", 17), "[]", "{}", "null", "true", "0", "1e400", '"fuzz"', "", "{", "not json", quote("a".repeat(100_000)),
   ]);
   const body = pick(rng, [b64(claims), b64(claims), b64(claims), part(2), "!!!", "", "====", `${b64(claims)}=`, b64("\u00ff\u00fe"), randomB64(rng, 200)]);
   const mac = pick(rng, [randomB64(rng, 43), randomB64(rng, 43), part(3), "", "!!!", randomB64(rng, 10_000), randomB64(rng, 1), "AAAA", `${part(3)}A`, part(3).slice(0, -1), part(3).toLowerCase()]);
   const kid = pick(rng, ["k1", "k1", "k1", "k2", "", "k".repeat(32), "k".repeat(33), "constructor", "__proto__", "k-1", "K1", "k1 "]);
-  const prefix = pick(rng, ["iss_v5", "iss_v5", "iss_v5", "iss_v4", "ISS_V5", "", "iss_v6"]);
+  const prefix = pick(rng, ["iss_v6", "iss_v6", "iss_v6", "iss_v5", "ISS_V6", "", "iss_v7"]);
   return pick(rng, [`${prefix}.${kid}.${body}.${mac}`, `${prefix}.${kid}.${body}.${mac}`, `${prefix}.${kid}.${body}.${mac}`, `${prefix}.${kid}.${body}`, `${prefix}.${kid}.${body}.${mac}.${mac}`, `${prefix}.${kid}..${mac}`, `${prefix}..${body}.${mac}`]);
 };
 
@@ -551,11 +575,11 @@ const extrasFor = ({ rng, index, world, endpoint }: Readonly<{ rng: Rng; index: 
 const CALM_QUERIES: Readonly<Record<QueryKind, readonly string[]>> = {
   none: [""],
   issue_list: [
-    "", "?state=all", "?state=closed&sort=updated&direction=asc", "?per_page=0", "?per_page=1", "?per_page=100&state=all&sort=updated", "?labels=bug", "?labels=p1&sort=updated", "?labels=%F0%9F%98%80", "?labels=%25&state=all", "?labels=_",
+    "", "?state=all", "?state=closed&sort=updated&direction=asc", "?per_page=1", "?per_page=100&state=all&sort=updated", "?labels=bug", "?labels=p1&sort=updated", "?labels=%F0%9F%98%80", "?labels=%25&state=all", "?labels=_",
     "?assignee=sam&state=all", `?assignee=${"%F0%9F%98%80".repeat(128)}`, "?assignee=%20", "?creator=fuzzer", "?creator=%27%3B%20DROP%20TABLE%20row%3B--", "?since=1970-01-01T00:00:00Z", "?since=2099-01-01T00:00:00.123456789%2B14:00",
     "?since=0000-01-01T00:00:00Z&state=all", "?since=9999-12-31T23:59:59Z", "?state=all&direction=asc&per_page=2", "?labels=bug&assignee=sam&creator=x&since=2026-01-01T00:00:00Z&sort=updated&direction=asc&state=closed&per_page=3",
   ],
-  namespace_list: ["", "?state=archived", "?state=active&sort=updated&direction=asc", "?per_page=0", "?per_page=1", "?per_page=100", "?creator=fuzzer", "?since=1970-01-01T00:00:00Z", "?state=all&direction=asc&per_page=2"],
+  namespace_list: ["", "?state=archived", "?state=active&sort=updated&direction=asc", "?per_page=1", "?per_page=100", "?creator=fuzzer", "?since=1970-01-01T00:00:00Z", "?state=all&direction=asc&per_page=2"],
   comment_list: ["", "?per_page=1", "?per_page=100", "?after=0", "?after=1&per_page=1", "?after=9007199254740991", "?after=99999999999999999999"],
   audit: ["", "?shard=0", "?shard=1", "?shard=0&limit=1", "?limit=100", `?after=${b64('[0,""]')}`, `?shard=1&after=${b64('[1e308,"x"]')}`],
   place: ["", "?location_hint=weur"],
@@ -635,7 +659,7 @@ const CODES: Readonly<Record<string, readonly string[]>> = {
   "412": ["precondition_failed"],
   "413": ["payload_too_large"],
   "422": ["key_reused"],
-  "503": ["unavailable", "list_unavailable", "revocations_unavailable"],
+  "503": ["unavailable"],
 };
 const errorShape = object({ error: object({ code: str, message: str }) });
 
@@ -661,6 +685,7 @@ const loot: { tokens: string[]; cursors: string[]; etags: string[] } = { tokens:
 const lootAt = (held: readonly string[], index: number, fallback: string): string => getOr(option(held[index % Math.max(1, held.length)]), fallback);
 const filler = (shot: Shot, world: World, victim: string) => (text: string): string =>
   text
+    .replaceAll(ACCOUNT, world.account_id)
     .replaceAll(VICTIM, victim)
     .replaceAll(LOOT_TOKEN, lootAt(loot.tokens, shot.index, world.tokens.full))
     .replaceAll(LOOT_CURSOR, lootAt(loot.cursors, shot.index, world.issue_cursor))
@@ -823,13 +848,13 @@ const seedAccount = async (token: string): Promise<readonly number[]> => {
 // A token nobody could mint through the API, signed with the test key: the claims are well formed and odd.
 const signed = async (claims: Readonly<Record<string, unknown>>): Promise<string> => {
   const key = await crypto.subtle.importKey("raw", utf8.encode(TEST_TOKEN_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const input = `iss_v5.k1.${b64url(JSON.stringify(claims))}`;
+  const input = `iss_v6.k1.${b64url(JSON.stringify(claims))}`;
   return `${input}.${b64url(binaryOf(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(input)))))}`;
 };
 const claimsOf = (over: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> => ({
   token_id: "5b0e3a52-6a40-4f0c-9a52-0d0a5c3f7e11",
   ancestors: [],
-  account: "fuzz",
+  account_id: "internal-fuzz",
   jurisdiction: "",
   location_hint: "",
   scope: "*",
@@ -846,7 +871,7 @@ const prepare = async (): Promise<World> => {
   expect(seeded, "seeding the main account").toEqual([201, 201, 201, 201, 201, 200, 201, 201, 201, 201, 201]);
   // An account with a location hint, through the documented API (a jurisdiction cannot run in workerd).
   const placed = getOr(
-    map(andThen((await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "fuzz-placed", scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600, location_hint: "weur" })).body, object({ token: str })), (b) => b.token),
+    map(andThen((await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account_id: await accountId("fuzz-placed"), scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600, location_hint: "weur" })).body, object({ token: str })), (b) => b.token),
     "",
   );
   expect(placed, "minting for a placed account").not.toBe("");
@@ -871,10 +896,10 @@ const prepare = async (): Promise<World> => {
         { jurisdiction: "us" },
         { jurisdiction: "fedramp", location_hint: "me" },
         { location_hint: "afr" },
-        { account: ".." },
-        { account: "." },
-        { account: "a".repeat(64) },
-        { account: "__proto__" },
+        { account_id: ".." },
+        { account_id: "." },
+        { account_id: "a".repeat(64) },
+        { account_id: "__proto__" },
         { scope: "nope/nothing" },
         { scope: `${"a".repeat(64)}/${"b".repeat(128)}` },
         { actions: [] },
@@ -892,7 +917,7 @@ const prepare = async (): Promise<World> => {
     ),
   };
   expect(Object.values(tokens).flat().every((t) => t !== ""), "every token minted").toBe(true);
-  return { tokens, issue_cursor: getOr(option(cursors[0]), ""), namespace_cursor: getOr(option(cursors[1]), "") };
+  return { account_id: await accountId("fuzz"), tokens, issue_cursor: getOr(option(cursors[0]), ""), namespace_cursor: getOr(option(cursors[1]), "") };
 };
 
 // The fuzz archives namespaces. `fz` is put back so that later shots still reach its issues; `fz-arch` is
@@ -939,8 +964,8 @@ const tally = (keys: readonly string[]): Readonly<Record<string, number>> =>
 // How far a shot went, from its telemetry: past authentication (the gateway line names the account, or the
 // operator minted), and into an object (an entity or a shard did something, or a list fanned out).
 const gatewayLine = (f: Fired): string => getOr(option(f.lines.find((line) => spanOf(line) === "gateway")), "");
-const OPERATOR_OPS = ['"op":"token.mint"', '"op":"flags.get"', '"op":"flags.put"', '"op":"overrides.get"', '"op":"overrides.put"'];
-const authenticated = (f: Fired): boolean => gatewayLine(f).includes('"account":"') || (OPERATOR_OPS.some((op) => gatewayLine(f).includes(op)) && !gatewayLine(f).includes('"status":401'));
+const OPERATOR_OPS = ['"op":"token.mint"', '"op":"flags.get"', '"op":"flags.put"', '"op":"overrides.get"', '"op":"overrides.put"', '"op":"account.create"', '"op":"account.import"', '"op":"namespace.audit"'];
+const authenticated = (f: Fired): boolean => gatewayLine(f).includes('"token.id":"') || (OPERATOR_OPS.some((op) => gatewayLine(f).includes(op)) && !gatewayLine(f).includes('"status":401'));
 const DEEP = ["issue.transition", "namespace.transition", "config.transition", "shard.put", "list", "revocations.write"];
 const inObjects = (f: Fired): boolean => f.lines.some((line) => DEEP.includes(spanOf(line))) || (f.landed.t === "answered" && getOr(map(andThen(andThen(option(f.landed.headers.get("x-touched")), json), array(object({ cls: str }))), (t) => t.length > 0), false));
 const answers = (all: readonly Fired[]): readonly Extract<Landed, { t: "answered" }>[] => all.flatMap((f) => (f.landed.t === "answered" ? [f.landed] : []));
@@ -1015,7 +1040,9 @@ const STREAMED: readonly (readonly [string, string])[] = [
   ["POST", "/v1/tokens"],
   ["POST", "/v1/tokens/revoke"],
   ["PUT", "/v1/flags"],
-  ["PUT", "/v1/accounts/fuzz/flags"],
+  ["PUT", "/v1/accounts/internal-fuzz/flags"],
+  ["POST", "/v1/accounts"],
+  ["POST", "/v1/accounts/internal-fuzz/import"],
 ];
 
 test("fuzz: a body that stalls, breaks off, never ends or drips is answered, never left hanging", async () => {
@@ -1025,7 +1052,7 @@ test("fuzz: a body that stalls, breaks off, never ends or drips is answered, nev
   const fired = await Promise.all(
     STREAMED.flatMap(([method, path]) =>
       STREAMS.map(async ([note, make]) => {
-        const token = path === "/v1/tokens/revoke" ? victim : path.endsWith("/flags") ? TEST_MAGIC_TOKEN : world.tokens.full;
+        const token = path === "/v1/tokens/revoke" ? victim : path.endsWith("/flags") || path.startsWith("/v1/accounts") ? TEST_MAGIC_TOKEN : world.tokens.full;
         const landed = await land(new Request(`${ORIGIN}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": "streamed" }, body: make() }));
         return { line: `${method} ${path} with ${note} -> ${landed.t === "answered" ? `${landed.status} ${clip(landed.text, 120)}` : landed.t}`, broke: verdict(landed, method), status: landed.t === "answered" ? landed.status : 0 };
       }),
@@ -1058,7 +1085,7 @@ test("after the fuzz, everything stored reads back", async () => {
     const comments = await get(token, `/v1/namespaces/fz/issues/${key}/comments?per_page=100`);
     return issue.status === 200 && comments.status === 200 ? done : [...done, `${key}: issue ${issue.status}, comments ${comments.status}`];
   }, Promise.resolve([]));
-  const others = await Promise.all(["/v1/namespaces/fz", "/v1/namespaces/fz-arch", "/v1/namespaces?per_page=100", "/v1/namespaces/fz-arch/issues?state=all", "/v1/namespaces/fz/audit"].map(async (path) => `${path}: ${(await get(token, path)).status}`));
+  const others = await Promise.all(["/v1/namespaces/fz", "/v1/namespaces/fz-arch", "/v1/namespaces?per_page=100", "/v1/namespaces/fz-arch/issues?state=all"].map(async (path) => `${path}: ${(await get(token, path)).status}`));
   say(`FUZZ ${JSON.stringify({ fuzz: "aftermath", issues_read_back: keys.length, unreadable: reads })}`);
   expect(reads, "issues that were listed and could not be read").toEqual([]);
   expect(others.filter((line) => !line.endsWith(": 200"))).toEqual([]);

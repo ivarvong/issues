@@ -7,8 +7,10 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { array, json, object, str } from "../src/core/decode.ts";
 import { andThen, getOr, map, option } from "../src/core/option.ts";
+import { deployment } from "../ops/deployment.ts";
 
-const ACCOUNT = "5ad2236b39de4c8bd8f6270ea63f3ea9";
+const { account, bucket } = deployment(process.env);
+const OWNER = "internal-smoke"; // whose namespace this repairs
 const base = getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787");
 const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
 const namespace = getOr(option(process.argv[2]), "");
@@ -17,8 +19,8 @@ const basinToken = readFileSync(getOr(option(process.env["BASIN_TOKEN_FILE"]), `
 
 const behind = async (): Promise<readonly string[]> => {
   const query = `SELECT key FROM (SELECT key, indexed, row_number() OVER (PARTITION BY key ORDER BY revision DESC, ts DESC) AS n
-    FROM issues.events WHERE kind = 'issue' AND namespace = '${namespace.replaceAll("'", "")}') WHERE n = 1 AND NOT indexed`;
-  const res = await fetch(`https://api.sql.cloudflarestorage.com/api/v1/accounts/${ACCOUNT}/basin-sql/query/issues-events`, {
+    FROM issues.events WHERE kind = 'issue' AND account_id = '${OWNER}' AND namespace = '${namespace.replaceAll("'", "")}') WHERE n = 1 AND NOT indexed`;
+  const res = await fetch(`https://api.sql.cloudflarestorage.com/api/v1/accounts/${account}/basin-sql/query/${bucket}`, {
     method: "POST",
     headers: { authorization: `Bearer ${basinToken}`, "content-type": "application/json" },
     body: JSON.stringify({ query }),
@@ -30,7 +32,7 @@ const behind = async (): Promise<readonly string[]> => {
 const call = ({ token, method, path, body }: Readonly<{ token: string; method: string; path: string; body: string }>): Promise<Response> =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(body === "" ? {} : { body }) });
 
-const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account: "internal-smoke", scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }) });
+const minted = await call({ token: magic, method: "POST", path: "/v1/tokens", body: JSON.stringify({ account_id: OWNER, scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 3600 }) });
 const token = getOr(map(andThen(json(await minted.text()), object({ token: str })), (b) => b.token), "");
 
 const keys = await behind();

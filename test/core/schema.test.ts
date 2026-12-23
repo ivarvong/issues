@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
 
-type Tree = Readonly<{ epoch: string; issue: string; steps: string }>;
-const SHIPPED: Tree = { epoch: "9", issue: "one INTEGER PRIMARY KEY CHECK (one = 1), title TEXT NOT NULL", steps: "" };
+type Tree = Readonly<{ issue_name: string; issue: string; steps: string }>;
+const SHIPPED: Tree = { issue_name: "ns_1/fix-login", issue: "one INTEGER PRIMARY KEY CHECK (one = 1), title TEXT NOT NULL", steps: "" };
 const PRIORITY = '{ name: "issue-priority", table: "issue", column: "priority", statements: ["ALTER TABLE issue ADD COLUMN priority INTEGER NOT NULL DEFAULT 3"] }';
 
 const gate = (root: string, tree: Tree, write: boolean): Readonly<{ status: number; said: string }> => {
-  writeFileSync(join(root, "src/core/names.ts"), `const EPOCH = "${tree.epoch}";\nexport const name = EPOCH;\n`);
+  writeFileSync(join(root, "src/core/names.ts"), `export const EXAMPLES = { IssueDO: "${tree.issue_name}" };\n`);
   writeFileSync(join(root, "src/do/issue.ts"), `export const DDL = \`CREATE TABLE IF NOT EXISTS issue (${tree.issue})\`;\n`);
   writeFileSync(join(root, "src/do/migrations.ts"), `export const MIGRATIONS = [${tree.steps}];\n`);
   const ran = spawnSync(process.execPath, [resolve("bin/schema.ts"), "--root", root, ...(write ? ["--write"] : [])], { encoding: "utf8" });
@@ -25,11 +25,11 @@ const shipped = (): string => {
   return root;
 };
 
-test("the schema gate: the epoch is frozen, a shipped shape changes only by a step, and a shipped step never changes", () => {
+test("the schema gate: object names are frozen, a shipped shape changes only by a step, and a shipped step never changes", () => {
   const root = shipped();
   expect(gate(root, SHIPPED, false).status).toBe(0);
-  // The epoch moved: every stored object would be out of reach. Not even --write records it.
-  expect(gate(root, { ...SHIPPED, epoch: "10" }, true)).toMatchObject({ status: 1, said: expect.stringContaining("frozen") as unknown });
+  // An object's name moved: everything stored under the old one would be out of reach. Not even --write records it.
+  expect(gate(root, { ...SHIPPED, issue_name: "issue:ns_1/fix-login" }, true)).toMatchObject({ status: 1, said: expect.stringContaining("frozen") as unknown });
   // A CREATE statement changed and nothing migrates the objects written before.
   const widened = `${SHIPPED.issue}, priority INTEGER NOT NULL DEFAULT 3`;
   expect(gate(root, { ...SHIPPED, issue: widened }, true)).toMatchObject({ status: 1, said: expect.stringContaining("no migration step") as unknown });

@@ -5,7 +5,7 @@ import { expect, test } from "vitest";
 import { object, str } from "../../src/core/decode.ts";
 import { getOr, map, none } from "../../src/core/option.ts";
 import type { Touched } from "../../src/core/types.ts";
-import { call, get, header, idem, mint, read, send, world } from "../support/client.ts";
+import { accountId, call, get, header, idem, mint, read, send, world } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -18,14 +18,14 @@ const count = (touched: Touched): Counts => {
 const MISSING: Counts = { issue: -1, namespace: -1, shard: -1, config: -1 };
 const direct = (got: Got): Counts => getOr(map(got.touched, count), MISSING);
 
-test("minting a token touches the account config object once, to record the mint, by any route", async () => {
-  const minted = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "acme", scope: "*", actions: ["read", "mint"], ttl_seconds: 600 });
+test("minting a token touches the account object once, to record the mint, by any route", async () => {
+  const minted = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account_id: await accountId("acme"), scope: "*", actions: ["read", "mint"], ttl_seconds: 600 });
   const token = getOr(map(read(minted, object({ token: str })), (b) => b.token), "");
   const again = await send(token, "POST", "/v1/tokens", { scope: "*", actions: ["read"], ttl_seconds: 60 });
   expect([minted.status, direct(minted), again.status, direct(again)]).toEqual([201, { issue: 0, namespace: 0, shard: 0, config: 1 }, 201, { issue: 0, namespace: 0, shard: 0, config: 1 }]);
 });
 
-test("revoking a token touches the account config object once", async () => {
+test("revoking a token touches the account object once", async () => {
   const w = await world("ledger-revoke");
   const revoked = await send(w.token, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:00.000Z" });
   expect([revoked.status, direct(revoked)]).toEqual([200, { issue: 0, namespace: 0, shard: 0, config: 1 }]);
@@ -100,10 +100,10 @@ test("namespaces: create and archive touch one namespace object and at most one 
   });
 });
 
-test("a list fan-out reads each shard of the pool and touches no entity or config object", async () => {
+test("a list fan-out reads each shard of the pool and touches no entity or account object", async () => {
   const w = await world("ledger-list");
   await send(w.token, "PUT", `${w.namespace}/issues/one`, { title: "One" }, idem("a"));
-  const lists = await Promise.all([get(w.token, `${w.namespace}/issues?state=all`), get(w.token, `${w.namespace}/issues?per_page=0`), get(w.token, "/v1/namespaces")]);
+  const lists = await Promise.all([get(w.token, `${w.namespace}/issues?state=all`), get(w.token, `${w.namespace}/issues?per_page=1`), get(w.token, "/v1/namespaces")]);
   lists.forEach((got) => {
     const shards = getOr(map(got.touched, (ts) => ts.filter((t) => t.via === "direct" && t.cls === "shard").map((t) => t.name)), []);
     expect([got.status, { ...direct(got), shard: 0 }]).toEqual([200, { issue: 0, namespace: 0, shard: 0, config: 0 }]);
@@ -112,7 +112,7 @@ test("a list fan-out reads each shard of the pool and touches no entity or confi
   });
 });
 
-test("no issue path calls a namespace or config object, whatever the outcome", async () => {
+test("no issue path calls a namespace or account object, whatever the outcome", async () => {
   const w = await world("ledger-sweep");
   const at = `${w.namespace}/issues/one`;
   const answers = [
@@ -138,10 +138,10 @@ test("feature flags: a request reads the flag records through the cache, never d
   const first = await get(token, "/v1/namespaces/absent");
   const config = getOr(map(first.touched, (ts) => ts.filter((t) => t.cls === "config")), []);
   expect([first.status, direct(first).config, config.length >= 1, config.every((t) => t.via === "cache_miss")]).toEqual([404, 0, true, true]);
-  // The operator reads the three replicas of the ruleset, and one account's config object.
+  // The operator reads the three replicas of the ruleset, and one account's object.
   const ruleset = await get(TEST_MAGIC_TOKEN, "/v1/flags");
   const replicas = getOr(map(ruleset.touched, (ts) => ts.filter((t) => t.via === "direct").map((t) => t.name).toSorted()), []);
   expect([ruleset.status, replicas, direct(ruleset)]).toEqual([200, ["flags-0", "flags-1", "flags-2"], { issue: 0, namespace: 0, shard: 0, config: 3 }]);
-  const account = await get(TEST_MAGIC_TOKEN, "/v1/accounts/ledger-flags/flags");
+  const account = await get(TEST_MAGIC_TOKEN, `/v1/accounts/${await accountId("ledger-flags")}/flags`);
   expect([account.status, direct(account)]).toEqual([200, { issue: 0, namespace: 0, shard: 0, config: 1 }]);
 });
