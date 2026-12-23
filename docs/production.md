@@ -53,7 +53,7 @@ Is there anything worth moving? The old Worker cannot list its accounts. Its Ana
 
 An export with each account's token (step 4, first command) says what is in it, and changes nothing. **If that is nothing worth keeping, launch empty**: go to "Open it", and leave the old Worker up for as long as anyone wants to read it.
 
-Otherwise do steps 4 and 5 once with nothing frozen, into an account with a throwaway name, to learn how long they take and to see `IDENTICAL`: the first export twice, `--before` and `--after` naming the same file. What a rehearsal on one machine gave, the old code to the new, 1,000 issues, with an import killed half way and run again:
+Otherwise rehearse it, with nothing frozen: step 4's first export, then step 5 with `--rehearsal` in place of `--after=after.ndjson` and a throwaway `--name`. It says how long the move takes, and must end in `IDENTICAL`. What a full run, freeze included, on one machine gave, the old code to the new, 1,000 issues, with an import killed half way and run again:
 
 | Step | Took |
 |---|---|
