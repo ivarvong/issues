@@ -1,12 +1,16 @@
 // The invariant queries, run against Workers Observability in production, and the SLO, from Analytics Engine.
-//   node bin/q.ts [minutes]          (default: the last 30 minutes)
+//   node --env-file=.env bin/q.ts [minutes]          (default: the last 30 minutes)
 // The first five claims must count zero. The rest are measurements.
 import { execFileSync, spawnSync } from "node:child_process";
 import { anything, array, int, intText, json, maybe, num, object, str } from "../src/core/decode.ts";
 import type { Option } from "../src/core/option.ts";
 import { andThen, getOr, head, map, match, none, option, orElse, when } from "../src/core/option.ts";
-import { COLUMN, DATASET } from "../src/requests.ts";
+import type { Count } from "../src/core/slo.ts";
+import { MIN_BAD, OBJECTIVE, RULES, burnOf, fires } from "../src/core/slo.ts";
+import { COLUMN } from "../src/requests.ts";
+import { deployment } from "../ops/deployment.ts";
 
+const { worker: WORKER, dataset: DATASET } = deployment(process.env);
 const minutes = Number(getOr(option(process.argv[2]), "30"));
 const to = Date.now();
 const from = to - minutes * 60_000;
@@ -21,7 +25,7 @@ const f = (key: string, operation: string, value: string | number | boolean): Fi
   type: Number.isFinite(value) ? "number" : value === true || value === false ? "boolean" : "string",
   value,
 });
-const SPANS = [f("$metadata.service", "eq", "issues"), f("$metadata.type", "eq", "span")];
+const SPANS = [f("$metadata.service", "eq", WORKER), f("$metadata.type", "eq", "span")];
 const count: Calc = { operator: "count", alias: "n" };
 
 let failures = 0;
@@ -30,7 +34,7 @@ const result = object({ calculations: array(object({ alias: str, aggregates: arr
 type Query = Readonly<{ filters: readonly Filter[]; calculations: readonly Calc[]; groupBy: readonly string[]; since: number }>;
 // Most figures come from request spans. A line written after its request has answered (an event-stream send,
 // an alarm) is a log, not a span attribute, and is counted with `logged`.
-const LOGS = [f("$metadata.service", "eq", "issues")];
+const LOGS = [f("$metadata.service", "eq", WORKER)];
 const query = (base: readonly Filter[], { filters, calculations, groupBy, since }: Query): ReadonlyMap<string, number> => {
   const body = {
     queryId: "adhoc",
@@ -67,13 +71,13 @@ const zero: readonly (readonly [string, readonly Filter[]])[] = [
   ["a write touches at most one shard", [f("op", "in", "issue.create,issue.patch"), f("touch.shard", "gt", 1)]],
   // A 500 is a bug, always. The only 5xx the service may answer is a bounded 503.
   ["no 5xx other than 503", [f("status", "gte", 500), f("status", "neq", 503)]],
-  // Since 2026-12-07 02:40 UTC every mint is recorded in its account's config object (recordMint), and that call
+  // Since 2026-12-07 02:40 UTC every mint is recorded in its account's object (recordMint), and that call
   // is a mint's only touch (src/entry/gateway.ts `mintToken`: touched is the record's one config touch; the
   // authentication's touches are not added). A refused mint touches nothing. So 0 or 1, never more.
   ["a token mint touches at most its account's config", [f("op", "eq", "token.mint"), f("touch.total", "gt", 1)]],
 ];
 
-console.log(`issues.ivar.workers.dev, last ${minutes} min\n`);
+console.log(`${WORKER}, last ${minutes} min\n`);
 const requests = run({ filters: [{ key: "op", operation: "exists", type: "string" }], calculations: [count], groupBy: ["op"], since: from });
 console.log(`requests by op: ${[...requests].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  ")}\n`);
 
@@ -85,18 +89,17 @@ const broken = zero.map(([claim, filters]) => {
 
 // ---- the SLO -----------------------------------------------------------------------------------------
 // SLI: the share of requests the service answered without a server error. A 4xx is the client's and counts
-// as good; any 5xx is bad. SLO: 99.9% while in alpha (set 2026-12-05; 99.99% is the target at release) over a
+// as good; any 5xx is bad. SLO: 99.9% (set 2026-12-05, with 99.99% as the target later) over a
 // rolling 7 days, with a 30-day line beside it. The error budget is the 0.1% that may fail. The SLI and the
 // budget come from Analytics Engine (three months of data, SQL); Workers Observability (seven days) is the
 // fallback when that cannot be read, and the source of the burn-rate alerts.
-// Burn rate is how fast the budget is being spent: 1 means exactly on budget.
-// Alerts are the standard multi-window pair: page when a long and a short window both burn fast.
-const SLO = 0.999;
+// Burn rate is how fast the budget is being spent: 1 means exactly on budget. The objective, the rules that page and
+// what they mean are src/core/slo.ts; the service evaluates them itself (src/entry/alerts.ts).
 const DAY = 1440;
 const REQUESTS: readonly Filter[] = [{ key: "status", operation: "exists", type: "number" }, { key: "op", operation: "exists", type: "string" }];
 // Tooling (smoke, canary, sweeps) runs under accounts named internal-*. The SLO is judged on everything; the
 // customer line leaves those accounts out, so a quiet customer is not hidden behind healthy canary traffic.
-const INTERNAL = f("account", "starts_with", "internal-");
+const INTERNAL = f("account_id", "starts_with", "internal-");
 // Fault injection (docs/chaos.md): a request a fault rule was armed for carries `fault.armed` on its wide
 // event. An experiment on an internal account is expected to fail requests, and must not page anybody or
 // spend the budget: those requests are counted on a line of their own and left out of the SLI and the burn.
@@ -115,7 +118,7 @@ const sli = (mins: number): Sli => {
   return {
     all,
     bad,
-    burn: all === 0 ? 0 : bad / all / (1 - SLO),
+    burn: burnOf({ all, bad }),
     internal: tally([...REQUESTS, INTERNAL], since) - getOr(option(experiment), 0),
     internal_bad: tally([...REQUESTS, INTERNAL, BAD], since) - getOr(option(experiment_bad), 0),
     faulted: getOr(option(faulted), 0),
@@ -124,17 +127,17 @@ const sli = (mins: number): Sli => {
     experiment_bad: getOr(option(experiment_bad), 0),
   };
 };
-const burnOf = (all: number, bad: number): number => (all === 0 ? 0 : bad / all / (1 - SLO));
-const alerts: readonly (readonly [string, number, number, number])[] = [
-  ["page  ", 60, 5, 14.4], // 2% of a 30-day budget in an hour
-  ["ticket", 360, 30, 6], // 5% in six hours
-];
-// The burn-rate alerts stay on Workers Observability: their short windows are 5 and 30 minutes, and an
-// Analytics Engine point took 47 to 70 s to become visible when measured (notebook, 2026-12-05 19:20 UTC).
-const fired = alerts.map(([name, long, short, limit]) => {
-  const [l, sh] = [sli(long), sli(short)];
-  const on = l.burn > limit && sh.burn > limit;
-  console.log(`${on ? "FIRE" : "ok  "} ${name} burn ${l.burn.toFixed(1)}x over ${long} min, ${sh.burn.toFixed(1)}x over ${short} min (fires above ${limit}x on both)`);
+// The rules the service pages by (src/core/slo.ts), on the same requests: customers' alone, a widened fault's included.
+// Read here from Workers Observability and not from Analytics Engine: an Analytics Engine point took 47 to 70 s to
+// become visible when measured (notebook, 2026-12-05 19:20 UTC), and this is asked about the last minutes.
+const customers = (mins: number): Count => {
+  const all = sli(mins);
+  return { all: all.all - all.internal, bad: all.bad - all.internal_bad };
+};
+const fired = RULES.map((rule) => {
+  const [long, short] = [customers(rule.long_minutes), customers(rule.short_minutes)];
+  const on = fires(rule, { long, short });
+  console.log(`${on ? "FIRE" : "ok  "} ${rule.severity.padEnd(6)} customers' burn ${burnOf(long).toFixed(1)}x over ${rule.long_minutes} min (${long.bad} bad), ${burnOf(short).toFixed(1)}x over ${rule.short_minutes} min (fires from ${rule.burn}x on both, and ${MIN_BAD} bad)`);
   return on;
 });
 
@@ -143,14 +146,12 @@ type Slo = Readonly<{ label: string; source: string; sli: Sli; bad_by_op: string
 const days = (mins: number): string => (mins / DAY).toFixed(1);
 const utc = (ms: number): string => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 
-// From Workers Observability, which keeps 7 days. The service took its first request on 2026-12-05: until it
-// is a week old the window is its whole life, and the label says how long that is.
-const LAUNCH = Date.parse("2026-12-05T16:18:00Z");
+// From Workers Observability, which keeps 7 days.
 const observed = (): Slo => {
-  const mins = Math.min(7 * DAY, Math.floor((to - LAUNCH) / 60_000));
+  const mins = 7 * DAY;
   const by = run({ filters: [...REQUESTS, BAD], calculations: [count], groupBy: ["op"], since: to - mins * 60_000 });
   return {
-    label: mins === 7 * DAY ? "over 7 days" : `over ${days(mins)} days (since launch; 7-day window from ${utc(LAUNCH + 7 * DAY * 60_000)})`,
+    label: "over 7 days (or since the first request, if that is later)",
     source: "Workers Observability",
     sli: sli(mins),
     bad_by_op: [...by].map(([k, v]) => `${k.replace("n ", "")}=${v}`).join("  "),
@@ -187,7 +188,7 @@ const analysed = (start: number): Option<Slo> => {
   const fields = Object.entries(SPLIT).map(([name, condition]) => `sumIf(_sample_interval, ${condition}) AS ${name}`);
   const sums = andThen(andThen(sql(`SELECT ${fields.join(", ")} FROM ${DATASET} WHERE ${within(start)}`), head), counts);
   const by = andThen(sql(`SELECT ${COLUMN.op} AS op, sum(_sample_interval) AS n FROM ${DATASET} WHERE ${within(start)} AND ${FAILED} GROUP BY op ORDER BY n DESC`), (rows) => array(object({ op: str, n: counted }))(rows));
-  return andThen(sums, (s) => map(by, (ops) => ({ label: "", source: "Analytics Engine", sli: { ...s, burn: burnOf(s.all, s.bad) }, bad_by_op: ops.map((o) => `${o.op}=${o.n}`).join("  ") })));
+  return andThen(sums, (s) => map(by, (ops) => ({ label: "", source: "Analytics Engine", sli: { ...s, burn: burnOf(s) }, bad_by_op: ops.map((o) => `${o.op}=${o.n}`).join("  ") })));
 };
 // When the dataset's data begins; none when it holds nothing yet or cannot be read.
 const begun = andThen(andThen(sql(`SELECT toUnixTimestamp(min(timestamp)) AS first, sum(_sample_interval) AS n FROM ${DATASET}`), head), (row) =>
@@ -209,9 +210,9 @@ const week = match(fromAnalytics(7 * DAY), {
 });
 
 const sloLine = (slo: Slo): string => {
-  const budget = slo.sli.all * (1 - SLO);
+  const budget = slo.sli.all * (1 - OBJECTIVE);
   const availability = slo.sli.all === 0 ? 1 : 1 - slo.sli.bad / slo.sli.all;
-  return `${slo.sli.bad <= budget ? "ok  " : "FAIL"} SLO ${SLO * 100}% ${slo.label}: ${(availability * 100).toFixed(4)}%   ${slo.sli.bad} bad of ${slo.sli.all}   budget ${budget.toFixed(1)}, ${((slo.sli.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent   (${slo.source})`;
+  return `${slo.sli.bad <= budget ? "ok  " : "FAIL"} SLO ${OBJECTIVE * 100}% ${slo.label}: ${(availability * 100).toFixed(4)}%   ${slo.sli.bad} bad of ${slo.sli.all}   budget ${budget.toFixed(1)}, ${((slo.sli.bad / Math.max(budget, 1e-9)) * 100).toFixed(0)}% spent   (${slo.source})`;
 };
 // The 30-day line once the data is older than the 7-day window; until then it would repeat the line above.
 const month = lasted > 7 * DAY ? fromAnalytics(30 * DAY) : none;

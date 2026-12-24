@@ -11,6 +11,6 @@ set -eu
 REQUESTS="${REQUESTS:-300}"
 CONCURRENCY="${CONCURRENCY:-8}"
 [ "$REQUESTS" -le 300 ] || [ "${LOAD:-no}" = "yes" ] || { echo "REQUESTS above 300 needs LOAD=yes"; exit 1; }
-pnpm exec cf deploy >/dev/null
+node --env-file=.env bin/configured.ts pnpm exec cf deploy >/dev/null
 sleep 20 # both versions answer for a while after a deploy
 REQUESTS="$REQUESTS" CONCURRENCY="$CONCURRENCY" node --env-file=.env bin/sweep.ts

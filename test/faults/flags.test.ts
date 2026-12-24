@@ -18,7 +18,7 @@ import * as names from "../../src/core/names.ts";
 import { LIMITS } from "../../src/core/pool.ts";
 import type { Site } from "../../src/rpc.ts";
 import { addressOf, door, send as rpcSend } from "../../src/rpc.ts";
-import { call, errorCode, get, header, idem, mint, read, send } from "../support/client.ts";
+import { accountId, call, errorCode, get, header, idem, mint, read, send } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -131,8 +131,8 @@ test("a read of either record that never answers costs the request its bound and
   // Awake first, straight at the objects and not through a request (which would leave this isolate holding the
   // account's overrides): the account's object and the namespace's. A first call to a sleeping object can take
   // over a second on a busy machine, and the bound below is the flag reads', not a wake's.
-  const account = names.account("flag-faults-bound");
-  await exports.AccountConfigDO.getByName(getOr(map(account, names.accountName), "")).getRevocations();
+  const account = names.accountId(await accountId("flag-faults-bound"));
+  await exports.AccountDO.getByName(getOr(map(account, names.accountName), "")).getRevocations();
   await exports.NamespaceDO.getByName(getOr(andThen(account, (owner) => map(names.namespace("main"), (namespace) => names.namespaceName(owner, namespace))), "")).get();
   const lines = logged();
   inject(["flags", "overrides"], "stall");
@@ -152,7 +152,7 @@ test("hedge_entity_reads off for an account: a slow read of its issue is sent on
     await call(token, "PUT", "/v1/namespaces/main", none, idem("main"));
     await create(token, "main", "one");
   }));
-  const written = await send(TEST_MAGIC_TOKEN, "PUT", "/v1/accounts/flag-faults-unhedged/flags", { flags: { hedge_entity_reads: { account: false } } }, { "if-match": '"0"' });
+  const written = await send(TEST_MAGIC_TOKEN, "PUT", `/v1/accounts/${await accountId("flag-faults-unhedged")}/flags`, { flags: { hedge_entity_reads: { account: false } } }, { "if-match": '"0"' });
   expect(written.status).toBe(200);
   // every call to an issue object answers after 300 ms: later than a read's hedge (100 ms), well inside its bound (1 s)
   const sent = { entity: 0 };

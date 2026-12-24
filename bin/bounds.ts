@@ -1,5 +1,5 @@
 // Every RPC's bound against how long the call really takes, and version skew, from Workers Observability.
-//   node bin/bounds.ts [minutes]     (default: the last 60 minutes)
+//   node --env-file=.env bin/bounds.ts [minutes]     (default: the last 60 minutes)
 // Every call writes one `rpc.call` line (src/rpc.ts for the calls that predate the RPC library, src/rpc/client.ts
 // for the library's): `site`, `object` and `kind` (the object class and the message kind, for library calls; a
 // config read's kind otherwise), `took_ms`, `bound_ms`, `outcome`, and the build ids of both sides.
@@ -9,7 +9,9 @@
 import { execFileSync } from "node:child_process";
 import { array, json, num, object, str } from "../src/core/decode.ts";
 import { andThen, getOr, lookup, option } from "../src/core/option.ts";
+import { deployment } from "../ops/deployment.ts";
 
+const WORKER = deployment(process.env).worker;
 const minutes = Number(getOr(option(process.argv[2]), "60"));
 const to = Date.now();
 type Group = Readonly<{ type: "string" | "number"; value: string }>;
@@ -23,7 +25,7 @@ const query = (groupBys: readonly Group[], calculations: readonly Calculation[])
     timeframe: { from: to - minutes * 60_000, to },
     view: "calculations",
     limit: 500,
-    parameters: { filters: [{ key: "$metadata.service", operation: "eq", type: "string", value: "issues" }, { key: "span", operation: "eq", type: "string", value: "rpc.call" }], calculations, groupBys },
+    parameters: { filters: [{ key: "$metadata.service", operation: "eq", type: "string", value: WORKER }, { key: "span", operation: "eq", type: "string", value: "rpc.call" }], calculations, groupBys },
   };
   const out = execFileSync("npx", ["cf", "o11y", "telemetry", "query", "--body", JSON.stringify(body)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   const cells = getOr(andThen(json(out), result), { calculations: [] }).calculations.flatMap((c) => c.aggregates.map((a) => ({ key: a.groupKey, alias: c.alias, value: a.value })));

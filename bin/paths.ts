@@ -14,7 +14,9 @@ import type { Decoder } from "../src/core/decode.ts";
 import { array, bool, int, json, maybe, num, object, record, str } from "../src/core/decode.ts";
 import type { Option } from "../src/core/option.ts";
 import { andThen, find, getOr, head, last, lookup, map, match, none, nullable, option, orElse, some, somes } from "../src/core/option.ts";
+import { deployment } from "../ops/deployment.ts";
 
+const WORKER = deployment(process.env).worker;
 type Scalar = string | number | boolean;
 type Flat = Readonly<Record<string, Scalar>>;
 type Bag = Readonly<Record<string, unknown>>;
@@ -63,7 +65,7 @@ const unique = <T>(xs: readonly T[]): readonly T[] => [...new Set(xs)];
 
 // Nothing secret is written: no token, no Authorization header, no account id, no client location.
 const secrets = new Set<string>([magic]);
-const DROP = ["authorization", "account", "geo", "asn", "token"];
+const DROP = ["authorization", "account", "account_id", "geo", "asn", "token"];
 const prune = (u: unknown): unknown =>
   Array.isArray(u)
     ? u.map(prune)
@@ -93,6 +95,7 @@ const etagAs = (name: string): Path["save"] => (got) => ({ [name]: getOr(option(
 const nextPage = (got: Got): Flat => ({ next: getOr(map(option(/<https?:\/\/[^/]+([^>]+)>/.exec(getOr(option(got.headers.get("link")), ""))), (m) => String(m[1])), "") });
 
 const NAMESPACE = `/v1/namespaces/${run_id}`;
+const AUDITED = "/v1/accounts/internal-smoke/namespaces"; // the audit is the operator's, not the account's
 const FIX = `${NAMESPACE}/issues/fix-login`;
 const BURST = `${run_id}-burst`;
 const QUIET = { "touch.total": 0, "calls.IssueDO": 0, "calls.NamespaceDO": 0, "calls.IndexShard": 0 };
@@ -101,24 +104,24 @@ const WROTE = ["issue.transition", "IndexShard.put", "shard.put"];
 // A fresh object has no send in flight, so its first revision's stream.send is its own. Later revisions may ride on
 // an earlier request's send (one send at a time per object), so only creates require the line.
 const CREATED = [...WROTE, "stream.send"];
-// A mint that issues a token is recorded in the account's config object first: one call, nothing else.
-const RECORDED = { ...QUIET, "touch.total": 1, "touch.config": 1, "calls.AccountConfigDO": 1 };
+// A mint that issues a token is recorded in the account's object first: one call, nothing else.
+const RECORDED = { ...QUIET, "touch.total": 1, "touch.config": 1, "calls.AccountDO": 1 };
 const mint = ({ scope, actions, ttl_seconds, auth, account }: Readonly<{ scope: string; actions: readonly string[]; ttl_seconds: number; auth: string; account: Flat }>): Req =>
   SEND({ method: "POST", path: "/v1/tokens", body: { ...account, scope, actions, ttl_seconds }, headers: {}, auth });
 
 const table: readonly Path[] = [
   // ---- tokens
-  path({ id: "token-mint-magic-201", group: "token", claim: "A magic token mints an account token. Minting verifies, signs and records the mint in the account's config object: one call, and no other object.", expect: { status: 201, op: "token.mint", ...RECORDED }, needs: [], send: () => mint({ scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 3600, auth: "magic", account: { account: "internal-smoke" } }), save: tokenOf("admin") }),
-  path({ id: "token-mint-narrow-201", group: "token", claim: "A token mints a narrower token (one issue, read only). The only object called is the account's config object, which records it.", expect: { status: 201, op: "token.mint", ...RECORDED }, needs: [], send: () => mint({ scope: `${run_id}/fix-login`, actions: ["read"], ttl_seconds: 1800, auth: "admin", account: {} }), save: tokenOf("narrow") }),
+  path({ id: "token-mint-magic-201", group: "token", claim: "A magic token mints an account token. Minting verifies, signs and records the mint in the account's object: one call, and no other object.", expect: { status: 201, op: "token.mint", ...RECORDED }, needs: [], send: () => mint({ scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 3600, auth: "magic", account: { account_id: "internal-smoke" } }), save: tokenOf("admin") }),
+  path({ id: "token-mint-narrow-201", group: "token", claim: "A token mints a narrower token (one issue, read only). The only object called is the account's object, which records it.", expect: { status: 201, op: "token.mint", ...RECORDED }, needs: [], send: () => mint({ scope: `${run_id}/fix-login`, actions: ["read"], ttl_seconds: 1800, auth: "admin", account: {} }), save: tokenOf("narrow") }),
   path({ id: "token-mint-short-201", group: "token", claim: "A token with a one-second lifetime can be minted; its expiry is a claim inside the token.", expect: { status: 201, op: "token.mint", ...RECORDED }, needs: [], send: () => mint({ scope: "*", actions: ["read"], ttl_seconds: 1, auth: "admin", account: {} }), save: tokenOf("short") }),
   path({ id: "token-mint-victim-201", group: "token", claim: "A token minted to be revoked later in this run.", expect: { status: 201, op: "token.mint", ...RECORDED }, needs: [], send: () => mint({ scope: "*", actions: ["read"], ttl_seconds: 1800, auth: "admin", account: {} }), save: tokenOf("victim") }),
   path({ id: "token-mint-escalation-403", group: "token", claim: "A token cannot mint more than it holds: a lifetime beyond its own expiry is refused.", expect: { status: 403, outcome: "403", op: "token.mint", ...QUIET }, needs: [], send: () => mint({ scope: "*", actions: ["read"], ttl_seconds: 7200, auth: "admin", account: {} }), save: keep }),
   path({ id: "token-mint-without-mint-action-403", group: "token", claim: "A token without the mint action cannot mint at all.", expect: { status: 403, outcome: "403", op: "token.mint", ...QUIET }, needs: [], send: () => mint({ scope: `${run_id}/fix-login`, actions: ["read"], ttl_seconds: 60, auth: "narrow", account: {} }), save: keep }),
   path({ id: "token-mint-invalid-400", group: "token", claim: "A mint request with no actions is invalid.", expect: { status: 400, op: "token.mint", ...QUIET }, needs: [], send: () => mint({ scope: "*", actions: [], ttl_seconds: 60, auth: "admin", account: {} }), save: keep }),
   path({ id: "token-mint-invalid-body-400", group: "token", claim: "A mint request whose body does not decode is invalid.", expect: { status: 400, op: "token.mint", ...QUIET }, needs: [], send: () => SEND({ method: "POST", path: "/v1/tokens", body: { scope: 7 }, headers: {}, auth: "admin" }), save: keep }),
-  path({ id: "token-magic-non-mint-403", group: "token", claim: "A magic token only mints: it has no account, so every other route refuses it before any object is called.", expect: { status: 403, outcome: "403", op: "namespace.list", ...QUIET }, needs: [], send: () => GET("/v1/namespaces", {}, "magic"), save: keep }),
-  path({ id: "token-garbage-401", group: "token", claim: "A token that does not verify is refused at the gateway. Nothing is called.", expect: { status: 401, outcome: "401", op: "issue.get", ...QUIET, "calls.AccountConfigDO": 0 }, needs: [], send: () => GET(FIX, {}, "garbage"), save: keep }),
-  path({ id: "token-missing-401", group: "token", claim: "A request with no Authorization header is refused at the gateway. Nothing is called.", expect: { status: 401, outcome: "401", op: "issue.get", ...QUIET, "calls.AccountConfigDO": 0 }, needs: [], send: () => GET(FIX, {}, "none"), save: keep }),
+  path({ id: "token-magic-non-mint-403", group: "token", claim: "A magic token has no account, so every route that needs one refuses it before any object is called.", expect: { status: 403, outcome: "403", op: "namespace.list", ...QUIET }, needs: [], send: () => GET("/v1/namespaces", {}, "magic"), save: keep }),
+  path({ id: "token-garbage-401", group: "token", claim: "A token that does not verify is refused at the gateway. Nothing is called.", expect: { status: 401, outcome: "401", op: "issue.get", ...QUIET, "calls.AccountDO": 0 }, needs: [], send: () => GET(FIX, {}, "garbage"), save: keep }),
+  path({ id: "token-missing-401", group: "token", claim: "A request with no Authorization header is refused at the gateway. Nothing is called.", expect: { status: 401, outcome: "401", op: "issue.get", ...QUIET, "calls.AccountDO": 0 }, needs: [], send: () => GET(FIX, {}, "none"), save: keep }),
 
   // ---- namespaces, and what must happen before the namespace exists
   path({ id: "namespace-get-missing-404", group: "namespace", claim: "Reading a namespace that does not exist calls its object once and writes nothing.", expect: { status: 404, outcome: "not_found", op: "namespace.get", "touch.namespace": 1, "touch.total": 1, "calls.NamespaceDO": 1, "calls.IndexShard": 0, "sql.writes": 0 }, needs: ["NamespaceDO.get"], send: () => GET(`${NAMESPACE}-missing`), save: keep }),
@@ -181,7 +184,6 @@ const table: readonly Path[] = [
   path({ id: "list-first-200", group: "list", claim: "The first list of a namespace misses the cache: ListEntry fans out to every shard of the pool (2) and merges. No issue object is called.", expect: { status: 200, outcome: "ok", op: "issue.list", "cache.status": "MISS", "touch.shard": 2, "touch.issue": 0, "touch.namespace": 0, "touch.config": 0, "pool.k": 2, "calls.ListEntry": 1, "calls.IndexShard": 2, "calls.IssueDO": 0, "out.ListEntry": "IndexShard.top" }, needs: ["ListEntry GET /list", "IndexShard.top", "list"], send: () => GET(`${NAMESPACE}/issues?per_page=10`), save: etagAs("list_etag") }),
   path({ id: "list-again-200", group: "list", claim: "With 8 shards or fewer a list is stored with max-age=0, so the same list again is not answered from the cache: the entry runs again (cache status EXPIRED or REVALIDATED) and fans out to both shards. It never calls an issue object.", expect: { status: 200, outcome: "ok", "cache.status": ["EXPIRED", "REVALIDATED"], "touch.shard": 2, "touch.issue": 0, "touch.namespace": 0, "calls.ListEntry": 1, "calls.IndexShard": 2, "calls.IssueDO": 0 }, needs: ["ListEntry GET /list", "IndexShard.top"], send: () => GET(`${NAMESPACE}/issues?per_page=10`), save: keep }),
   path({ id: "list-not-modified-304", group: "list", claim: "If-None-Match with the list's ETag answers 304 with no body.", expect: { status: 304, outcome: "ok", "touch.issue": 0, "calls.IssueDO": 0 }, needs: [], send: (v) => GET(`${NAMESPACE}/issues?per_page=10`, { "if-none-match": v("list_etag") }), save: keep }),
-  path({ id: "list-counts-200", group: "list", claim: "per_page=0 returns counts only: ListEntry asks each shard for its summary, not for rows.", expect: { status: 200, outcome: "ok", "touch.shard": 2, "calls.IndexShard": 2, "out.ListEntry": "IndexShard.summary", "calls.IssueDO": 0 }, needs: ["ListEntry GET /list", "IndexShard.summary"], send: () => GET(`${NAMESPACE}/issues?per_page=0&state=all`), save: keep }),
   path({ id: "list-page-1-200", group: "list", claim: "A page smaller than the result carries Link rel=next with a cursor.", expect: { status: 200, outcome: "ok", "header.link": true, "touch.shard": 2, "calls.IssueDO": 0 }, needs: ["ListEntry GET /list", "IndexShard.top"], send: () => GET(`${NAMESPACE}/issues?per_page=3&state=all`), save: nextPage }),
   path({ id: "list-page-2-200", group: "list", claim: "Following the cursor is another fan-out to every shard, each asked for rows after the cursor.", expect: { status: 200, outcome: "ok", "header.link": true, "touch.shard": 2, "calls.IndexShard": 2, "calls.IssueDO": 0 }, needs: ["ListEntry GET /list", "IndexShard.top"], send: (v) => GET(v("next")), save: nextPage }),
   path({ id: "list-page-3-200", group: "list", claim: "The last page has no Link header.", expect: { status: 200, outcome: "ok", "header.link": false, "calls.IssueDO": 0 }, needs: ["ListEntry GET /list"], send: (v) => GET(v("next")), save: keep }),
@@ -198,16 +200,16 @@ const table: readonly Path[] = [
   path({ id: "scope-other-issue-403", group: "scope", claim: "A token scoped to one issue cannot read another. Refused at the gateway; the other issue's object is never called.", expect: { status: 403, outcome: "403", op: "issue.get", ...QUIET }, needs: [], send: () => GET(`${NAMESPACE}/issues/spread-1`, {}, "narrow"), save: keep }),
 
   // ---- audit and the rest
-  path({ id: "audit-shard-0-200", group: "audit", claim: "The audit walks one shard and asks each row's issue whether it agrees. It is admin-only and off the touch ledger (touch.total=0 although shards and issues are called).", expect: { status: 200, outcome: "ok", op: "namespace.audit", "touch.total": 0, "body.shards": 2, "body.shard": 0, "body.stray": 0, "body.unreachable": 0, "out.gateway": ["IndexShard.summary,IndexShard.top,IssueDO.audit", "IndexShard.summary,IndexShard.top"] }, needs: ["IndexShard.summary", "IndexShard.top"], send: () => GET(`${NAMESPACE}/audit?shard=0`), save: keep }),
-  path({ id: "audit-shard-1-200", group: "audit", claim: "The second shard of the pool, walked the same way. Together the two walks cover every row of the namespace.", expect: { status: 200, outcome: "ok", op: "namespace.audit", "touch.total": 0, "body.shards": 2, "body.shard": 1, "body.stray": 0, "body.unreachable": 0, "body.done": true }, needs: ["IndexShard.summary", "IndexShard.top"], send: () => GET(`${NAMESPACE}/audit?shard=1`), save: keep }),
-  path({ id: "audit-invalid-shard-400", group: "audit", claim: "An audit of a shard number the pool does not have is refused.", expect: { status: 400, outcome: "400", op: "namespace.audit" }, needs: [], send: () => GET(`${NAMESPACE}/audit?shard=9`), save: keep }),
+  path({ id: "audit-shard-0-200", group: "audit", claim: "The audit walks one shard and asks each row's issue whether it agrees. It is an operator's endpoint and off the touch ledger (touch.total=0 although shards and issues are called).", expect: { status: 200, outcome: "ok", op: "namespace.audit", "touch.total": 0, "body.shards": 2, "body.shard": 0, "body.stray": 0, "body.unreachable": 0, "out.gateway": ["IndexShard.summary,IndexShard.top,IssueDO.audit", "IndexShard.summary,IndexShard.top"] }, needs: ["IndexShard.summary", "IndexShard.top"], send: () => GET(`${AUDITED}/${run_id}/audit?shard=0`, {}, "magic"), save: keep }),
+  path({ id: "audit-shard-1-200", group: "audit", claim: "The second shard of the pool, walked the same way. Together the two walks cover every row of the namespace.", expect: { status: 200, outcome: "ok", op: "namespace.audit", "touch.total": 0, "body.shards": 2, "body.shard": 1, "body.stray": 0, "body.unreachable": 0, "body.done": true }, needs: ["IndexShard.summary", "IndexShard.top"], send: () => GET(`${AUDITED}/${run_id}/audit?shard=1`, {}, "magic"), save: keep }),
+  path({ id: "audit-invalid-shard-400", group: "audit", claim: "An audit of a shard number the pool does not have is refused.", expect: { status: 400, outcome: "400", op: "namespace.audit" }, needs: [], send: () => GET(`${AUDITED}/${run_id}/audit?shard=9`, {}, "magic"), save: keep }),
   path({ id: "unknown-route-404", group: "unknown", claim: "A path that is not in the route table is refused by the router before authentication. Nothing is called.", expect: { status: 404, outcome: "404", op: "none", ...QUIET }, needs: [], send: () => GET("/v1/nope"), save: keep }),
   path({ id: "unknown-method-404", group: "unknown", claim: "A method the route table does not have for a path is the same 404.", expect: { status: 404, outcome: "404", op: "none", ...QUIET }, needs: [], send: () => ({ method: "DELETE", path: FIX, body: none, headers: {}, auth: "admin" }), save: keep }),
 
   // ---- tokens that stop working
   path({ id: "token-expired-401", group: "token", claim: "An expired token is refused at the gateway: expiry is checked on every request, without calling an object.", expect: { status: 401, outcome: "401", op: "issue.get", "touch.total": 0, "calls.IssueDO": 0 }, needs: [], send: () => GET(FIX, {}, "short"), save: keep }),
-  path({ id: "token-revoke-invalid-400", group: "token", claim: "A revoke request that names neither a token nor a time is refused at the gateway.", expect: { status: 400, outcome: "400", op: "token.revoke", "calls.AccountConfigDO": 0 }, needs: [], send: () => SEND({ method: "POST", path: "/v1/tokens/revoke", body: {}, headers: {}, auth: "admin" }), save: keep }),
-  path({ id: "token-revoke-200", group: "token", claim: "Revoking a token is the one request path that calls the account's config object directly.", expect: { status: 200, outcome: "ok", op: "token.revoke", "touch.config": 1, "touch.issue": 0, "touch.namespace": 0, "touch.shard": 0, "out.gateway": "AccountConfigDO.revoke,ConfigEntry" }, needs: ["AccountConfigDO.revoke", "config.transition", "ConfigEntry POST /purge"], send: (v) => SEND({ method: "POST", path: "/v1/tokens/revoke", body: { token_id: v("token_id.victim") }, headers: {}, auth: "admin" }), save: keep }),
+  path({ id: "token-revoke-invalid-400", group: "token", claim: "A revoke request that names neither a token nor a time is refused at the gateway.", expect: { status: 400, outcome: "400", op: "token.revoke", "calls.AccountDO": 0 }, needs: [], send: () => SEND({ method: "POST", path: "/v1/tokens/revoke", body: {}, headers: {}, auth: "admin" }), save: keep }),
+  path({ id: "token-revoke-200", group: "token", claim: "Revoking a token is the one request path that calls the account's object directly.", expect: { status: 200, outcome: "ok", op: "token.revoke", "touch.config": 1, "touch.issue": 0, "touch.namespace": 0, "touch.shard": 0, "out.gateway": "AccountDO.revoke,ConfigEntry" }, needs: ["AccountDO.revoke", "config.transition", "ConfigEntry POST /purge"], send: (v) => SEND({ method: "POST", path: "/v1/tokens/revoke", body: { token_id: v("token_id.victim") }, headers: {}, auth: "admin" }), save: keep }),
   eventually(75_000, path({ id: "token-revoked-401", group: "token", claim: "A revoked token is refused within the revocation record's staleness bound (30 s in isolate memory, then a cached read). Eventually, not at once: see attempts and waited_ms. An isolate that had to wait for the record started the read meanwhile and threw its answer away (read.discarded, touch.issue 1); one that held the record touched nothing.", expect: { status: 401, outcome: "401", op: "issue.get", "touch.shard": 0, "touch.config": 0, "touch.namespace": 0 }, needs: [], send: () => GET(FIX, {}, "victim"), save: keep })),
 
   // ---- archive: last, because it stops writes to the namespace
@@ -229,11 +231,11 @@ type Chosen = Readonly<{ id: string; claim: string; expect: Expect; needs: reado
 const chosen: readonly Chosen[] = [
   { id: "growth-create-unindexed-201", select: "unindexed", claim: "Under a burst every shard the create tried answers busy. The create still commits in the issue and returns 201 with indexed=false: the issue exists, the row is owed.", expect: { status: 201, outcome: "ok", indexed: false, "touch.issue": 1, "calls.IssueDO": 1, "put.outcomes": ["busy", "busy,busy"], "header.x-indexed": "false" }, needs: ["IssueDO.create", "issue.transition", "shard.put"] },
   { id: "growth-create-rehome-201", select: "rehome", claim: "A shard over its write budget answers busy for a new id; the issue then sends the row to its second candidate (re-home). Two puts to two shards, the second ok.", expect: { status: 201, outcome: "ok", rehome: true, indexed: true, "touch.issue": 1, "touch.shard": 2, "calls.IssueDO": 1, "put.outcomes": ["busy,ok", "sealed,ok"], "put.shards": 2 }, needs: ["IssueDO.create", "IndexShard.put", "shard.put"] },
-  { id: "growth-pool-grow-201", select: "grow", claim: "Growth is asked for by a busy shard, off the write path, and performed by the account's config object. The only calls it makes are setPool to shards (announce the new shards, then open them): no row moves. The create whose trace holds it is whichever one the telemetry filed the asking put under.", expect: { status: 201, "out.AccountConfigDO": "IndexShard.setPool" }, needs: ["AccountConfigDO.grow", "config.transition", "IndexShard.setPool", "shard.setPool"] },
+  { id: "growth-pool-grow-201", select: "grow", claim: "Growth is asked for by a busy shard, off the write path, and performed by the pool's own object. The only calls it makes are setPool to shards (announce the new shards, then open them): no row moves. The create whose trace holds it is whichever one the telemetry filed the asking put under.", expect: { status: 201, "out.PoolDO": "IndexShard.setPool" }, needs: ["PoolDO.grow", "config.transition", "IndexShard.setPool", "shard.setPool"] },
 ];
 const afterBurst: readonly Path[] = [
   path({ id: "growth-list-after-grow-200", group: "growth", claim: "After growth a list covers all four shards: a lister holding the old record reads its two shards, sees the newer pool version echoed, refetches the record and reads all four before answering.", expect: { status: 200, outcome: "ok", "pool.k": 4, "touch.issue": 0, "calls.IssueDO": 0 }, needs: ["ListEntry GET /list", "IndexShard.top"], send: () => GET(`/v1/namespaces/${BURST}/issues?per_page=5`), save: keep }),
-  path({ id: "growth-audit-shard-3-200", group: "growth", claim: "The audit of the grown pool reports four shards.", expect: { status: 200, outcome: "ok", "body.shards": 4, "body.shard": 3 }, needs: ["IndexShard.top"], send: () => GET(`/v1/namespaces/${BURST}/audit?shard=3&limit=5`), save: keep }),
+  path({ id: "growth-audit-shard-3-200", group: "growth", claim: "The audit of the grown pool reports four shards.", expect: { status: 200, outcome: "ok", "body.shards": 4, "body.shard": 3 }, needs: ["IndexShard.top"], send: () => GET(`${AUDITED}/${BURST}/audit?shard=3&limit=5`, {}, "magic"), save: keep }),
 ];
 
 // ---- sending ---------------------------------------------------------------------------------------------------
@@ -326,7 +328,7 @@ type Window = Readonly<{ from: number; to: number }>;
 let failed_queries = 0;
 const LIMIT = 2_000;
 const query = async (w: Window, filters: readonly Filter[]): Promise<readonly unknown[]> => {
-  const body = { queryId: "adhoc", timeframe: w, view: "events", limit: LIMIT, parameters: { filters: [f("$metadata.service", "eq", "issues"), ...filters] } };
+  const body = { queryId: "adhoc", timeframe: w, view: "events", limit: LIMIT, parameters: { filters: [f("$metadata.service", "eq", WORKER), ...filters] } };
   const ran = await exec("npx", ["cf", "o11y", "telemetry", "query", "--body", JSON.stringify(body)], { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 }).then(
     (r) => some(r.stdout),
     () => none,
@@ -355,9 +357,9 @@ const entrypoint = (e: unknown): string => src(e, "cloudflare.entrypoint");
 const byId = (events: readonly unknown[]): readonly unknown[] =>
   [...new Map(events.map((e) => [["id", "traceId", "spanId", "type", "timestampNamespace", "message"].map((k) => meta(e, k)).join("|"), e] as const)).values()];
 
-const ACTORS = ["IssueDO", "NamespaceDO", "IndexShard", "AccountConfigDO", "ListEntry", "ConfigEntry"];
+const ACTORS = ["IssueDO", "NamespaceDO", "IndexShard", "AccountDO", "ListEntry", "ConfigEntry"];
 const HOSTS: Readonly<Record<string, string>> = { "config.internal": "ConfigEntry", "list.internal": "ListEntry" };
-const GATEWAY_KEYS = ["op", "outcome", "status", "account", "namespace", "indexed", "rehome", "index_lag_ms", "pool.k", "pool.version", "cache.status", "config.miss", "minted.scope"];
+const GATEWAY_KEYS = ["op", "outcome", "status", "account_id", "namespace", "indexed", "rehome", "index_lag_ms", "pool.k", "pool.version", "cache.status", "config.miss", "minted.scope"];
 const LOG_DROP = ["span", "token.id", "minted.id", "level"];
 
 type Span = Readonly<{
@@ -537,13 +539,13 @@ const candidates = async (w: Window, e: Entry, creates: readonly Create[]): Prom
 const best = (options: readonly Collected[]): Option<Collected> =>
   orElse(orElse(orElse(find(options, (c) => c.verified && c.complete), () => find(options, (c) => c.verified)), () => find(options, (c) => c.complete)), () => head(options));
 
-// An audit of shard n calls shard 0 (summary) and shard n (top): that names two object ids per pool.
+// An audit of shard n calls shard 0 (summary) and shard n (top): that names two object ids per pool (written
+// here with the namespace's name; the object's own name has its ID).
 const shardNames = (done: readonly Collected[]): Flat => {
   const ids = (id: string): readonly string[] => getOr(map(find(done, (c) => c.entry.id === id), (c) => unique(c.seen.spans.filter((s) => s.to === "IndexShard" && s.kind === "do").map((s) => String(s.attrs["object_id"])))), []);
   const zero = ids("audit-shard-0-200");
   const one = ids("audit-shard-1-200").filter((id) => !zero.includes(id));
-  const pool = `idx:internal-smoke/${run_id}`;
-  return { ...(zero.length === 1 ? { [String(zero[0])]: `${pool}#0` } : {}), ...(zero.length === 1 && one.length === 1 ? { [String(one[0])]: `${pool}#1` } : {}) };
+  return { ...(zero.length === 1 ? { [String(zero[0])]: `${run_id}/0` } : {}), ...(zero.length === 1 && one.length === 1 ? { [String(one[0])]: `${run_id}/1` } : {}) };
 };
 
 // Rounds end when everything is complete, at the deadline, or after STALL rounds without progress.

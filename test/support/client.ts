@@ -4,7 +4,7 @@ import { expect } from "vitest";
 import { touchedOf } from "../../src/core/cost.ts";
 import { json, object, str } from "../../src/core/decode.ts";
 import type { Decoder } from "../../src/core/decode.ts";
-import { andThen, getOr, map, none, option, some } from "../../src/core/option.ts";
+import { andThen, find, getOr, map, none, option, some } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
 import type { Touched } from "../../src/core/types.ts";
 import { TEST_MAGIC_TOKEN } from "./fixtures.ts";
@@ -41,9 +41,18 @@ const tokenOf = (got: Got): string => {
   return getOr(map(read(got, object({ token: str })), (b) => b.token), "");
 };
 
-// Mint from the magic token: an account-wide token for `account`.
-export const mint = async (account: string): Promise<string> =>
-  tokenOf(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }));
+// The ID of the account a test calls `name`: created by its first use, and the same one after. A reserved
+// account (internal-*) is its own ID and needs no create.
+export const accountId = async (name: string): Promise<string> => {
+  const made = name.startsWith("internal-") ? none : some(await send(TEST_MAGIC_TOKEN, "POST", "/v1/accounts", { name }, { "idempotency-key": `account-${name}` }));
+  const id = andThen(made, (got) => map(read(got, object({ account_id: str })), (body) => body.account_id));
+  return getOr(id, name);
+};
+// The name of the object of class `cls` a request reached: names are made of IDs, so a test asks which it was.
+export const objectReached = (got: Got, cls: string): string => getOr(andThen(got.touched, (ts) => map(find(ts, (t) => t.cls === cls && t.via === "direct"), (t) => t.name)), "");
+// Mint from the magic token: an account-wide token for the account a test calls `name`.
+export const mint = async (name: string): Promise<string> =>
+  tokenOf(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account_id: await accountId(name), scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }));
 // Mint a narrower token from one already held.
 export const narrow = async (token: string, scope: string, actions: readonly string[]): Promise<string> =>
   tokenOf(await send(token, "POST", "/v1/tokens", { scope, actions, ttl_seconds: 60 }));

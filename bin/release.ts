@@ -1,19 +1,23 @@
 // Release a new Worker version in stages, and put the previous one back by itself when a stage fails.
 //   node --env-file=.env bin/release.ts --message <text> --secrets-file <path>
 //   options: --canary-percent <n> (10)   --canary-watch-seconds <n> (60)   --full-watch-seconds <n> (45)
+//            --gate-requests <n> (3000)  how many requests each of the gate's three measurements sends
 // bin/ship.sh runs it after the gates. docs/internals.md "Deploying" says what each stage proves, and why.
 //
 //   upload   `cf workers versions create`: the new version exists and serves nothing.
 //   dark     deployment: new 0%, previous 100%. No request reaches the new version unless it asks for it with
 //            Cloudflare-Workers-Version-Overrides, and every Durable Object stays on the previous version (an
 //            object is given a version by the percentages). bin/smoke.ts runs pinned to the new version: the
-//            new gateway against the objects that are out there, the skew bin/rpc-lock.ts guards.
+//            new gateway against the objects that are out there, the skew bin/rpc-lock.ts guards. Then the
+//            previous version is measured (bin/gate.ts): the baseline the next two stages are held to.
 //   canary   deployment: new N%, previous the rest. N% of requests, and N% of objects, run the new version.
 //            The smoke again, pinned, then a watch of the new version's own answers (the `build` field of its
-//            `gateway` wide events in Workers Observability) for a bounded window.
-//   full     deployment: new 100%. The smoke unpinned, and a shorter watch.
+//            `gateway` wide events in Workers Observability) for a bounded window. The gate: the same requests,
+//            pinned to the new version, may not fail more or be slower than the baseline.
+//   full     deployment: new 100%. The smoke unpinned, a shorter watch, and the gate once more: only now does
+//            every object run the new version too.
 // A stage fails when its deployment is refused, the version does not answer within SERVED_MS, the smoke fails
-// twice, or the watch sees too many server errors (`breached`). Then: a deployment of the previous version at
+// twice, the watch sees too many server errors (`breached`), or the gate finds it worse (bin/gate.ts `worse`). Then: a deployment of the previous version at
 // 100%, said loudly, and a non-zero exit. Every call to `cf` and every request is bounded, and so is every wait.
 import { spawnSync } from "node:child_process";
 import { array, json, maybe, num, object, str } from "../src/core/decode.ts";
@@ -21,13 +25,19 @@ import type { Option } from "../src/core/option.ts";
 import { andThen, getOr, head, map, match, none, option, some } from "../src/core/option.ts";
 import type { Result } from "../src/core/types.ts";
 import { err, ok } from "../src/core/types.ts";
+import { deployment } from "../ops/deployment.ts";
+import type { Sample } from "./gate.ts";
+import { REQUESTS, described, measured, tokenFor, worse } from "./gate.ts";
+import { STEADY, steady } from "./steady.ts";
+import { network } from "./transfer.ts";
 
-const WORKER = "issues";
+const WORKER = deployment(process.env).worker;
 const CF_MS = 120_000; // one call to `cf` (an upload builds and sends the bundle: about 20 s when measured)
 const SMOKE_MS = 240_000; // one smoke run (about 50 requests, each bounded at 15 s by bin/smoke.ts)
-const SERVED_MS = 90_000; // until a deployment change is seen from here
+const SERVED_MS = 300_000; // until a version is seen from here, and nothing else
+const GONE_MS = 90_000; // until a version put back is no longer seen
 const REQUEST_MS = 5_000;
-const SERVED_IN_A_ROW = 3;
+const GONE_IN_A_ROW = 3;
 const POLL_MS = 3_000;
 const WATCH_EVERY_MS = 15_000;
 const QUERY_MARGIN_MS = 60_000; // the watch counts from a minute before the upload
@@ -40,7 +50,9 @@ const secretsFile = argument("secrets-file");
 const canaryPercent = number({ name: "canary-percent", fallback: 10 });
 const canaryWatchMs = number({ name: "canary-watch-seconds", fallback: 60 }) * 1_000;
 const fullWatchMs = number({ name: "full-watch-seconds", fallback: 45 }) * 1_000;
-const base = getOr(option(process.env["ISSUES_URL"]), "https://issues.ivar.workers.dev");
+const gateRequests = number({ name: "gate-requests", fallback: REQUESTS });
+const base = getOr(option(process.env["ISSUES_URL"]), "http://localhost:8787");
+const magic = getOr(option(process.env["MAGIC_TOKEN"]), "");
 
 const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 const clock = (): string => new Date().toISOString().slice(11, 19);
@@ -115,32 +127,27 @@ const deploy = ({ shares, mode }: Readonly<{ shares: readonly Share[]; mode: Mod
 };
 
 // ---- what answers ---------------------------------------------------------------------------------------------
-// The build that answers one unauthenticated request (a 401: nothing is touched), pinned or not.
+// The build that answers one request, pinned or not. An operator's token on an endpoint that needs an account's is
+// refused before anything is touched, and an operator is told the build (a customer never is).
+const overriding = (id: string): Readonly<Record<string, string>> => ({ "cloudflare-workers-version-overrides": `${WORKER}="${id}"` });
 const answeredBy = async (pinned: Option<string>): Promise<string> => {
-  const headers = getOr(map(pinned, (id): Record<string, string> => ({ "cloudflare-workers-version-overrides": `${WORKER}="${id}"` })), {});
+  const headers = { authorization: `Bearer ${magic}`, ...getOr(map(pinned, overriding), {}) };
   const res = await fetch(`${base}/v1/namespaces`, { headers, signal: AbortSignal.timeout(REQUEST_MS) }).catch(() => new Response("", { status: 599 }));
   await res.text().catch(() => "");
   return getOr(option(res.headers.get("x-build")), "");
 };
 
 type Wanted = Readonly<{ t: "pinned"; version: string }> | Readonly<{ t: "all"; version: string }> | Readonly<{ t: "not"; version: string }>;
-// Three answers in a row from the version (pinned to it, or not), or from anything else: an override is ignored
-// where the deployment has not arrived yet (measured on 2026-12-09: one pinned answer came from the old version
-// after the first pinned answer had come from the new one).
-const served = async ({ wanted, deadline, run }: Readonly<{ wanted: Wanted; deadline: number; run: number }>): Promise<boolean> => {
-  const pinned = wanted.t === "pinned" ? some(wanted.version) : none;
-  const build = await answeredBy(pinned);
-  const good = wanted.t === "not" ? build !== wanted.version : build === wanted.version;
-  const needed = SERVED_IN_A_ROW;
-  const streak = good ? run + 1 : 0;
-  const waiting = streak < needed && Date.now() < deadline;
-  await pause(waiting ? POLL_MS : 0);
-  return waiting ? served({ wanted, deadline, run: streak }) : streak >= needed;
-};
+// From the version (pinned to it, or not): a long unbroken run of its answers (bin/steady.ts), because an override is
+// ignored where the deployment has not arrived yet, and the smoke fails on one such answer. From anything else, after a
+// rollback: three in a row, as nothing is held to it. Either fails when its bound runs out.
 const seen = async (wanted: Wanted): Promise<Result<string, string>> => {
   const started = Date.now();
-  const got = await served({ wanted, deadline: started + SERVED_MS, run: 0 });
-  return got ? ok(`${wanted.t} ${wanted.version.slice(0, 8)} seen after ${Math.round((Date.now() - started) / 1000)} s`) : err(`${wanted.t} ${wanted.version.slice(0, 8)} not seen within ${SERVED_MS / 1000} s`);
+  const pinned = wanted.t === "pinned" ? some(wanted.version) : none;
+  const good = async (): Promise<boolean> => ((await answeredBy(pinned)) === wanted.version) === (wanted.t !== "not");
+  const asked = wanted.t === "not" ? { needed: GONE_IN_A_ROW, at_once: 1, every_ms: POLL_MS, bound_ms: GONE_MS } : { ...STEADY, bound_ms: SERVED_MS };
+  const got = await steady({ ...asked, good, clock: Date.now, pause });
+  return got ? ok(`${wanted.t} ${wanted.version.slice(0, 8)} seen ${asked.needed} times in a row after ${Math.round((Date.now() - started) / 1000)} s`) : err(`${wanted.t} ${wanted.version.slice(0, 8)} not seen ${asked.needed} times in a row within ${asked.bound_ms / 1000} s`);
 };
 
 // ---- smoke --------------------------------------------------------------------------------------------------
@@ -210,6 +217,28 @@ const watch = async ({ version, since, until, polls }: Readonly<{ version: strin
       : match(verdict.value, { some: (why) => err(`error threshold broken: ${why}`), none: () => (polls + (now.t === "ok" ? 1 : 0) > 0 ? ok(`watch clean: ${line}`) : err("the watch never read the version's answers")) });
 };
 
+// ---- the gate: the new version against the one before it (bin/gate.ts) ----------------------------------------
+const baseline: { samples: readonly Sample[] } = { samples: [] };
+const measure = async (version: string): Promise<Result<readonly Sample[], string>> => {
+  const token = await tokenFor({ send: network, base, magic });
+  const got: Result<readonly Sample[], string> =
+    token.t === "some"
+      ? await measured({ target: { send: network, base, headers: { authorization: `Bearer ${token.value}`, ...overriding(version) }, build: version }, run: crypto.randomUUID().slice(0, 8), requests: gateRequests, at_once: 16 })
+      : err("the gate could not mint its token");
+  say(`  measured ${version.slice(0, 8)}: ${got.t === "ok" ? described(got.value) : got.error}`);
+  return got;
+};
+const before = async (previous: string): Promise<Result<string, string>> => {
+  const got = await measure(previous);
+  baseline.samples = got.t === "ok" ? got.value : [];
+  return got.t === "ok" ? ok("baseline taken") : got;
+};
+const gate = async (version: string): Promise<Result<string, string>> => {
+  const got = await measure(version);
+  const reasons = got.t === "ok" ? worse({ before: baseline.samples, now: got.value, least: gateRequests }) : [got.error];
+  return reasons.length === 0 ? ok("no worse than the version before it") : err(`worse than the version before it: ${reasons.join("; ")}`);
+};
+
 // ---- the stages ---------------------------------------------------------------------------------------------
 type Stage = "dark" | "canary" | "full";
 type Check = () => Promise<Result<string, Failure>>;
@@ -235,6 +264,7 @@ const stage = ({ name, version, previous, since }: Readonly<{ name: Stage; versi
         step(() => deploy({ shares: [{ version_id: version, percentage: 0 }, { version_id: previous, percentage: 100 }], mode: "deferred" })),
         step(() => seen({ t: "pinned", version })),
         step(() => smoke({ pinned: some(version), attempt: 1 })),
+        step(() => before(previous)),
       ]);
     case "canary":
       return steps([
@@ -242,6 +272,7 @@ const stage = ({ name, version, previous, since }: Readonly<{ name: Stage; versi
         step(() => deploy({ shares: [{ version_id: version, percentage: canaryPercent }, { version_id: previous, percentage: 100 - canaryPercent }], mode: "deferred" })),
         step(() => smoke({ pinned: some(version), attempt: 1 })),
         step(() => watch({ version, since, until: Date.now() + canaryWatchMs, polls: 0 })),
+        step(() => gate(version)),
       ]);
     case "full":
       return steps([
@@ -250,6 +281,7 @@ const stage = ({ name, version, previous, since }: Readonly<{ name: Stage; versi
         step(() => seen({ t: "all", version })),
         step(() => smoke({ pinned: none, attempt: 1 })),
         step(() => watch({ version, since, until: Date.now() + fullWatchMs, polls: 0 })),
+        step(() => gate(version)),
       ]);
   }
 };

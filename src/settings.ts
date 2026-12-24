@@ -28,7 +28,7 @@ const DEFAULTS = {
   CACHE_OVERRIDES: "max-age=2, stale-while-revalidate=3, stale-if-error=3600",
 } as const;
 type Name = keyof typeof DEFAULTS;
-const given = (name: Name | "MEMO_MS" | "CACHE_FORGET" | "FAULT_INJECTION" | "SHIP_DRILL" | "RATE_LIMIT_TIGHT_ACCOUNTS"): Option<string> => option(bindings[name]);
+const given = (name: Name | "MEMO_MS" | "CACHE_FORGET" | "FAULT_INJECTION" | "SHIP_DRILL" | "RATE_LIMIT_TIGHT_ACCOUNTS" | "IMPORT"): Option<string> => option(bindings[name]);
 const sound = (name: Name): Option<string> => {
   const value = getOr(given(name), "");
   return SHAPE.test(value) ? some(value) : none;
@@ -52,7 +52,10 @@ export const faultInjection = (): "off" | "by_rule" => (getOr(given("FAULT_INJEC
 // version fails its smoke while it serves no customer traffic, and bin/release.ts must roll it back.
 export type ShipDrill = "none" | "smoke-fails";
 export const shipDrill = (): ShipDrill => (getOr(given("SHIP_DRILL"), "") === "smoke-fails" ? "smoke-fails" : "none");
+// Whether this deploy takes an operator's import (docs/production.md): IMPORT=on pnpm exec cf deploy, for the
+// length of a move. Anything else, or nothing, refuses every step of one. Every deploy without it turns it off.
+export const importing = (): "off" | "on" => (getOr(given("IMPORT"), "") === "on" ? "on" : "off");
 // The accounts held to the tight allowance, 5 requests a minute (core/rate.ts):
 //   RATE_LIMIT_TIGHT_ACCOUNTS=internal-ratelimit-check pnpm exec cf deploy
-// Comma-separated account names, at most 20. Empty, or not set: none. Every deploy without it clears it.
+// Comma-separated account IDs, at most 20. Empty, or not set: none. Every deploy without it clears it.
 export const tightAccounts = (): readonly string[] => tightList(getOr(given("RATE_LIMIT_TIGHT_ACCOUNTS"), ""));

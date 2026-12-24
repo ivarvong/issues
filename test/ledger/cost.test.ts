@@ -8,7 +8,7 @@ import { anything, int, json, object, record, str } from "../../src/core/decode.
 import { andThen, getOr, lookup, map, none, option, somes } from "../../src/core/option.ts";
 import type { Spent } from "../../src/rpc/sqlite.ts";
 import { counted } from "../../src/rpc/sqlite.ts";
-import { get, idem, mint, read, send, world } from "../support/client.ts";
+import { accountId, get, idem, mint, read, send, world } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
 test("the counted port reports the rows the platform says it bills: one per row, one more per index entry", async () => {
@@ -91,12 +91,13 @@ const PINNED: Pinned = {
   comment_again: [4, 3, 4, 1, 1],
   comments_page: [1, 2, 0, 0, 0],
   namespace_create: [4, 4, 4, 1, 1],
-  revoke_first: [12, 12, 12, 0, 0],
-  revoke: [7, 7, 2, 0, 0],
-  // A mint, recorded in the account's config object: the first makes the record's tables, then one row and its index entry.
-  mint_first: [7, 10, 8, 0, 0],
-  mint: [2, 4, 2, 0, 0],
-  mint_woken: [3, 7, 2, 0, 0],
+  revoke_first: [12, 12, 10, 0, 0],
+  revoke: [8, 8, 2, 0, 0],
+  // A mint, recorded in the account's object once it has read that the account exists: the first makes the record's
+  // table, then one row and its index entry.
+  mint_first: [6, 9, 5, 0, 0],
+  mint: [3, 5, 2, 0, 0],
+  mint_woken: [4, 8, 2, 0, 0],
   // Every statement a list's two shard reads run: two, or three when one shard has no tables yet (it is asked for its schema twice).
   list_miss_statements: [2, 3],
   // A replace of the flags, on the gateway's event: [statements, rows read, rows written] of its twelve calls.
@@ -133,7 +134,7 @@ test("each operation's cost is on the gateway's wide event by class, and on each
   expect(classCost(created.gateway, "shard").slice(1)).toEqual(getOr(option(put), []).slice(1, 3));
   const [event] = created.objects;
   expect([textAt(created.gateway, "build") !== "", numberAt(created.gateway, "answer_ms") >= numberAt(created.gateway, "entity_ms"), numberAt(created.gateway, "authentication_ms") >= 0]).toEqual([true, true, true]);
-  expect(map(option(event), (o) => [textAt(o, "account"), textAt(o, "namespace"), textAt(o, "outcome"), numberAt(o, "cost.active_ms") >= numberAt(o, "ran_ms"), numberAt(o, "downstream.count") >= 1])).toEqual({ t: "some", value: ["acme", "cost-ops", "ok", true, true] });
+  expect(map(option(event), (o) => [textAt(o, "account_id"), textAt(o, "namespace"), textAt(o, "outcome"), numberAt(o, "cost.active_ms") >= numberAt(o, "ran_ms"), numberAt(o, "downstream.count") >= 1])).toEqual({ t: "some", value: [await accountId("acme"), "cost-ops", "ok", true, true] });
 
   // The write's event row rode the reply: the issue's object called its shard and nothing else (it does not wait
   // on the event stream), and the gateway sent the row behind its answer.
@@ -168,19 +169,19 @@ test("each operation's cost is on the gateway's wide event by class, and on each
   const [requests, rows_read, rows_written] = classCost(listed.gateway, "shard");
   expect([requests, rows_written, getOr(option(rows_read), 0) >= 2, PINNED.list_miss_statements.includes(numberAt(listed.gateway, "cost.statements")), classCost(entry, "shard"), numberAt(entry, "shards.read"), textAt(entry, "outcome")]).toEqual([2, 0, true, true, classCost(listed.gateway, "shard"), 2, "ok"]);
 
-  // A revoke is one call to the account's config object: the first one makes its five tables (10 of its rows written).
+  // A revoke is one call to the account's object: the first one makes its four tables (10 of its rows written).
   const account = await mint("cost-revoke");
-  const revoked = await measure({ work: () => send(account, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:00.000Z" }), objects: ["AccountConfigDO.revoke"] });
+  const revoked = await measure({ work: () => send(account, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:00.000Z" }), objects: ["AccountDO.revoke"] });
   expect(revoked.objects.map(ownCost)).toEqual([PINNED.revoke_first]);
-  const revokedAgain = await measure({ work: () => send(account, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:01.000Z" }), objects: ["AccountConfigDO.revoke"] });
+  const revokedAgain = await measure({ work: () => send(account, "POST", "/v1/tokens/revoke", { before: "1970-01-01T00:00:01.000Z" }), objects: ["AccountDO.revoke"] });
   // (The gateway's `cost.config.*` also counts the config reads that missed the cache, which in vitest is all of them.)
   expect([numberAt(revokedAgain.gateway, "cost.config.rows_written") >= PINNED.revoke[2], revokedAgain.objects.map(ownCost)]).toEqual([true, [PINNED.revoke]]);
 
-  // A mint is one call to the account's config object, which records it: the first one makes the record's three
-  // tables and its index, and notes when recording began.
-  const operator = (name: string): Promise<unknown> => send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: name, scope: "*", actions: ["read", "mint"], ttl_seconds: 600 });
-  const firstMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountConfigDO.recordMint"] });
-  const nextMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountConfigDO.recordMint"] });
+  // A mint is one call to the account's object, which records it: the first one makes the record's
+  // table and its index.
+  const operator = async (name: string): Promise<unknown> => send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account_id: await accountId(name), scope: "*", actions: ["read", "mint"], ttl_seconds: 600 });
+  const firstMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountDO.recordMint"] });
+  const nextMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountDO.recordMint"] });
   expect([classCost(nextMint.gateway, "config"), firstMint.objects.map(ownCost), nextMint.objects.map(ownCost)]).toEqual([[1, PINNED.mint[1], PINNED.mint[2]], [PINNED.mint_first], [PINNED.mint]]);
 
   // Every object out of memory: the next put finds its shard asleep. A shard that wakes reads its meta row and
@@ -189,8 +190,8 @@ test("each operation's cost is on the gateway's wide event by class, and on each
   const woken = await measure({ work: () => send(w.token, "PUT", `${w.namespace}/issues/three`, { title: "Three" }, idem("e")), objects: ["IssueDO.create", "IndexShard.put"] });
   expect(getOr(option(woken.objects.map(ownCost)[0]), [])).toEqual(PINNED.create);
   expect([PINNED.woken_put, ...PINNED.first_put.slice(1)]).toContainEqual(getOr(option(woken.objects.map(ownCost)[1]), []));
-  // A mint that wakes the account's config object asks once whether the record's tables are there.
-  const wokenMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountConfigDO.recordMint"] });
+  // A mint that wakes the account's object asks once whether the record's tables are there.
+  const wokenMint = await measure({ work: () => operator("cost-mint"), objects: ["AccountDO.recordMint"] });
   expect(wokenMint.objects.map(ownCost)).toEqual([PINNED.mint_woken]);
 
   // The flags: a read is one call to each of three replicas; a write is twelve (three reads, then prepare,

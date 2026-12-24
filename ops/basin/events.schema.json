@@ -10,7 +10,12 @@
     "required": true
   },
   {
-    "name": "account",
+    "name": "account_id",
+    "type": "string",
+    "required": true
+  },
+  {
+    "name": "namespace_id",
     "type": "string",
     "required": true
   },

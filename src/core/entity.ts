@@ -36,8 +36,13 @@ import type { Fail, Outcome, Row } from "./types.ts";
 // ---- data --------------------------------------------------------------------------------------------
 
 export type Identity = Readonly<{
-  account: string;
-  namespace: string; // normalized
+  account_id: string;
+  // An issue: the namespace it is in, and with the key its address. A namespace: its own ID, minted by its first
+  // create and kept for good. Everything in the namespace is addressed by it.
+  namespace_id: string;
+  // Normalized. A namespace's is its address. An issue's is what its namespace was called when it was created:
+  // a label for logs and events, never an answer and never an address.
+  namespace: string;
   id: string; // normalized issue key, or the normalized namespace name for a namespace
   display: string; // casing as given at create, display only
   create_token: string;
@@ -59,7 +64,10 @@ export type IssueData = Readonly<{
 }>;
 // `place`: where the namespace's issues and their index shards live. Set at create, never changed: an
 // object cannot move, so changing it would leave every existing issue behind.
-export type NamespaceData = Readonly<{ t: "namespace"; archived: boolean; place: Place }>;
+// `importing`: this namespace was made by an operator's import that has not been finished (docs/production.md).
+// It takes no writes (it is archived while this lasts) and is not listed. Finishing the import ends it, and so
+// does any ordinary change to the namespace. It never comes back.
+export type NamespaceData = Readonly<{ t: "namespace"; archived: boolean; importing: boolean; place: Place }>;
 export type Data = IssueData | NamespaceData;
 
 // The outbox. `home` is the one shard that lists this entity.
@@ -132,6 +140,13 @@ export type Msg =
       data: Data;
       shards: readonly string[];
     }>
+  // An operator's import: the entity as another deployment held it, its times and revision included. It creates
+  // and never overwrites: like a create, it is claimed by its token.
+  | Readonly<{ t: "import"; address_ok: boolean; identity: Identity; data: Data; updated_at: number; revision: number; shards: readonly string[] }>
+  // Comments of an issue the same import made, as they were: taken only while nothing else has written to it.
+  | Readonly<{ t: "import_comments"; token: string; comments: readonly Comment[] }>
+  // The end of a namespace's import: it takes the state it had, and is listed.
+  | Readonly<{ t: "import_finish"; token: string; archived: boolean; shards: readonly string[] }>
   | Readonly<{ t: "get" }>
   | Readonly<{ t: "alarm" }> // the retry timer fired
   | Readonly<{ t: "patch"; op: string; hash: string; seen: boolean; if_revision: Option<number>; change: Change; shards: readonly string[] }>
@@ -222,9 +237,11 @@ const putTo = ({ state: s, live: l, shard, effects, env }: Readonly<{ state: Sta
   ],
 });
 
+// A namespace whose import is not finished is not listed: nothing of it is sent.
+const listable = (l: Live): boolean => l.data.t === "issue" || !l.data.importing;
 // Behind and idle: send the row home. With no home yet, take the first candidate and record it first.
 const driveLive = ({ state: s, live: l, effects, env }: Readonly<{ state: State; live: Live; effects: readonly Effect[]; env: Env }>): Out =>
-  l.sync.indexed_revision >= l.sync.revision
+  l.sync.indexed_revision >= l.sync.revision || !listable(l)
     ? { state: s, effects }
     : match(l.sync.home, {
         some: (home) => putTo({ state: s, live: l, shard: home, effects, env }),
@@ -309,7 +326,7 @@ const applyIssue = (d: IssueData, c: IssueChange): Applied => {
 
 const applyNamespace = (d: NamespaceData, c: NamespaceChange): Applied => {
   const archived = getOr(c.archived, d.archived);
-  return archived === d.archived ? { t: "same" } : { t: "changed", data: { ...d, archived } };
+  return archived === d.archived ? { t: "same" } : { t: "changed", data: { ...d, archived, importing: false } };
 };
 
 const apply = (d: Data, c: Change): Applied => {
@@ -360,6 +377,50 @@ const create = (s0: State, m: Create, env: Env): Step => {
         : { state: s0, effects: [], reply: { t: "fail", outcome: "conflict" } };
     }
   }
+};
+
+// ---- import --------------------------------------------------------------------------------------------
+// `last_op` is the import's token until something else is written, so it says whether anything has been.
+const untouched = (l: Live, token: string): boolean => l.identity.create_token === token && l.last_op === token;
+
+type Import = Extract<Msg, { t: "import" }>;
+const imported = (s0: State, m: Import, env: Env): Step => {
+  const s: State = { ...s0, candidates: m.shards };
+  switch (s.entity.t) {
+    case "live":
+      // The same import sent again answers with what is there. It also sends a row the index does not have: an
+      // imported change is as old as it was, usually past the horizon of the retry timer (`retryAt`), so the
+      // importer is what sends it again.
+      return !m.address_ok || s.entity.identity.create_token !== m.identity.create_token
+        ? failing(m.address_ok ? s : s0, "conflict", env)
+        : replying(drive(s, [], env), { t: "entity", created: false, live: s.entity, wait: some(s.entity.sync.revision) });
+    case "absent": {
+      const live: Live = { t: "live", identity: m.identity, data: m.data, updated_at: m.updated_at, last_op: m.identity.create_token, sync: { revision: m.revision, indexed_revision: 0, home: none } };
+      const wait = m.data.t === "namespace" && m.data.importing ? none : some(m.revision);
+      return m.address_ok
+        ? replying(drive({ ...s, entity: live }, [{ t: "store_identity", identity: live.identity }, store(live)], env), { t: "entity", created: true, live, wait })
+        : { state: s0, effects: [], reply: { t: "fail", outcome: "conflict" } };
+    }
+  }
+};
+
+type ImportComments = Extract<Msg, { t: "import_comments" }>;
+const importComments = ({ state: s, live: l, message: m, env }: Readonly<{ state: State; live: Live; message: ImportComments; env: Env }>): Step => {
+  const next = l.data.t === "issue" ? l.data.next_comment_seq : 0;
+  return untouched(l, m.token) && m.comments.every((c) => c.seq >= 1 && c.seq < next)
+    ? replying(drive(s, m.comments.map((comment): Effect => ({ t: "store_comment", comment })), env), { t: "entity", created: false, live: l, wait: some(l.sync.revision) })
+    : failing(s, "conflict", env);
+};
+
+type ImportFinish = Extract<Msg, { t: "import_finish" }>;
+const importFinish = ({ state: s, live: l, message: m, env }: Readonly<{ state: State; live: Live; message: ImportFinish; env: Env }>): Step => {
+  const d = l.data;
+  // Finished already, to the same state: a retry. The revision does not move: this is the state it was exported in.
+  const again = d.t === "namespace" && !d.importing;
+  const live: Live = d.t === "namespace" ? { ...l, data: { ...d, archived: m.archived, importing: false } } : l;
+  return d.t !== "namespace" || !untouched(l, m.token) || (again && d.archived !== m.archived)
+    ? failing(s, "conflict", env)
+    : replying(drive({ ...s, entity: live }, again ? [] : [store(live)], env), { t: "entity", created: false, live, wait: some(live.sync.revision) });
 };
 
 type Patch = Extract<Msg, { t: "patch" }>;
@@ -442,8 +503,12 @@ const commentRemove = ({ state: s, live: l, data: d, message: m, env }: Readonly
   });
 
 // Requests to a live issue. Comments belong to issues only.
-const onLive = ({ state: s, live: l, message: m, env }: Readonly<{ state: State; live: Live; message: Exclude<Msg, Create | ShardReply>; env: Env }>): Step => {
+const onLive = ({ state: s, live: l, message: m, env }: Readonly<{ state: State; live: Live; message: Exclude<Msg, Create | Import | ShardReply>; env: Env }>): Step => {
   switch (m.t) {
+    case "import_comments":
+      return importComments({ state: s, live: l, message: m, env });
+    case "import_finish":
+      return importFinish({ state: { ...s, candidates: m.shards }, live: l, message: m, env });
     case "get":
       return showing({ state: s, live: l, wait: none, env });
     case "alarm":
@@ -472,6 +537,10 @@ export const step = (s: State, m: Msg, env: Env): Step => {
       return replying(onShardReply(s, m, env), { t: "none" });
     case "create":
       return create(s, m, env);
+    case "import":
+      return imported(s, m, env);
+    case "import_comments":
+    case "import_finish":
     case "get":
     case "alarm":
     case "patch":

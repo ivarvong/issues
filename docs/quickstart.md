@@ -4,7 +4,7 @@ Issues is an issue tracker you use over HTTPS and JSON. There is no web page to 
 
 ```sh
 export TOKEN=...                                # the token you were given
-B=https://issues.ivar.workers.dev
+B=https://issues.ivar.workers.dev               # and the address that came with it
 H="Authorization: Bearer $TOKEN"
 ```
 
@@ -24,7 +24,7 @@ One bearer token for your account. It can `read`, `write`, `admin` and `mint` on
   ```
   ```
   200
-  {"token_id":"0b0d74fa-bedc-43f3-8d5f-a6db70859a86","account":"acme","scope":"*","actions":["read","write","admin","mint"],
+  {"token_id":"0b0d74fa-bedc-43f3-8d5f-a6db70859a86","account_id":"acct_n3hultaofpzhdcvusmtbmxfmca","account_name":"acme","scope":"*","actions":["read","write","admin","mint"],
    "issued_at":"2026-12-06T20:20:11.193Z","expires_at":"2027-03-06T20:20:11.000Z","root_issued_at":"2026-12-06T20:20:11.193Z",
    "jurisdiction":null,"location_hint":null,"parent":null,"ancestors":[]}
   ```
@@ -38,7 +38,7 @@ curl -X POST "$B/v1/tokens" -H "$H" \
 ```
 ```
 201
-{"token":"<the new token>","token_id":"e09c37bb-e8d3-457c-91f6-347f095c4306","account":"acme",
+{"token":"<the new token>","token_id":"e09c37bb-e8d3-457c-91f6-347f095c4306","account_id":"acct_n3hultaofpzhdcvusmtbmxfmca",
  "scope":"web","actions":["read","write"],
  "issued_at":"2026-12-06T20:26:26.431Z","expires_at":"2026-12-07T20:26:26.000Z"}
 ```
@@ -53,7 +53,7 @@ curl -X POST "$B/v1/tokens/revoke" -H "$H" -d '{"token_id":"e09c37bb-e8d3-457c-9
 
 The answer is `200` with the account's revocation state: `{"revoked_before":"1970-01-01T00:00:00.000Z","revoked":1}`. Revoking a token also revokes every token minted from it. It is in force everywhere within about 30 seconds. Revoking needs `admin` on scope `*`.
 
-Lost a `token_id`? `curl "$B/v1/tokens" -H "$H"` lists every unexpired token minted in the account, with its `token_id`, `parent`, `scope`, `actions`, expiry and whether it is revoked (needs `admin` on scope `*`; paged with a `Link` header). Find it there and revoke it as above. Tokens minted before the account began recording (`recorded_since` in the answer) are not listed: the token you were given may be one of them. More: [Tokens](../README.md#tokens).
+Lost a `token_id`? `curl "$B/v1/tokens" -H "$H"` lists every unexpired token minted in the account, with its `token_id`, `parent`, `scope`, `actions`, expiry and whether it is revoked (needs `admin` on scope `*`; paged with a `Link` header). Find it there and revoke it as above. The token you were given is there too. More: [Tokens](../README.md#tokens).
 
 ## 2. Make a namespace
 
@@ -80,7 +80,6 @@ curl -X PUT "$B/v1/namespaces/web/issues/fix-login" -H "$H" -H "Idempotency-Key:
 ```
 201
 ETag: "1"
-X-Indexed: true
 {"key":"fix-login","namespace":"web","title":"Fix login","body":"","state":"open",
  "labels":["bug","p1"],"assignee":"sam","creator":"afac7943-8206-4773-91e1-61637b937a8e","comment_count":0,
  "created_at":"2026-12-06T20:26:25.218Z","updated_at":"2026-12-06T20:26:25.218Z","revision":1}
@@ -122,7 +121,7 @@ curl -X PATCH "$B/v1/namespaces/web/issues/fix-login" -H "$H" -H 'If-Match: "1"'
      -H "Idempotency-Key: $(uuidgen)" -d '{"state":"closed","title":"Fix login redirect","labels":["bug"]}'
 ```
 
-The answer is `200` with the whole issue as it now is (`"state":"closed"`, `"revision":2`), `ETag: "2"` and `X-Indexed: true`.
+The answer is `200` with the whole issue as it now is (`"state":"closed"`, `"revision":2`) and `ETag: "2"`.
 
 `If-Match` makes the change conditional: it applies only if the issue is still at that revision, and otherwise answers `412 precondition_failed` (read again, then retry). Without `If-Match` the last write wins. `Idempotency-Key` is optional on a patch; send it anyway, or a retry is a second change. More: [Conditional changes](../README.md#conditional-changes-if-match).
 
@@ -149,8 +148,7 @@ ETag: "606a2b97.8299221a"
 Link: <https://issues.ivar.workers.dev/v1/namespaces/web/issues?state=all&per_page=1&after=2809dc41.WzE3OTY...>; rel="next"
 {"items":[{"key":"fix-login","namespace":"web","title":"Fix login redirect","state":"closed","labels":["bug"],
    "assignee":"sam","creator":"afac7943-8206-4773-91e1-61637b937a8e","comment_count":1,
-   "created_at":"2026-12-06T20:26:25.218Z","updated_at":"2026-12-06T20:26:25.709Z","revision":3}],
- "counts":{}}
+   "created_at":"2026-12-06T20:26:25.218Z","updated_at":"2026-12-06T20:26:25.709Z","revision":3}]}
 ```
 
 An item is the issue without its `body`.
@@ -163,15 +161,15 @@ An item is the issue without its `body`.
 | `since` | ISO 8601 time; issues updated at or after it | |
 | `sort` | `created`, `updated` | `created` |
 | `direction` | `asc`, `desc` | `desc` |
-| `per_page` | 0 to 100 | 30 |
+| `per_page` | 1 to 100 | 30 |
 
 - **Pagination:** request the URL in the `Link: <...>; rel="next"` header, as it is, until a response has no `Link` header. Do not build the `after` cursor yourself.
-- **Count:** `per_page=0` returns `{"items":[],"counts":{"total":2}}`. `total` is an estimate of all issues in the namespace and ignores filters.
+- **Count:** a list has none; page through.
 - **A misspelled parameter is a `400`** that lists the known ones. Nothing is silently ignored.
-- **Freshness:** a list can trail a write. Each write answers `X-Indexed: true` when the list index already has it, and such a write is in every list requested 10 seconds or more after the write's response (nearly always in the very next one). `X-Indexed: false` means the write is committed and readable with `GET`, and the issue is still sending it to the index by itself.
+- **Freshness:** a list can trail a write by a moment. A write is in every list requested 10 seconds or more after its response, and nearly always in the very next one.
 - `curl "$B/v1/namespaces" -H "$H"` lists your namespaces the same way.
 
-More: [Lists](../README.md#lists), [Seeing your own write](../README.md#seeing-your-own-write-x-indexed).
+More: [Lists](../README.md#lists), [Seeing your own write](../README.md#seeing-your-own-write).
 
 ## 6. Errors
 
@@ -187,16 +185,16 @@ Every error is `{"error":{"code":"...","message":"..."}}`. `code` is stable and 
 | 409 | `archived` | The namespace is archived and takes no writes | |
 | 412 | `precondition_failed` | `If-Match` is not the current revision | `GET`, then retry |
 | 422 | `key_reused` | This `Idempotency-Key` was used here with a different body | Use a new key |
-| 503 | `unavailable`, `list_unavailable`, `export_unavailable`, `revocations_unavailable` | Part of the service did not answer in time | Wait for `Retry-After` (1 second), then retry with the same `Idempotency-Key` |
+| 503 | `unavailable` | Part of the service did not answer in time | Wait for `Retry-After` (1 second), then retry with the same `Idempotency-Key` |
 
 An account may send 1,200 reads and 300 writes a minute; past that it gets `429 rate_limited` with `Retry-After: 60`: wait that long, then send the same request again ([Rate limits](../README.md#rate-limits)). A `500` is a bug in the service: please report it. A `503` on a write does not say whether the write happened; the retry with the same key gives the exact answer. Full table: [Errors](../README.md#errors).
 
 ## 7. What is promised
 
 - **A `GET` of one issue returns its latest committed revision.** Always, with no delay.
-- **Lists:** a write that answered `X-Indexed: true` is in every list requested 10 seconds or more later.
+- **Lists:** a write is in every list requested 10 seconds or more after its response.
 - **Token revocation and namespace archiving** are in force everywhere within about 30 seconds. Until then a request may be accepted on one call and refused on the next.
-- **Availability target:** 99.9% of requests answered without a server error while in alpha.
+- **Availability target:** 99.9% of requests answered without a server error, over any 7 days.
 - **No request hangs:** a read is answered within 1 second, a write within 2 and a list within 3.5 (up to 2.5 seconds more on a server that must first load your account's records), or it is a `503`.
 - **Your data is yours to take out:** `GET /v1/export` pages through everything the account holds ([Export](../README.md#export)).
 - **Reuse connections.** A new connection (TCP and TLS) costs 42 to 47 ms at the median, more than a read itself. Many clients close an idle connection after a few seconds (Node's `fetch` after 4): lengthen keep-alive if you call less often than that.
@@ -224,16 +222,15 @@ There is no fixed cap on the number of issues in a namespace or of comments on a
 - **No web interface.** The API is the product.
 - **No text search.** Lists filter by exact match on `state`, one label, `assignee`, `creator` and `since`.
 - **No user directory.** `assignee`, `creator` and `author` are free text that the service does not verify. There is no filter for unassigned issues.
-- **No webhooks or notifications.** To follow changes, poll with `sort=updated&direction=asc&since=<last updated_at you saw>`.
+- **No webhooks or notifications.** To follow changes, poll with `sort=updated&direction=asc&since=<a minute before the last updated_at you saw>`, and drop the items whose `key` and `revision` you already hold ([why not exactly at it](../README.md#lists)).
 - **No delete** for issues or namespaces, no sequence numbers, no cross-namespace list, no attachments, no links between issues.
-- **No way to list an account's tokens.** Keep each `token_id` yourself.
 - **No browser access:** there are no CORS headers.
 
 ## 10. Alpha, and where to report problems
 
 The service is in alpha. Today that means: **stored data is kept across deploys**, and **the shape of the API may still change**, with each change announced on [issue #35](https://github.com/ivarvong/issues/issues/35): subscribe to it.
 
-Report anything wrong, surprising or missing as a [GitHub issue](https://github.com/ivarvong/issues/issues/new). Include the request, the status and the response body. Never include a token.
+Report anything wrong, surprising or missing as a [GitHub issue](https://github.com/ivarvong/issues/issues/new). Include the request, the status, the response body and its `X-Request-Id` header, which finds that request in the service's own records. Never include a token.
 
 ## For your coding agent
 
@@ -259,8 +256,8 @@ Errors     {"error":{"code":"...","message":"..."}}  Read `message`: it says wha
                          -> 201 (200 on replay)
 6. List issues           GET   /v1/namespaces/{namespace}/issues?state=all&labels=bug&per_page=100
                          optional parameters: state (open|closed|all, default open), labels (one label), assignee,
-                         creator, since (ISO 8601), sort (created|updated), direction (asc|desc), per_page (0 to 100)
-                         -> 200 {"items":[...],"counts":{}}; follow the Link rel="next" header until there is none
+                         creator, since (ISO 8601), sort (created|updated), direction (asc|desc), per_page (1 to 100)
+                         -> 200 {"items":[...]}; follow the Link rel="next" header until there is none
 
 Comments    PATCH .../comments/{seq} {"body":"..."} -> 200; DELETE .../comments/{seq} -> 204
 

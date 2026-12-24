@@ -3,27 +3,27 @@
 // per-namespace object from a request path. Every header is derived from a written staleness bound.
 //
 //   GET  /config?read=pool&pool=…&version=…            that version or newer  max-age=31536000, immutable
-//   GET  /config?read=namespace&account=…&namespace=…  namespace record       settings.ts CACHE_NAMESPACE; not found: max-age=5
-//   GET  /config?read=revocations&account=…            revocation record      settings.ts CACHE_REVOCATIONS
+//   GET  /config?read=namespace&account_id=…&namespace=…  namespace record    settings.ts CACHE_NAMESPACE; not found: max-age=5
+//   GET  /config?read=revocations&account_id=…         revocation record      settings.ts CACHE_REVOCATIONS
 //   GET  /config?read=flags                            global flag ruleset    settings.ts CACHE_FLAGS
-//   GET  /config?read=overrides&account=…              account flag overrides settings.ts CACHE_OVERRIDES
+//   GET  /config?read=overrides&account_id=…           account flag overrides settings.ts CACHE_OVERRIDES
 // Each ends with &jurisdiction=…&location_hint=…: the place is part of the cache key.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Aged, Memo } from "../cache.ts";
 import { memo, fresh } from "../cache.ts";
 import type { Decoder } from "../core/decode.ts";
-import { array, bool, int, intOf, json, maybe, object, str } from "../core/decode.ts";
+import { array, bool, int, intOf, json, object, str } from "../core/decode.ts";
 import type { FaultRule } from "../core/faults.ts";
 import { armedFor, rulesIn } from "../core/faults.ts";
 import * as F from "../core/flags.ts";
 import * as names from "../core/names.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, lookup, map, match, none, option, some } from "../core/option.ts";
+import { andThen, getOr, isSome, lookup, map, match, none, option, some } from "../core/option.ts";
 import * as P from "../core/pool.ts";
 import type { Revocations } from "../core/token.ts";
 import { touchedOf } from "../core/cost.ts";
 import type { Touched } from "../core/types.ts";
-import { poolRecordOf } from "../do/account-config.ts";
+import { poolRecordOf } from "../do/pool.ts";
 import type { Place } from "../core/token.ts";
 import { ANYWHERE, jurisdictionOf, locationOf } from "../core/token.ts";
 import type { Site } from "../rpc.ts";
@@ -44,13 +44,13 @@ const reply = ({ status, body, cache, tag, touched }: Readonly<{ status: number;
 const unavailable = (): Response => new Response("{}", { status: 503, headers: { "cache-control": "no-store" } });
 
 type Ctx = ExecutionContext;
-const config = (ctx: Ctx, place: Place, account: names.Account) => stubOf({ namespace: ctx.exports.AccountConfigDO, place, name: names.accountName(account), bound_ms: P.LIMITS.rpc_config_source_ms });
-// Reading the pool record drives unfinished growth, so it has its own bound (LIMITS.rpc_pool_ms).
-const poolConfig = (ctx: Ctx, place: Place, account: names.Account) => stubOf({ namespace: ctx.exports.AccountConfigDO, place, name: names.accountName(account), bound_ms: P.LIMITS.rpc_pool_ms });
+const accountStub = (ctx: Ctx, place: Place, account_id: names.AccountId) => stubOf({ namespace: ctx.exports.AccountDO, place, name: names.accountName(account_id), bound_ms: P.LIMITS.rpc_config_source_ms });
 
 const servePool = async ({ ctx, place, pool, version }: Readonly<{ ctx: Ctx; place: Place; pool: string; version: Option<number> }>): Promise<Response> => {
-  const account = names.poolAccount(pool);
-  const answer = account.t === "some" ? await call("config.source", () => poolConfig(ctx, place, account.value).getPool({ pool }), P.LIMITS.rpc_pool_ms) : none;
+  // Reading the pool record drives unfinished growth, so it has its own bound (LIMITS.rpc_pool_ms). A pool is
+  // named by the ID of what it belongs to: anything else is a path this code did not make, and reaches no object.
+  const known = isSome(names.namespaceId(pool)) || isSome(names.accountId(pool));
+  const answer = known ? await call("config.source", () => stubOf({ namespace: ctx.exports.PoolDO, place, name: pool, bound_ms: P.LIMITS.rpc_pool_ms }).getPool(), P.LIMITS.rpc_pool_ms) : none;
   return match(answer, {
     none: unavailable,
     some: (a) =>
@@ -62,8 +62,8 @@ const servePool = async ({ ctx, place, pool, version }: Readonly<{ ctx: Ctx; pla
   });
 };
 
-const serveNamespace = async ({ ctx, place, account, namespace }: Readonly<{ ctx: Ctx; place: Place; account: Option<names.Account>; namespace: Option<names.Namespace> }>): Promise<Response> => {
-  const name = andThen(account, (a) => map(namespace, (n) => names.namespaceName(a, n)));
+const serveNamespace = async ({ ctx, place, account_id, namespace }: Readonly<{ ctx: Ctx; place: Place; account_id: Option<names.AccountId>; namespace: Option<names.Namespace> }>): Promise<Response> => {
+  const name = andThen(account_id, (a) => map(namespace, (n) => names.namespaceName(a, n)));
   const answer =
     name.t === "some"
       ? await call("config.source", () => stubOf({ namespace: ctx.exports.NamespaceDO, place, name: name.value, bound_ms: P.LIMITS.rpc_config_source_ms }).get(), P.LIMITS.rpc_config_source_ms)
@@ -73,16 +73,16 @@ const serveNamespace = async ({ ctx, place, account, namespace }: Readonly<{ ctx
     none: unavailable,
     some: (a) =>
       a.entity.t === "some" && a.entity.value.data.t === "namespace"
-        ? reply({ status: 200, body: { exists: true, revision: a.entity.value.sync.revision, archived: a.entity.value.data.archived, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, cache: cachePolicy("CACHE_NAMESPACE"), tag, touched: a.touched })
-        : reply({ status: 404, body: { exists: false, revision: 0, archived: false, jurisdiction: "", location_hint: "" }, cache: NAMESPACE_MISSING, tag, touched: a.touched }),
+        ? reply({ status: 200, body: { exists: true, namespace_id: a.entity.value.identity.namespace_id, revision: a.entity.value.sync.revision, archived: a.entity.value.data.archived, jurisdiction: a.entity.value.data.place.jurisdiction, location_hint: a.entity.value.data.place.location_hint }, cache: cachePolicy("CACHE_NAMESPACE"), tag, touched: a.touched })
+        : reply({ status: 404, body: { exists: false, namespace_id: "", revision: 0, archived: false, jurisdiction: "", location_hint: "" }, cache: NAMESPACE_MISSING, tag, touched: a.touched }),
   });
 };
 
-const serveRevocations = async (ctx: Ctx, place: Place, account: Option<names.Account>): Promise<Response> => {
-  const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getRevocations(), P.LIMITS.rpc_config_source_ms) : none;
+const serveRevocations = async (ctx: Ctx, place: Place, account_id: Option<names.AccountId>): Promise<Response> => {
+  const answer = account_id.t === "some" ? await call("config.source", () => accountStub(ctx, place, account_id.value).getRevocations(), P.LIMITS.rpc_config_source_ms) : none;
   return match(answer, {
     none: unavailable,
-    some: (a) => reply({ status: 200, body: { version: a.version, revoked_before: a.revoked_before, revoked: a.revoked }, cache: cachePolicy("CACHE_REVOCATIONS"), tag: revocationsTag(getOr<string>(account, "")), touched: a.touched }),
+    some: (a) => reply({ status: 200, body: { name: a.name, version: a.version, revoked_before: a.revoked_before, revoked: a.revoked }, cache: cachePolicy("CACHE_REVOCATIONS"), tag: revocationsTag(getOr<string>(account_id, "")), touched: a.touched }),
   });
 };
 
@@ -121,18 +121,18 @@ const serveFlags = async (ctx: Ctx): Promise<Response> => {
   });
 };
 
-// One account's flag overrides, from its config object, like its revocations.
-const serveOverrides = async (ctx: Ctx, place: Place, account: Option<names.Account>): Promise<Response> => {
-  const answer = account.t === "some" ? await call("config.source", () => config(ctx, place, account.value).getFlagOverrides(), P.LIMITS.rpc_config_source_ms) : none;
+// One account's flag overrides, from its object, like its revocations.
+const serveOverrides = async (ctx: Ctx, place: Place, account_id: Option<names.AccountId>): Promise<Response> => {
+  const answer = account_id.t === "some" ? await call("config.source", () => accountStub(ctx, place, account_id.value).getFlagOverrides(), P.LIMITS.rpc_config_source_ms) : none;
   return match(answer, {
     none: unavailable,
-    some: (a) => reply({ status: 200, body: F.overridesJson(a.overrides), cache: cachePolicy("CACHE_OVERRIDES"), tag: overridesTag(getOr<string>(account, "")), touched: a.touched }),
+    some: (a) => reply({ status: 200, body: F.overridesJson(a.overrides), cache: cachePolicy("CACHE_OVERRIDES"), tag: overridesTag(getOr<string>(account_id, "")), touched: a.touched }),
   });
 };
 
 // What each read takes, besides `read` itself and the place. Strict, like the list URL: every read has one
 // spelling, so a name this code does not know, a missing one or a repeated one is a path it cannot read.
-const TAKES: Readonly<Record<string, readonly string[]>> = { pool: ["pool", "version"], namespace: ["account", "namespace"], revocations: ["account"], flags: [], overrides: ["account"] };
+const TAKES: Readonly<Record<string, readonly string[]>> = { pool: ["pool", "version"], namespace: ["account_id", "namespace"], revocations: ["account_id"], flags: [], overrides: ["account_id"] };
 
 // ---- purge on write -------------------------------------------------------------------------------------
 // A cached record is purged by its tag when its object changes, so how long it may be cached is not how long
@@ -145,10 +145,10 @@ const TAKES: Readonly<Record<string, readonly string[]>> = { pool: ["pool", "ver
 // then worked for the whole cache lifetime). So a purge only hurries a rare change along. The cache lifetime
 // alone must keep the promised bound, and only revoke and archive spend a purge.
 const tagOf = (name: string): string => `namespace:${name}`;
-export const namespaceTag = (account: names.Account, namespace: names.Namespace): string => tagOf(names.namespaceName(account, namespace));
-export const revocationsTag = (account: string): string => `revocations:${account}`;
+export const namespaceTag = (account_id: names.AccountId, namespace: names.Namespace): string => tagOf(names.namespaceName(account_id, namespace));
+export const revocationsTag = (account_id: string): string => `revocations:${account_id}`;
 export const FLAGS_TAG = "flags";
-export const overridesTag = (account: string): string => `overrides:${account}`;
+export const overridesTag = (account_id: string): string => `overrides:${account_id}`;
 export const forget = async (ctx: Ctx, tag: string): Promise<void> => {
   const started = Date.now();
   const purged = await call("config.purge", () => ctx.exports.ConfigEntry.forget({ tags: [tag] }), P.LIMITS.rpc_purge_ms);
@@ -186,13 +186,13 @@ export class ConfigEntry extends WorkerEntrypoint {
       case "GET pool":
         return origin({ entrypoint: "ConfigEntry", read: "pool", place, work: () => servePool({ ctx: this.ctx, place, pool: at("pool"), version: intOf(at("version")) }) });
       case "GET namespace":
-        return origin({ entrypoint: "ConfigEntry", read: "namespace", place, work: () => serveNamespace({ ctx: this.ctx, place, account: names.account(at("account")), namespace: names.namespace(at("namespace")) }) });
+        return origin({ entrypoint: "ConfigEntry", read: "namespace", place, work: () => serveNamespace({ ctx: this.ctx, place, account_id: names.accountId(at("account_id")), namespace: names.namespace(at("namespace")) }) });
       case "GET revocations":
-        return origin({ entrypoint: "ConfigEntry", read: "revocations", place, work: () => serveRevocations(this.ctx, place, names.account(at("account"))) });
+        return origin({ entrypoint: "ConfigEntry", read: "revocations", place, work: () => serveRevocations(this.ctx, place, names.accountId(at("account_id"))) });
       case "GET flags":
         return origin({ entrypoint: "ConfigEntry", read: "flags", place, work: () => serveFlags(this.ctx) });
       case "GET overrides":
-        return origin({ entrypoint: "ConfigEntry", read: "overrides", place, work: () => serveOverrides(this.ctx, place, names.account(at("account"))) });
+        return origin({ entrypoint: "ConfigEntry", read: "overrides", place, work: () => serveOverrides(this.ctx, place, names.accountId(at("account_id"))) });
       default: {
         annotate("config.bad_path", { outcome: "bad_path", names: given.join(",") });
         return new Response("{}", { status: 404, headers: { "cache-control": "no-store" } });
@@ -213,20 +213,20 @@ const CACHED = ["HIT", "STALE", "UPDATING"];
 // The canonical config URL. It is the whole cache key: named parameters in one fixed order (see TAKES).
 type Asked =
   | Readonly<{ read: "pool"; pool: string; version: number }>
-  | Readonly<{ read: "namespace"; account: names.Account; namespace: names.Namespace }>
-  | Readonly<{ read: "revocations"; account: names.Account }>
+  | Readonly<{ read: "namespace"; account_id: names.AccountId; namespace: names.Namespace }>
+  | Readonly<{ read: "revocations"; account_id: names.AccountId }>
   | Readonly<{ read: "flags" }>
-  | Readonly<{ read: "overrides"; account: names.Account }>;
+  | Readonly<{ read: "overrides"; account_id: names.AccountId }>;
 type Pairs = readonly (readonly [string, Option<string>])[];
 const own = (asked: Asked): Pairs => {
   switch (asked.read) {
     case "pool":
       return [["pool", some(asked.pool)], ["version", some(String(asked.version))]];
     case "namespace":
-      return [["account", some(asked.account)], ["namespace", some(asked.namespace)]];
+      return [["account_id", some(asked.account_id)], ["namespace", some(asked.namespace)]];
     case "revocations":
     case "overrides":
-      return [["account", some(asked.account)]];
+      return [["account_id", some(asked.account_id)]];
     case "flags":
       return [];
   }
@@ -316,14 +316,16 @@ export const readPoolVersion = async ({ ctx, place, pool, version, now }: Versio
 
 // Namespace record. "unknown": config is unreachable and nothing recent is held.
 export type NamespaceStatus = "active" | "archived" | "missing" | "unknown";
-// What the gateway needs to know about a namespace: whether it takes writes, and where it lives.
+// What the gateway needs to know about a namespace: its ID, by which everything in it is addressed; whether it
+// takes writes; and where it lives.
+// `namespace_id`: none unless the namespace exists. It never changes once it does.
 // `place`: where the namespace's issues and shards live. It never changes once the namespace exists.
 // `revision`: the namespace object's revision, which rises with every change to it (0: it does not exist, or
 // is unknown). Of two views of one namespace, the one with the greater revision is the newer.
-export type NamespaceView = Readonly<{ status: NamespaceStatus; place: Place; revision: number }>;
+export type NamespaceView = Readonly<{ status: NamespaceStatus; namespace_id: Option<names.NamespaceId>; place: Place; revision: number }>;
 // Unreadable and nothing recent held. Writes are refused (503). Lists are still served, at the degraded lifetime
 // (see entry/gateway.ts `list`).
-const UNKNOWN: NamespaceView = { status: "unknown", place: ANYWHERE, revision: 0 };
+const UNKNOWN: NamespaceView = { status: "unknown", namespace_id: none, place: ANYWHERE, revision: 0 };
 // How stale a namespace record or a revocation list may be: an archive or a revocation is in force
 // everywhere within LIMITS.trust_ms plus the edge cache's lifetime behind it (see settings.ts): 30 s.
 const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>): Readonly<{ source: Source; age_ms: number }> => ({
@@ -331,74 +333,77 @@ const sourceOf = <V>(recent: boolean, read_now: boolean, held: Option<Aged<V>>):
   age_ms: read_now && !recent ? 0 : getOr(map(held, (h) => h.age_ms), 0),
 });
 const namespaces = memo<NamespaceView>({ budget_bytes: 4 * 1024 * 1024, weigh: () => 200 });
-// `revision`, like the revocation record's `version`, may be missing: an answer from code that did not send
-// it yet (version skew, see rpc.ts) is the oldest there is.
-const namespaceRecord = object({ exists: bool, revision: maybe(int), archived: bool, jurisdiction: jurisdictionOf, location_hint: locationOf });
-type Sought = Readonly<{ ctx: Ctx; place: Place; account: names.Account; namespace: names.Namespace; now: number }>;
-const viewOf = (r: Readonly<{ exists: boolean; revision: Option<number>; archived: boolean; jurisdiction: Place["jurisdiction"]; location_hint: Place["location_hint"] }>): NamespaceView => ({
+const namespaceRecord = object({ exists: bool, namespace_id: str, revision: int, archived: bool, jurisdiction: jurisdictionOf, location_hint: locationOf });
+type Sought = Readonly<{ ctx: Ctx; place: Place; account_id: names.AccountId; namespace: names.Namespace; now: number }>;
+const viewOf = (r: Readonly<{ exists: boolean; namespace_id: string; revision: number; archived: boolean; jurisdiction: Place["jurisdiction"]; location_hint: Place["location_hint"] }>): NamespaceView => ({
   status: !r.exists ? "missing" : r.archived ? "archived" : "active",
+  namespace_id: names.namespaceId(r.namespace_id),
   place: { jurisdiction: r.jurisdiction, location_hint: r.location_hint },
-  revision: getOr(r.revision, 0),
+  revision: r.revision,
 });
 const learnNamespace = (key: string, view: NamespaceView, now: number): NamespaceView => learn({ held: namespaces, key, offered: view, versionOf: (v) => v.revision, now });
-const readNamespaceBehind = async ({ ctx, place, account, namespace, now }: Sought): Promise<void> => {
-  const fetched = await readAt({ ctx, place, asked: { read: "namespace", account, namespace }, decoder: namespaceRecord, site: "config", bound_ms: P.LIMITS.rpc_flags_fill_ms });
-  return void map(andThen(fetched, (f) => f.value), (r) => learnNamespace(inPlace(place, names.namespaceName(account, namespace)), viewOf(r), now));
+const readNamespaceBehind = async ({ ctx, place, account_id, namespace, now }: Sought): Promise<void> => {
+  const fetched = await readAt({ ctx, place, asked: { read: "namespace", account_id, namespace }, decoder: namespaceRecord, site: "config", bound_ms: P.LIMITS.rpc_flags_fill_ms });
+  return void map(andThen(fetched, (f) => f.value), (r) => learnNamespace(inPlace(place, names.namespaceName(account_id, namespace)), viewOf(r), now));
 };
 // How old a copy of a namespace record this isolate still decides by. One that exists (active or archived):
 // LIMITS.trust_ms, like a revocation record, so an archive is in force everywhere within 30 s. One remembered
 // as missing: MEMO_MS (5 s) only, so a namespace that was just created is usable everywhere within 10 s.
 const namespaceTrustMs = (view: NamespaceView): number => (view.status === "missing" ? Math.min(memoMs(), trustMs()) : trustMs());
-export const readNamespace = async ({ ctx, place, account, namespace, now }: Sought): Promise<Read<NamespaceView>> => {
-  const key = inPlace(place, names.namespaceName(account, namespace));
+export const readNamespace = async ({ ctx, place, account_id, namespace, now }: Sought): Promise<Read<NamespaceView>> => {
+  const key = inPlace(place, names.namespaceName(account_id, namespace));
   const held = namespaces.get(key, now);
   const trust_ms = getOr(map(held, (h) => namespaceTrustMs(h.value)), 0);
   const recent = fresh(held, trust_ms);
-  const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "namespace", account, namespace }, decoder: namespaceRecord });
+  const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "namespace", account_id, namespace }, decoder: namespaceRecord });
   const view = andThen(fetched, (f) => map(f.value, (r) => learnNamespace(key, viewOf(r), now)));
-  behind({ ctx, record: `namespace:${key}`, age_ms: ageOf(held), trust_ms, now, refresh: () => readNamespaceBehind({ ctx, place, account, namespace, now }) });
+  behind({ ctx, record: `namespace:${key}`, age_ms: ageOf(held), trust_ms, now, refresh: () => readNamespaceBehind({ ctx, place, account_id, namespace, now }) });
   return {
     value: getOr(recent.t === "some" ? recent : view.t === "some" ? view : fresh(held, 3_600_000), UNKNOWN),
     touched: getOr(map(fetched, (f) => f.touched), []),
     ...sourceOf(recent.t === "some", view.t === "some", held),
   };
 };
-// Where a namespace's issues live, for a request that only needs to find them (a read). A namespace is never
-// deleted and its place never changes, so a copy of any age answers this: after the first read in an isolate,
-// locating a namespace costs nothing. Its state (archived or not) is NOT taken from here: see readNamespace.
+// Which namespace a name means and where its issues live, for a request that only needs to find them (a read).
+// A namespace is never deleted, and neither its ID nor its place ever changes, so a copy of any age answers
+// this: after the first read in an isolate, locating a namespace costs nothing. (A name that could come to mean
+// another namespace, which is what a rename or a restore under the same name would need, has to be bounded here
+// first: this is the one place that trusts a copy without looking at its age.) Its state (archived or not) is NOT taken from here: see readNamespace.
 export const locateNamespace = async (sought: Sought): Promise<Read<NamespaceView>> => {
-  const held = namespaces.get(inPlace(sought.place, names.namespaceName(sought.account, sought.namespace)), sought.now);
+  const held = namespaces.get(inPlace(sought.place, names.namespaceName(sought.account_id, sought.namespace)), sought.now);
   const known = held.t === "some" && (held.value.value.status === "active" || held.value.value.status === "archived");
   return known ? { value: held.value.value, touched: [], source: "memory", age_ms: held.value.age_ms } : readNamespace(sought);
 };
-export const noteNamespace = ({ place, account, namespace, view, now }: Readonly<{ place: Place; account: names.Account; namespace: names.Namespace; view: NamespaceView; now: number }>): void =>
-  void learnNamespace(inPlace(place, names.namespaceName(account, namespace)), view, now);
+export const noteNamespace = ({ place, account_id, namespace, view, now }: Readonly<{ place: Place; account_id: names.AccountId; namespace: names.Namespace; view: NamespaceView; now: number }>): void =>
+  void learnNamespace(inPlace(place, names.namespaceName(account_id, namespace)), view, now);
 
 // Revocation record. none: unreadable and no copy under an hour old, so the caller answers 503.
 // A full record (1,000 revoked ids) is about 100 KB: 16 MB holds 160 of those, or tens of thousands of empty ones.
-// `version`: how many times the account's record was written (do/account-config.ts). Of two copies, the one
+// `version`: how many times the account's record was written (do/account.ts). Of two copies, the one
 // with the greater version is the newer; two of the same version differ only by entries that have expired.
-export type RevocationRecord = Revocations & Readonly<{ version: number }>;
+// `name`: what the account is called, for the request's own event: it is in no token (core/token.ts) and this is
+// the record every request holds. "" for an account that has none.
+export type RevocationRecord = Revocations & Readonly<{ version: number; name: string }>;
 const revocations = memo<RevocationRecord>({ budget_bytes: 16 * 1024 * 1024, weigh: (r) => 200 + 100 * r.revoked.length });
-const revocationRecord: Decoder<RevocationRecord> = (u) => map(object({ version: maybe(int), revoked_before: int, revoked: array(str) })(u), (r) => ({ ...r, version: getOr(r.version, 0) }));
+const revocationRecord: Decoder<RevocationRecord> = object({ name: str, version: int, revoked_before: int, revoked: array(str) });
 const learnRevocations = (key: string, record: RevocationRecord, now: number): RevocationRecord => learn({ held: revocations, key, offered: record, versionOf: (r) => r.version, now });
-export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ ctx: Ctx; place: Place; account: names.Account; now: number }>): Promise<Option<Read<Revocations>>> => {
-  const held = revocations.get(inPlace(place, account), now);
+export const readRevocations = async ({ ctx, place, account_id, now }: Readonly<{ ctx: Ctx; place: Place; account_id: names.AccountId; now: number }>): Promise<Option<Read<RevocationRecord>>> => {
+  const held = revocations.get(inPlace(place, account_id), now);
   const recent = fresh(held, trustMs());
-  const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "revocations", account }, decoder: revocationRecord });
-  const value = map(andThen(fetched, (f) => f.value), (r) => learnRevocations(inPlace(place, account), r, now));
+  const fetched = recent.t === "some" ? none : await read({ ctx, place, asked: { read: "revocations", account_id }, decoder: revocationRecord });
+  const value = map(andThen(fetched, (f) => f.value), (r) => learnRevocations(inPlace(place, account_id), r, now));
   behind({
     ctx,
-    record: `revocations:${inPlace(place, account)}`,
+    record: `revocations:${inPlace(place, account_id)}`,
     age_ms: ageOf(held),
     trust_ms: trustMs(),
     now,
     refresh: async () => {
-      const again = await readAt({ ctx, place, asked: { read: "revocations", account }, decoder: revocationRecord, site: "config", bound_ms: P.LIMITS.rpc_flags_fill_ms });
-      return map(andThen(again, (f) => f.value), (r) => learnRevocations(inPlace(place, account), r, now));
+      const again = await readAt({ ctx, place, asked: { read: "revocations", account_id }, decoder: revocationRecord, site: "config", bound_ms: P.LIMITS.rpc_flags_fill_ms });
+      return map(andThen(again, (f) => f.value), (r) => learnRevocations(inPlace(place, account_id), r, now));
     },
   });
-  const checked = map(recent.t === "some" ? recent : value.t === "some" ? value : fresh(held, 3_600_000), (r): Read<Revocations> => ({
+  const checked = map(recent.t === "some" ? recent : value.t === "some" ? value : fresh(held, 3_600_000), (r): Read<RevocationRecord> => ({
     value: r,
     touched: getOr(map(fetched, (f) => f.touched), []),
     ...sourceOf(recent.t === "some", value.t === "some", held),
@@ -412,10 +417,10 @@ export const readRevocations = async ({ ctx, place, account, now }: Readonly<{ c
 };
 // Whether this isolate holds a copy of the account's revocation record recent enough to decide by: a request
 // that finds one does not wait for `readRevocations`.
-export const trustsRevocations = ({ place, account, now }: Readonly<{ place: Place; account: names.Account; now: number }>): boolean =>
-  fresh(revocations.get(inPlace(place, account), now), trustMs()).t === "some";
-export const noteRevocations = ({ place, account, record, now }: Readonly<{ place: Place; account: names.Account; record: RevocationRecord; now: number }>): void =>
-  void learnRevocations(inPlace(place, account), record, now);
+export const trustsRevocations = ({ place, account_id, now }: Readonly<{ place: Place; account_id: names.AccountId; now: number }>): boolean =>
+  fresh(revocations.get(inPlace(place, account_id), now), trustMs()).t === "some";
+export const noteRevocations = ({ place, account_id, record, now }: Readonly<{ place: Place; account_id: names.AccountId; record: RevocationRecord; now: number }>): void =>
+  void learnRevocations(inPlace(place, account_id), record, now);
 
 // ---- feature-flag records (core/flags.ts, docs/flags.md) ---------------------------------------------------
 // Read on every authenticated request, so they never fail one and never hold one up for long:
@@ -500,8 +505,8 @@ const overrides = memo<F.Overrides>({ budget_bytes: 4 * 1024 * 1024, weigh: (o) 
 const newerOverrides = (held: F.Overrides, read_now: F.Overrides): F.Overrides => (read_now.version >= held.version ? read_now : held);
 export type LoadedOverrides = Readonly<{ t: "overrides"; version: number; source: "fresh" | "cache" | "stale" }> | Readonly<{ t: "defaults"; reason: Missed | "never_written" }>;
 export type LoadedAccount = Readonly<{ loaded: LoadedOverrides; overrides: Option<F.Overrides>; touched: Touched }>;
-export const loadOverrides = async ({ ctx, place, account, now }: Readonly<{ ctx: Ctx; place: Place; account: names.Account; now: number }>): Promise<LoadedAccount> => {
-  const got = await load({ ctx, place, asked: { read: "overrides", account }, decoder: F.overridesOf, site: "overrides", held: overrides, key: inPlace(place, account), newest: newerOverrides, now });
+export const loadOverrides = async ({ ctx, place, account_id, now }: Readonly<{ ctx: Ctx; place: Place; account_id: names.AccountId; now: number }>): Promise<LoadedAccount> => {
+  const got = await load({ ctx, place, asked: { read: "overrides", account_id }, decoder: F.overridesOf, site: "overrides", held: overrides, key: inPlace(place, account_id), newest: newerOverrides, now });
   switch (got.t) {
     case "held":
       return got.value.version > 0
@@ -511,5 +516,5 @@ export const loadOverrides = async ({ ctx, place, account, now }: Readonly<{ ctx
       return { loaded: { t: "defaults", reason: got.reason }, overrides: none, touched: got.touched };
   }
 };
-export const noteOverrides = ({ place, account, record, now }: Readonly<{ place: Place; account: names.Account; record: F.Overrides; now: number }>): void =>
-  overrides.set(inPlace(place, account), getOr(map(overrides.get(inPlace(place, account), now), (h) => newerOverrides(h.value, record)), record), now);
+export const noteOverrides = ({ place, account_id, record, now }: Readonly<{ place: Place; account_id: names.AccountId; record: F.Overrides; now: number }>): void =>
+  overrides.set(inPlace(place, account_id), getOr(map(overrides.get(inPlace(place, account_id), now), (h) => newerOverrides(h.value, record)), record), now);

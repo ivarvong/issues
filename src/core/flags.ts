@@ -87,18 +87,18 @@ const FNV_PRIME = 0x01000193;
 export const fnv1a32 = (text: string): number => Array.from(text, (c) => c.charCodeAt(0)).reduce((hash, code) => Math.imul(hash ^ code, FNV_PRIME) >>> 0, FNV_OFFSET);
 
 // What a request is about. `issue_key` is only ever present together with `namespace`.
-export type Context = Readonly<{ account: string; namespace: Option<string>; issue_key: Option<string> }>;
+export type Context = Readonly<{ account_id: string; namespace: Option<string>; issue_key: Option<string> }>;
 
 const issueOf = (c: Context): Option<string> => andThen(c.namespace, (namespace) => map(c.issue_key, (key) => `${namespace}/${key}`));
 // The value a percentage is drawn over, for a flag's unit. none: the request is not about one.
 const unitValue = (unit: Unit, c: Context): Option<string> => {
   switch (unit) {
     case "account":
-      return some(c.account);
+      return some(c.account_id);
     case "namespace":
-      return map(c.namespace, (namespace) => `${c.account}/${namespace}`);
+      return map(c.namespace, (namespace) => `${c.account_id}/${namespace}`);
     case "issue":
-      return map(issueOf(c), (issue) => `${c.account}/${issue}`);
+      return map(issueOf(c), (issue) => `${c.account_id}/${issue}`);
   }
 };
 // Hundredths of a percent, 0 to 10,000. A stored value outside the range is clamped, never an error.

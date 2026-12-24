@@ -5,7 +5,7 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 import { hexOf } from "./src/core/decode.ts";
-import { NAMESPACE, RATE } from "./src/core/rate.ts";
+import { RATE } from "./src/core/rate.ts";
 import { TEST_MAGIC_TOKEN, TEST_TOKEN_KEY } from "./test/support/fixtures.ts";
 
 const sha256Hex = async (s: string): Promise<string> => hexOf(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
@@ -16,12 +16,12 @@ export default defineConfig({
     cloudflareTest(async () => ({
       config: true,
       miniflare: {
-        bindings: { MODE: "test", LIMITS: JSON.stringify({ max_revoked: 8 }), TOKEN_KEY_k1: TEST_TOKEN_KEY, MAGIC_TOKEN_HASHES: await sha256Hex(TEST_MAGIC_TOKEN), RATE_LIMIT_TIGHT_ACCOUNTS: "internal-ratelimit-test" },
+        bindings: { MODE: "test", LIMITS: JSON.stringify({ max_revoked: 8 }), TOKEN_KEY_k1: TEST_TOKEN_KEY, MAGIC_TOKEN_HASHES: await sha256Hex(TEST_MAGIC_TOKEN), RATE_LIMIT_TIGHT_ACCOUNTS: "internal-ratelimit-test", IMPORT: "on" },
         // The suites send far more than an account may in a minute; one test checks the 429 on the tight allowance.
         ratelimits: {
-          READ_LIMIT: { namespace_id: NAMESPACE.read, simple: { limit: 1_000_000, period: 60 } },
-          WRITE_LIMIT: { namespace_id: NAMESPACE.write, simple: { limit: 1_000_000, period: 60 } },
-          TIGHT_LIMIT: { namespace_id: NAMESPACE.tight, simple: RATE.tight },
+          READ_LIMIT: { namespace_id: "1", simple: { limit: 1_000_000, period: 60 } },
+          WRITE_LIMIT: { namespace_id: "2", simple: { limit: 1_000_000, period: 60 } },
+          TIGHT_LIMIT: { namespace_id: "3", simple: RATE.tight },
         },
       },
     })),

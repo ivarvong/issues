@@ -7,7 +7,7 @@ import type { Option } from "../../src/core/option.ts";
 
 const ruleset = (flags: F.Ruleset["flags"]): Option<F.Ruleset> => some({ version: 1, change_id: "c", flags, faults: [] });
 const overrides = (override: Partial<F.Override>): Option<F.Overrides> => some({ version: 1, flags: { index_await_put: { account: none, namespaces: {}, issues: {}, ...override } } });
-const context: F.Context = { account: "acme", namespace: some("main"), issue_key: some("one") };
+const context: F.Context = { account_id: "acct_aaaaaaaaaaaaaaaaaaaaaaaaaa", namespace: some("main"), issue_key: some("one") };
 const decided = (given: Readonly<{ ruleset: Option<F.Ruleset>; overrides: Option<F.Overrides>; context: F.Context }>): boolean => F.decide({ flag: "index_await_put", ...given });
 const off = ruleset({ index_await_put: { percentage: 0, salt: "" } });
 const on = ruleset({ index_await_put: { percentage: 100, salt: "" } });
@@ -32,8 +32,8 @@ test("a missing record, or a request that lacks the flag's unit, only removes st
   expect(decided({ ruleset: none, overrides: overrides({ account: some(false) }), context })).toBe(false);
   expect(decided({ ruleset: none, overrides: none, context })).toBe(true);
   // index_await_put rolls out by issue: a request about no issue skips the percentage, not the overrides
-  expect(decided({ ruleset: off, overrides: none, context: { account: "acme", namespace: some("main"), issue_key: none } })).toBe(true);
-  expect(decided({ ruleset: off, overrides: overrides({ account: some(false) }), context: { account: "acme", namespace: none, issue_key: none } })).toBe(false);
+  expect(decided({ ruleset: off, overrides: none, context: { account_id: "acct_aaaaaaaaaaaaaaaaaaaaaaaaaa", namespace: some("main"), issue_key: none } })).toBe(true);
+  expect(decided({ ruleset: off, overrides: overrides({ account: some(false) }), context: { account_id: "acct_aaaaaaaaaaaaaaaaaaaaaaaaaa", namespace: none, issue_key: none } })).toBe(false);
   // a stored record may name flags this code does not know, and hold a percentage out of range
   expect(decided({ ruleset: ruleset({ gone: { percentage: 0, salt: "" }, index_await_put: { percentage: 250, salt: "" } }), overrides: none, context })).toBe(true);
 });

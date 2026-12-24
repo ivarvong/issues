@@ -63,7 +63,7 @@ Not carried, so not reachable by a rule today: calls made inside the cached list
 `X-Fault: <rule id>` attaches one stored, unexpired rule to that one request, whatever the rule's target says (its `where` and its expiry still apply). It is honoured for:
 
 - a token of an account named `internal-*`, on any route;
-- an operator (magic) token, on `/v1/flags` and `/v1/accounts/{account}/flags`.
+- an operator (magic) token, on `/v1/flags` and `/v1/accounts/{account_id}/flags`.
 
 From anyone else the header is ignored: no error, no header on the answer, nothing in the timing. It is never read on `/v1/faults`. A request it was honoured for (and any internal or operator request a rule was armed for) is answered with `X-Fault-Armed: <rule ids>`; that header is never sent to a customer.
 
@@ -141,7 +141,7 @@ A run sends at most 300 requests, counted where they are sent. Only requests who
 |---|---|---|---|
 | `entity-read-stall` | `stall`, `entity`, attempt 1 | The hedge answers the read | Every armed read is `200`, p99 under 1.5 s |
 | `entity-transient` | `transient`, `entity`, attempt 1 | The read is retried on a fresh stub | Every armed read is `200`, p99 under 1.5 s: the failed send is sent once more after a backoff of 0 to 100 ms ([internals.md](internals.md#sends-to-an-issue-or-namespace-object)). Until that retry was built (2026-12-06) this ended `ABORTED`, 8 of 8 armed reads `503`. Not yet run against a deploy that has the retry |
-| `shard-put-stall` | `stall`, `shard.put` | The create is still `201`, `X-Indexed: false`, and listed after the retry | Every armed create is `201`/`false` under 2.5 s, and all are listed within 90 s of the rule's removal |
+| `shard-put-stall` | `stall`, `shard.put` | The create is still `201`, `indexed` false on its event, and listed after the retry | Every armed create is `201`/`false` under 2.5 s, and all are listed within 90 s of the rule's removal |
 | `config-read-failure` | `fatal`, `config` | A warm isolate answers from the copy it holds | Every armed read is `200` over 15 s of failing config reads |
 | `flags-all-replicas-stalled` | `stall`, `FlagReplicaDO` `read`, names nobody (**widened**) | Requests are answered from stale flags or defaults | All 100 reads are `200` over 35 s, and the rule is removed by an ordinary write |
 | `flags-replica-unsupported` | `unsupported` at the object, `flags.replica.1` `read`, by `X-Fault` on the operator's own reads | The other two answer | Every armed `GET /v1/flags` is `200` |

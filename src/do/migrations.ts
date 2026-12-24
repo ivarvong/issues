@@ -1,7 +1,7 @@
 // The migration steps, in order, as data. docs/migrations.md is the manual; read it before adding one.
 //
-// Stored data survives every deploy, so a stored shape is never changed by starting again somewhere else (the
-// naming epoch is frozen: src/core/names.ts). It is changed in place: every object applies the steps it still
+// Stored data survives every deploy, so a stored shape is never changed by starting again somewhere else (object
+// names are frozen: src/core/names.ts). It is changed in place: every object applies the steps it still
 // lacks to its own SQLite when it wakes, before its first statement, in one transaction (do/sql.ts `stored`).
 //
 // A step adds ONE column to ONE table that objects already hold, and says so:

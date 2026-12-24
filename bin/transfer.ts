@@ -42,8 +42,9 @@ export const request = (sent: Sent): Promise<Got> => trying(sent, TRIES);
 export const errorCode = (got: Got): string => getOr(andThen(got.body, (body) => map(object({ error: object({ code: str }) })(body), (b) => b.error.code)), got.status === 0 ? "unanswered" : "");
 
 // An account token from the operator's token, for the tools that make their own (bin/drill.ts).
-export const minted = async ({ base, magic, account, cap }: Readonly<{ base: string; magic: string; account: string; cap: Api["budget"] }>): Promise<Option<Api>> => {
-  const got = await request({ api: { base, token: magic, budget: cap, send: network }, method: "POST", path: "/v1/tokens", body: some({ account, scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 900 }), headers: {} });
+// `home`: the jurisdiction and location hint the account was created with, when it has any.
+export const minted = async ({ base, magic, account_id, home, cap }: Readonly<{ base: string; magic: string; account_id: string; home: Readonly<Record<string, string>>; cap: Api["budget"] }>): Promise<Option<Api>> => {
+  const got = await request({ api: { base, token: magic, budget: cap, send: network }, method: "POST", path: "/v1/tokens", body: some({ account_id, ...home, scope: "*", actions: ["read", "write", "admin"], ttl_seconds: 900 }), headers: {} });
   return map(andThen(got.body, object({ token: str })), (b) => ({ base, token: b.token, budget: cap, send: network }));
 };
 

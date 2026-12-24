@@ -8,7 +8,7 @@ import { anything, array, int, json, object, record, str } from "../../src/core/
 import { andThen, getOr, lookup, none, somes } from "../../src/core/option.ts";
 import type { Step } from "../../src/do/migrations.ts";
 import { shipped } from "../../src/do/sql.ts";
-import { get, header, idem, read, send, world } from "../support/client.ts";
+import { get, header, idem, objectReached, read, send, world } from "../support/client.ts";
 
 const STEPS: readonly Step[] = [
   { name: "fixture-issue-priority", table: "issue", column: "priority", statements: ["ALTER TABLE issue ADD COLUMN priority INTEGER NOT NULL DEFAULT 3", "UPDATE issue SET priority = 2 WHERE state = 'open'"] },
@@ -47,7 +47,7 @@ test("a step runs once on an object written before it, in the call that wakes it
   await vi.waitFor(() => expect(objects("NamespaceDO.get").map((line) => numberAt(line, "cost.rows_written"))).toEqual([0]));
 
   // The new columns are there, filled: the default, then the step's own UPDATE.
-  const held = await runInDurableObject(exports.IssueDO.getByName(`issue:9/acme/${w.name}/commented`), (_instance, state) => ({
+  const held = await runInDurableObject(exports.IssueDO.getByName(objectReached(await get(w.token, commented), "issue")), (_instance, state) => ({
     issue: state.storage.sql.exec("SELECT priority, title FROM issue").toArray(),
     comment: state.storage.sql.exec("SELECT pinned, body FROM comment").toArray(),
   }));
@@ -67,13 +67,14 @@ test("a step that fails changes nothing: the call that woke the object is a 503,
   const w = await world("migrate-failing");
   const at = `${w.namespace}/issues/one`;
   await send(w.token, "PUT", at, { title: "Written before the step" }, idem("a"));
-  const before = (await get(w.token, at)).body;
+  const first = await get(w.token, at);
+  const [before, name] = [first.body, objectReached(first, "issue")];
   await evictAllDurableObjects();
   // The ALTER succeeds and the statement after it does not: the transaction undoes both.
   const steps = vi.spyOn(shipped, "steps").mockReturnValue(STEPS.map((step) => ({ ...step, statements: [...step.statements, `UPDATE ${step.table} SET no_such_column = 1`] })));
   const refused = await get(w.token, at);
   expect([refused.status, header(refused, "retry-after")]).toEqual([503, "1"]);
-  const columns = await runInDurableObject(exports.IssueDO.getByName(`issue:9/acme/${w.name}/one`), (_instance, state) => state.storage.sql.exec("PRAGMA table_info(issue)").toArray().map((column) => column["name"]));
+  const columns = await runInDurableObject(exports.IssueDO.getByName(name), (_instance, state) => state.storage.sql.exec("PRAGMA table_info(issue)").toArray().map((column) => column["name"]));
   expect(columns).not.toContain("priority");
   steps.mockReturnValue(STEPS);
   expect((await get(w.token, at)).body).toEqual(before);

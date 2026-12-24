@@ -258,7 +258,7 @@ const experimentRun = async (experiment: Experiment): Promise<Verdict> => {
   const ids = experiment.rules.map((rule) => String(rule["id"]));
   const before = await held();
   const standing = getOr(map(before, (h) => h.ids), []);
-  const minted = await operator({ method: "POST", path: "/v1/tokens", body: some({ account: ACCOUNT, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 900 }), headers: {} });
+  const minted = await operator({ method: "POST", path: "/v1/tokens", body: some({ account_id: ACCOUNT, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 900 }), headers: {} });
   const token = getOr(map(andThen(minted.body, object({ token: str })), (b) => b.token), "");
   const world: World = { token, namespace: `/v1/namespaces/${run_id}`, issue: `/v1/namespaces/${run_id}/issues/probe` };
   // A new namespace is usable everywhere within about 10 seconds, not at once: the probe issue is tried until then.

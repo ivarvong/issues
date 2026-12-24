@@ -4,12 +4,8 @@
 
 An issue tracker you talk to over HTTPS and JSON, built for programs and agents: every write is safe to retry, every refusal says what was wrong, and a single issue is always read current.
 
-```
-https://issues.ivar.workers.dev
-```
-
 ```sh
-B=https://issues.ivar.workers.dev
+B=https://issues.ivar.workers.dev           # the service's address
 H="Authorization: Bearer $ISSUES_TOKEN"     # see "Tokens" for how to get one
 
 curl -X PUT   "$B/v1/namespaces/backend" -H "$H" -H "Idempotency-Key: namespace-backend"
@@ -21,7 +17,7 @@ curl -X PATCH "$B/v1/namespaces/backend/issues/fix-login" -H "$H" -H 'If-Match: 
 curl          "$B/v1/namespaces/backend/issues?state=all" -H "$H"
 ```
 
-This is pre-release software: the shape of the API may change, and every change is announced on [issue #35](https://github.com/ivarvong/issues/issues/35): subscribe to it. Report problems and ask questions in a [new issue](https://github.com/ivarvong/issues/issues/new). The examples below are real exchanges with the production service, captured on 2026-12-05.
+This is pre-release software: the shape of the API may change, and every change is announced on [issue #35](https://github.com/ivarvong/issues/issues/35): subscribe to it. Report problems and ask questions in a [new issue](https://github.com/ivarvong/issues/issues/new). The examples show what the service answers; `issues.example.com` stands for its address, and IDs and times are examples.
 
 **Contents:** [What you can rely on](#what-you-can-rely-on) · [Conventions](#conventions) · [Authentication](#authentication) · [Endpoints](#endpoints) · [Writes](#writes) · [Issues](#issues) · [Comments](#comments) · [Lists](#lists) · [Namespaces](#namespaces) · [Tokens](#tokens) · [Errors](#errors) · [Limits](#limits) · [Reliability](#reliability) · [For agents](#for-agents) · [Known limits](#known-limits)
 
@@ -29,10 +25,10 @@ This is pre-release software: the shape of the API may change, and every change 
 
 1. **You choose the key, and the key is the identity.** `PUT .../issues/{key}` creates the issue with that key. There are no sequence numbers. Without a natural key, `POST .../issues` generates a UUID.
 2. **Every write is safe to retry.** Send an `Idempotency-Key` header and re-send it on a retry: the write happens once. A key re-used for a different request is refused, never guessed at.
-3. **One issue is always read current.** A `GET` of an issue returns the latest committed revision. Lists are derived and can trail a write for a moment; you can ask for a list that includes your own write, and every write reaches the lists without your help.
+3. **One issue is always read current.** A `GET` of an issue returns the latest committed revision. Lists are derived and can trail a write for a moment, normally well under a second and never more than 10 seconds while the service is healthy.
 4. **Nothing is silently ignored.** An unknown field, an unknown query parameter, an invalid value, or a body where none belongs is a `400` that names the problem.
 5. **Nothing is deleted.** Issues are closed and namespaces are archived. Only comments can be removed.
-6. **Overload slows lists, never writes.** A write commits in the issue itself. If the list index is slow, the write still succeeds and tells you it is not listed yet.
+6. **Overload slows lists, never writes.** A write commits in the issue itself. If the list index is slow, the write still succeeds, and it reaches the lists without your help.
 
 ## Conventions
 
@@ -41,6 +37,7 @@ This is pre-release software: the shape of the API may change, and every change 
 - **Methods.** Only the methods in the endpoint table exist: `HEAD` and `OPTIONS` are `405`. This is a server-to-server API with no CORS headers, so a browser page cannot call it directly, and none are planned.
 - **Timestamps** are ISO 8601, UTC.
 - **Lengths** are counted in Unicode code points: an emoji is one character.
+- **Request ID.** Every response carries `X-Request-Id`, new for each request, success or not. Quote it when you report a problem: it finds that request in the service's own records.
 - **Caching.** Every response carries `Cache-Control: private, no-cache` (`no-store` when it holds a token): keep a copy if you like, and revalidate it with its `ETag`. A list of comments has no `ETag`.
 
 ## Authentication
@@ -63,7 +60,6 @@ That header is the only place a credential is accepted. Tokens are secrets: keep
 |---|---|---|---|
 | `PUT /v1/namespaces/{namespace}` | `admin` | required | Create a namespace. Optional body: where its data lives |
 | `GET /v1/namespaces/{namespace}` | `read` | | Read a namespace |
-| `GET /v1/namespaces/{namespace}/audit` | `admin` | not taken (`400`) | Operations: compare one index shard with its issues. Takes `shard`, `limit` (1 to 100) and `after`; any other parameter is a `400`. Its answer names internal objects and may change without notice |
 | `PATCH /v1/namespaces/{namespace}` | `admin` | optional | Archive, un-archive |
 | `GET /v1/namespaces` | `read` on scope `*` | | List namespaces |
 | `GET /v1/export` | `read` on scope `*` | not taken (`400`) | [Export](#export) everything the account holds, a page at a time |
@@ -120,35 +116,18 @@ A create of an issue or a namespace takes no `If-Match`: there is nothing yet to
 
 A header that an endpoint does not use is refused, not ignored. `If-Match` is taken only by the `PATCH` of an issue or a namespace: on any other write it is a `400` ("this endpoint takes no If-Match header"). `If-None-Match` is taken by a `GET` and by a create: on any other write it is a `400`. Comments have no revision and no `ETag`, so a comment add, edit or remove cannot be conditional: an edit is always last write wins.
 
-### Seeing your own write: `X-Indexed`
+### Seeing your own write
 
-A `GET` of an issue or a namespace always returns the latest committed write. A list is built from an index that each issue updates right after it commits, and a write tells you where that stands:
+A `GET` of an issue or a namespace always returns the latest committed write.
 
-| Response header | Meaning |
-|---|---|
-| `X-Indexed: true` | The index had this write before the response was sent |
-| `X-Indexed: false` | The write is committed and a `GET` returns it, but it is not in lists yet |
+A list is built from an index that each issue updates right after it commits. **A write is in every list request sent 10 seconds or more after that write's response.** In practice the next list nearly always has it. So to list what you just wrote: list, and if the write is not there, list again until 10 seconds have passed.
 
-**A write that answered `X-Indexed: true` is in every list request sent 10 seconds or more after that write's response.** Once a namespace's index has more than 8 shards, the figure is 20 seconds.
+When the service is failing, a list can be older than that:
 
-In practice the next list nearly always has it. Where the 10 seconds come from:
+- If the index does not take a write, the write still stands and a `GET` returns it. The issue then sends it to the index again by itself, after about 2 seconds and at doubling intervals for up to an hour, and any request to that issue sends it at once.
+- If the index or a namespace's state cannot be read, a list is answered from an earlier copy instead of failing: at most 130 seconds old, and then `503`. The response does not say that it was answered from a copy.
 
-- While the index has 8 shards or fewer, no list is answered from a stored copy: every list request reads the index. The one exception is a request that arrives while an identical list (same query, same page) is already being computed: it shares that answer, and that answer may have read the index just before your write. Computing a list normally takes about 30 ms, and it is cut off at 3 seconds, so a list request sent 3 seconds or more after your write cannot share an answer that began before it. The 10 seconds promised leave room above that.
-- Past 8 shards a computed list is also reused for 5 seconds, and for up to 5 more while a fresh one is computed behind it: 3 seconds to compute plus 10 of reuse, promised as 20.
-- So to list what you just wrote: list, and if the write is not there, list again, until 10 seconds (or 20) have passed since the write answered. To read one issue you just wrote, `GET` it: that is never stale.
-
-When the service is failing, the bound is longer and a list can be older than that:
-
-- If part of the index does not answer, a list is answered from the last complete copy for up to 60 seconds instead of failing: such a list can be 70 seconds behind (75 past 8 shards). After that it is a `503 list_unavailable`.
-- If the service cannot read a namespace's state, it reuses that namespace's lists for 60 seconds, and for up to 60 more while a fresh one is computed or while the index does not answer: such a list can be 130 seconds behind.
-- 130 seconds is the most in any combination. The response does not say that it was answered from a copy.
-
-Details:
-
-- `X-Indexed` is on every write that changes an issue or a namespace: creates, patches, adding or removing a comment. A comment edit changes neither the issue nor its list item, and carries no `X-Indexed`.
-- Issue and comment writes apply to the namespace's issue list. Namespace writes apply to `GET /v1/namespaces`.
-- `X-Indexed: false` means the index did not confirm in time: about 500 ms for a create, 200 ms for any other write. The index never refuses a write, so this is slowness, and the write is normally still on its way. If the index call is lost altogether, **the issue sends it again by itself**: after about 2 seconds, then at doubling intervals for up to an hour. You do not need to do anything, and the 10 seconds then count from when the index has the write, which no header reports.
-- `X-Read-Token` is gone. Responses do not carry it, and a request that sends it is treated as if it had not.
+Issue and comment writes show in the namespace's issue list, and namespace writes in `GET /v1/namespaces`. Editing a comment changes nothing a list shows.
 
 ## Issues
 
@@ -161,7 +140,6 @@ Idempotency-Key: k1
 
 201
 ETag: "1"
-X-Indexed: true
 {"key":"Fix-Login","namespace":"docs","title":"Fix login","body":"It is broken.","state":"open",
  "labels":["bug","p1"],"assignee":"sam","creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","comment_count":0,
  "created_at":"2026-12-05T19:07:36.770Z","updated_at":"2026-12-05T19:07:36.770Z","revision":1}
@@ -202,7 +180,6 @@ Idempotency-Key: p1
 
 200
 ETag: "2"
-X-Indexed: true
 {"key":"Fix-Login","namespace":"docs","title":"Fix login","body":"It is broken.","state":"closed",
  "labels":["bug","p1"],"assignee":null,"creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","comment_count":0,
  "created_at":"2026-12-05T19:07:36.770Z","updated_at":"2026-12-05T19:07:37.391Z","revision":2}
@@ -224,7 +201,6 @@ Idempotency-Key: c1
 {"body":"hello"}
 
 201
-X-Indexed: true
 {"seq":1,"author":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4","body":"hello",
  "created_at":"2026-12-05T19:07:39.256Z","updated_at":"2026-12-05T19:07:39.256Z"}
 ```
@@ -257,8 +233,7 @@ Link: <https://issues.ivar.workers.dev/v1/namespaces/docs/issues?state=all&per_p
     "created_at":"2026-12-05T19:38:25.518Z","updated_at":"2026-12-05T19:38:25.518Z","revision":1},
    {"key":"second","namespace":"docs","title":"Second","state":"open","labels":["bug"],"assignee":null,
     "creator":"a0650925-d34b-4284-ae31-416381b08030","comment_count":0,
-    "created_at":"2026-12-05T19:38:25.084Z","updated_at":"2026-12-05T19:38:25.084Z","revision":1}],
- "counts":{}}
+    "created_at":"2026-12-05T19:38:25.084Z","updated_at":"2026-12-05T19:38:25.084Z","revision":1}]}
 ```
 
 An item is the issue without its `body`.
@@ -272,12 +247,13 @@ An item is the issue without its `body`.
 | `since` | ISO 8601 timestamp; items updated at or after it | |
 | `sort` | `created`, `updated` | `created` |
 | `direction` | `asc`, `desc` | `desc` |
-| `per_page` | 0 to 100 | 30 |
+| `per_page` | 1 to 100 | 30 |
 | `after` | the cursor from a `Link` header | |
 
-- **Paging by `sort=updated` is not a snapshot:** an issue that changes during the walk moves behind or ahead of your cursor. Walking `desc`, it can be missed; walking `asc`, it can come back a second time, with its newer revision (keep the later copy). To sync everything changed since a time, page with `sort=updated&direction=asc&since=<last updated_at you saw>`, and start the next sync from the last `updated_at` you read. `sort=created` does not have this problem.
+- **Paging by `sort=updated` is not a snapshot:** an issue that changes during the walk moves behind or ahead of your cursor. Walking `desc`, it can be missed; walking `asc`, it can come back a second time, with its newer revision (keep the later copy). `sort=created` does not have this problem.
+- **To follow changes,** page with `sort=updated&direction=asc&since=<time>` and start the next sync a little **before** the last `updated_at` you read, not at it. A write can reach the index after a later one has, and it then carries its own, earlier `updated_at`: a sync that starts exactly where the last one ended would pass it for good. Overlap by a minute in the ordinary course, and by an hour once in a while, which is as long as an issue keeps retrying its index entry. Drop the items whose `key` and `revision` you already hold.
 - **Paging:** follow `Link: <...>; rel="next"` until there is no `Link` header. A cursor belongs to the query that produced it: used with different filters or order it is a `400`.
-- **Size:** `per_page=0` returns `{"items":[],"counts":{"total":3}}`. `total` is an estimate of all issues in the namespace, whatever their state; filters do not apply to it. For an exact or filtered count, page through.
+- **Counts:** a list has none. To count, page through.
 - **`ETag`:** equal ETags mean equal responses. An ETag is specific to the exact query, so `If-None-Match` answers `304` only for the query that produced it.
 - A misspelled parameter is refused, not ignored:
 
@@ -298,7 +274,6 @@ Idempotency-Key: namespace-1
 
 201
 ETag: "1"
-X-Indexed: true
 {"name":"Docs","state":"active","jurisdiction":null,"location_hint":null,
  "creator":"ce9b6126-588f-4138-a0f0-c4d8901b4cb4",
  "created_at":"2026-12-05T19:07:36.473Z","updated_at":"2026-12-05T19:07:36.473Z","revision":1}
@@ -312,10 +287,8 @@ X-Indexed: true
 |---|---|---|
 | `archived` | `true` or `false` | Archived: issue creates, patches and all comment writes answer `409 archived`. Reads and lists keep working |
 
-- **List freshness is the service's business, not a setting.** A write that answered `X-Indexed: true` is in every list sent 10 seconds or more after it (20 seconds once the index has more than 8 shards), and nearly always in the next one. See [Seeing your own write](#seeing-your-own-write-x-indexed).
 - An archive or un-archive applies everywhere within about 30 seconds. Until then a write may be refused on one request and accepted on the next. A new namespace is usable everywhere within about 10 seconds: until then a request may answer `404` "no such namespace" (a namespace that was just asked for and did not exist is remembered as missing for up to 5 seconds in the cache and 5 more in each server's memory).
 - Both bounds hold while the service is healthy. If the record cannot be read at all (an outage of the object that holds it), the service keeps working from the last copy it read instead of refusing every request, for up to 2 hours: 1 hour in the cache, then 1 hour in each server's memory. A change that had not yet spread when the outage began is not in force until the outage ends or that time runs out. With no copy left, requests are refused with `503`.
-- If the service cannot read a namespace's state, it reuses that namespace's lists for up to 60 seconds (up to 120 while a fresh one is computed) until it can.
 
 `GET /v1/namespaces` lists them:
 
@@ -326,8 +299,7 @@ GET /v1/namespaces?per_page=1
 ETag: "4f3cd93a.a14847cb"
 Link: <https://issues.ivar.workers.dev/v1/namespaces?per_page=1&after=67e7e14c.WzE3OTY0OTk1MDMwMjIsImRvY3MtbXhhdGYzcmsiXQ>; rel="next"
 {"items":[{"name":"Docs","state":"active","creator":"a0650925-d34b-4284-ae31-416381b08030",
-           "created_at":"2026-12-05T19:38:23.022Z","updated_at":"2026-12-05T19:38:23.022Z","revision":1}],
- "counts":{}}
+           "created_at":"2026-12-05T19:38:23.022Z","updated_at":"2026-12-05T19:38:23.022Z","revision":1}]}
 ```
 
 An item is the namespace without `jurisdiction` and `location_hint`. The list takes `state` (`active`, `archived`, `all`; default `all`), `creator`, `since`, `sort`, `direction`, `per_page` and `after`, with the same meaning and paging as an issue list.
@@ -358,13 +330,13 @@ Link: <https://issues.ivar.workers.dev/v1/export?per_page=3&after=eyJ0IjoiY29tbW
 - **Order:** a namespace, then each of its issues, each followed by its comments in `seq` order; then the next namespace. A thing always comes after what it belongs to.
 - **Paging:** `per_page` is 1 to 100 (default 100) and counts items of every kind. Follow `Link: <...>; rel="next"` until a response has none; that is the end. `after` is the cursor from that header and nothing else: any other value is `400`, as is any other parameter. A cursor does not expire.
 - **A page can hold fewer items than `per_page`, or none, and still have a next page.** It ends early at 1 MiB of items (it always holds at least one) or when its time is up (about 2 seconds of reading; it answers within about 4). Go by the `Link` header, not by the count.
-- **`503 export_unavailable`** (with `Retry-After: 1`): this page could not be read. Send the same request again; no cursor is lost.
+- **A `503`** (with `Retry-After: 1`): this page could not be read. Send the same request again; no cursor is lost.
 - **Format:** pages of JSON, the same `{"items": [...]}` and `Link` as every list, so the paging code you have works. Not one long stream: a page is bounded in size and time, each is retried on its own, and an export that stops resumes from its last cursor.
-- **Consistency:** each item is the latest state of that thing when its page was built. An export is not a snapshot of one instant: something written while it runs may or may not be in it, and an issue's `comment_count` can differ by the comments written between reading the issue and reading its comments. Issues are found through the list index, so a write that answered `X-Indexed: false` appears once the index has it. For an exact copy, stop writing, wait 20 seconds, then export.
+- **Consistency:** each item is the latest state of that thing when its page was built. An export is not a snapshot of one instant: something written while it runs may or may not be in it, and an issue's `comment_count` can differ by the comments written between reading the issue and reading its comments. Issues are found through the list index, so a new one appears once a list would have it. For an exact copy, stop writing (or archive the namespaces), wait 60 seconds, then export.
 - **Data location:** a namespace's issues and comments are read inside its jurisdiction, like every other read. The response is assembled where your request arrives.
 - An export reads the stored objects themselves, never a cached list.
 
-**Tools.** `bin/export.ts` writes an export to a file and resumes one that stopped; `bin/restore.ts` puts a file back through this API, into the same account or another, and can be run again without creating anything twice. A restore keeps names, titles, bodies, state, labels, assignees, creators, comment order, authors and where data lives. It does **not** keep `created_at`, `updated_at`, `revision`, a comment's `seq` (comments are renumbered from 1), or a namespace's `creator`: the API does not let a client set them. [docs/export.md](docs/export.md) has the full list and the restore drill.
+**Tools.** `bin/export.ts` writes an export to a file and resumes one that stopped; `bin/restore.ts` puts a file back through this API, into the same account or another, and can be run again without creating anything twice. A restore keeps names, titles, bodies, state, labels, assignees, creators, comment order, authors and where data lives. It does **not** keep `created_at`, `updated_at`, `revision`, a comment's `seq` (comments are renumbered from 1), or a namespace's `creator`: the API does not let a client set them. (An operator moving a whole account to another deployment can keep all of these: [docs/production.md](docs/production.md).) [docs/export.md](docs/export.md) has the full list and the restore drill.
 
 ## Tokens
 
@@ -378,7 +350,7 @@ POST /v1/tokens
 
 201
 Cache-Control: no-store
-{"token":"<token>","token_id":"32bb7188-9639-4e47-823a-9257914b4919","account":"readme","scope":"docs/fix-login","actions":["read"],
+{"token":"<token>","token_id":"32bb7188-9639-4e47-823a-9257914b4919","account_id":"acct_n3hultaofpzhdcvusmtbmxfmca","scope":"docs/fix-login","actions":["read"],
  "issued_at":"2026-12-05T19:47:41.512Z","expires_at":"2026-12-05T19:48:41.000Z"}
 ```
 
@@ -389,7 +361,7 @@ Cache-Control: no-store
 | `ttl_seconds` | required. 1 to 7,776,000 (90 days). There is no default |
 | `jurisdiction` | optional, operator token only. `eu`, `us` or `fedramp`. See [Data location](#data-location) |
 | `location_hint` | optional, operator token only. `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me` |
-| `account` | required with an operator token: the account to mint for. With any other token it may be left out, or must be that token's own account |
+| `account_id` | required with an operator token: the ID of the account to mint for. With any other token it may be left out, or must be that token's own |
 
 - Actions are separate, with one overlap: every write answers with the thing written, so a token with `write` and no `read` sees an issue whenever it patches it.
 - Any token with the `mint` action can mint. The new token never exceeds its parent: same account, a scope inside the parent's, a subset of its actions, and an expiry no later than the parent's. Asking for more is `403`. Expiries are rounded down to whole seconds, so a `ttl_seconds` that reaches past the parent's lifetime by less than one second (each counted from its own `issued_at`, before rounding) is not refused: the new token gets the parent's `expires_at`. So minting with your own token's `ttl_seconds`, or with what it had left a moment ago, succeeds. One second or more past it is `403`.
@@ -406,12 +378,13 @@ Any valid token can ask what it is. It needs no action, and a revoked or expired
 GET /v1/tokens/self
 
 200
-{"token_id":"e2601c6e-3c89-400d-a000-3181b50688e2","account":"readme","scope":"web","actions":["read","write"],
+{"token_id":"e2601c6e-3c89-400d-a000-3181b50688e2","account_id":"acct_n3hultaofpzhdcvusmtbmxfmca","account_name":"readme","scope":"web","actions":["read","write"],
  "issued_at":"2026-12-07T02:13:34.214Z","expires_at":"2026-12-07T02:14:34.000Z","root_issued_at":"2026-12-07T02:13:34.193Z",
  "jurisdiction":null,"location_hint":null,
  "parent":"0b0d74fa-bedc-43f3-8d5f-a6db70859a86","ancestors":["0b0d74fa-bedc-43f3-8d5f-a6db70859a86"]}
 ```
 
+- `account_id` is permanent and is what every other answer calls the account. `account_name` is a label (`null` when it has none).
 - `parent` is the token that minted this one, and `ancestors` its whole line, oldest first: revoking any of them revokes this token. Both are empty (`null`, `[]`) for a token the operator minted.
 - `root_issued_at` is the `issued_at` of the operator-minted token at the top of its family: what a `{"before": ...}` revocation is judged on.
 - `jurisdiction` and `location_hint` are the account's place, `null` when not set.
@@ -427,14 +400,12 @@ GET /v1/tokens?per_page=1
 200
 Link: <https://issues.ivar.workers.dev/v1/tokens?per_page=1&after=eyJpc3N1ZWRfYXQiOjE3OTY2MDk2MTQxOTMsInRva2VuX2lkIjoiMGIwZDc0ZmEtYmVkYy00M2YzLThkNWYtYTZkYjcwODU5YTg2In0>; rel="next"
 {"items":[{"token_id":"0b0d74fa-bedc-43f3-8d5f-a6db70859a86","parent":null,"scope":"*","actions":["read","write","admin","mint"],
-           "issued_at":"2026-12-07T02:13:34.193Z","expires_at":"2026-12-07T02:23:34.000Z","revoked":false,"revocation":null}],
- "recorded_since":"2026-12-07T02:13:34.193Z"}
+           "issued_at":"2026-12-07T02:13:34.193Z","expires_at":"2026-12-07T02:23:34.000Z","revoked":false,"revocation":null}]}
 ```
 
 - Each item is what was recorded at mint: `token_id`, `parent` (the minting token's id, `null` for an operator-minted one), `scope`, `actions`, `issued_at`, `expires_at`. Never the token or anything it could be rebuilt from.
 - `revoked` says whether the token would be refused now, judged as when it is presented. `revocation` says why: `{"by":"token_id","token_id":"<id>","revoked_at":"<time>"}` names the token itself or the ancestor whose revocation covers it; `{"by":"before","before":"<time>"}` is the account's time mark ([Revoking](#revoking)); `null` when not revoked. Revoke a listed token by its `token_id`.
 - `per_page` is 1 to 100 (default 30). When there are more, the `Link` header has the next page (`rel="next"`); its `after` is opaque. Any other parameter is a `400`.
-- **Only tokens minted since the account began recording are listed.** Recording started with the deploy of this endpoint; `recorded_since` is the issue time of the first token the account recorded (`null` if none was). Every token issued since is listed. A token minted earlier is not, and cannot be: its details exist only in the token. To be rid of one of those whose `token_id` is lost, [rotate](#revoking) (which ends its whole family and every other family rooted earlier) or let it expire.
 - A narrower token is `403`.
 
 ### Data location
@@ -452,7 +423,7 @@ PUT /v1/namespaces/eu-support        Idempotency-Key: ...
 - Both are optional and shown on the namespace (`null` when not set). To leave one unset, omit the field: `null` is what a read shows, and is not accepted on a create (`400`). Changing them afterwards is `400`: stored data cannot move.
 - A namespace created with no body lives where its account does.
 
-**The account's own place.** An operator can mint an account's first token with `jurisdiction` and `location_hint`. That is where the account's namespace records, its list of namespaces and its revocations live, and it is the default for its namespaces. It is inherited by every token minted from that one, and a minted token asking for a different one is `403`. An account name in two jurisdictions is two separate accounts: always mint an account with the same one.
+**The account's own place.** An operator can create an account with a `jurisdiction` and a `location_hint`, and mints for it with the same ones. That is where the account's namespace records, its list of namespaces and its revocations live, and it is the default for its namespaces. It is inherited by every token minted from that one, and a minted token asking for a different one is `403`. It is chosen when the account is created.
 
 What a jurisdiction does **not** cover:
 
@@ -466,15 +437,25 @@ What a jurisdiction does **not** cover:
 The operator gives you one of two things.
 
 - **An account token.** Use it as is.
-- **An operator token.** It does one thing: mint. Mint yourself an account token with it, naming the account in `account`. The name is your choice (lower case), and the account exists once a token for it does:
+- **An operator token.** It creates accounts and mints tokens for them. Create one, then mint yourself an account token with the ID it answers:
+
+  ```
+  POST /v1/accounts
+  Authorization: Bearer <operator token>
+  Idempotency-Key: readme
+  {"name":"readme"}
+
+  201
+  {"account_id":"acct_n3hultaofpzhdcvusmtbmxfmca","name":"readme","created_at":"2026-12-23T00:25:15.876Z"}
+  ```
 
   ```
   POST /v1/tokens
   Authorization: Bearer <operator token>
-  {"account":"readme","scope":"*","actions":["read","write","admin","mint"],"ttl_seconds":3600}
+  {"account_id":"acct_n3hultaofpzhdcvusmtbmxfmca","scope":"*","actions":["read","write","admin","mint"],"ttl_seconds":3600}
   ```
 
-  On any other endpoint an operator token gets `403`.
+  The ID is permanent and the name is a label. On an account's own endpoints an operator token gets `403`. The other things an operator can do are in [docs/production.md](docs/production.md).
 
 Accounts are isolated: a token for one account gets `404` for another account's namespaces.
 
@@ -492,7 +473,7 @@ POST /v1/tokens/revoke   {"before":"2026-12-05T19:47:41.512Z"}     every token f
 
 Tokens come in **families**: a token minted by the operator, and every token minted from it, and from those, at any depth. A token minted from another belongs to that token's family for good, whenever it is minted. Both forms of revocation follow the family, so a revoked token cannot outlive its revocation by minting a new one.
 
-- `token_id` is the UUID returned at mint, in upper or lower case. A lost one is in [the list](#listing-tokens), for tokens minted since the account began recording. A single-token revocation is held for 90 days, the longest a token can live, and counts toward the limit of 1,000 for that long.
+- `token_id` is the UUID returned at mint, in upper or lower case. A lost one is in [the list](#listing-tokens). A single-token revocation is held for 90 days, the longest a token can live, and counts toward the limit of 1,000 for that long.
 - `before` is an ISO 8601 timestamp with a zone, read to the millisecond, such as an `issued_at` from a mint. It revokes every token whose family's first token (the operator-minted one) was issued **strictly before** it: all of that family, including tokens minted from it after `before`, and after the call. A token's own issue time plays no part. A number, or a time more than 60 seconds ahead, is a `400`. A time slightly ahead (a fast clock) is taken as now. The mark only moves forward: an earlier `before` than the one in force changes nothing.
 - **To rotate:** have the operator mint a replacement, then revoke `before` the replacement's `issued_at`. The replacement and everything minted from it keep working; every older family stops. The replacement must come from the operator: a token minted from the one being replaced is in its family and stops with it. `{"before": <now>}` revokes every family first issued before that millisecond, the caller's included.
 - `before` is exclusive, and issue times are whole milliseconds. Two operator-minted tokens can carry the same `issued_at`, and then no `before` separates them: that `issued_at` keeps both, and anything later ends both. So before rotating, compare the replacement's `issued_at` with the old token's. If they are equal, revoke the old one by `token_id`. A token issued in the very millisecond of a `{"before": <now>}` is likewise kept.
@@ -538,7 +519,7 @@ If-Match is not the current revision of this issue: read it again, then retry
 | 422 | `key_reused` | This `Idempotency-Key` was already used here with a different body | Use a new key for a new write |
 | 429 | `rate_limited` | The account sent more reads or writes in a minute than its [rate limit](#rate-limits) allows. Nothing was read or written | Wait the `Retry-After` seconds (60), then send the same request again, with the same `Idempotency-Key` |
 | 500 | `internal` | A bug in the service. It is recorded | Report it |
-| 503 | `unavailable`, `list_unavailable`, `export_unavailable`, `revocations_unavailable` | Part of the service did not answer within its time bound | Retry after the `Retry-After` the response carries (1 second), with backoff and the same `Idempotency-Key` |
+| 503 | `unavailable` | Part of the service did not answer within its time bound | Retry after the `Retry-After` the response carries (1 second), with backoff and the same `Idempotency-Key` |
 
 ## Limits
 
@@ -583,8 +564,8 @@ The allowances are approximate, and are a protection for the service rather than
 
 - **A `500` is a bug.** The service is built never to answer one.
 - **A `503` means part of the service did not answer within its time bound**, so a request never hangs: a read is answered within 1 second, a write within 2 and a list within 3.5, and a server that must first load your token's revocations and the namespace's record can take up to 2.5 seconds more (3.5, 4.5 and 6 seconds at the very most). Before it answers `503` the service has already tried again where that is safe. Every `503` carries `Retry-After: 1`. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
-- **Stored data survives every deploy.** Since 2026-12-06 nothing you store is reset: a change to how data is stored is applied in place ([docs/migrations.md](docs/migrations.md)), and a deploy that would leave stored data out of reach does not pass its own gate. You can take everything out and put it back: see [Export](#export). The service is still in alpha, so the shape of the API may change, with notice on [issue #35](https://github.com/ivarvong/issues/issues/35) before it does: subscribe to it.
-- **Objective:** 99.9% of requests answered without a server error while the service is in alpha, and 99.99% at release.
+- **Stored data survives every deploy.** Nothing you store is reset: a change to how data is stored is applied in place ([docs/migrations.md](docs/migrations.md)), and a deploy that would leave stored data out of reach does not pass its own gate. You can take everything out and put it back: see [Export](#export). The shape of the API may still change, with notice on [issue #35](https://github.com/ivarvong/issues/issues/35) before it does: subscribe to it.
+- **Objective:** 99.9% of requests answered without a server error, over any 7 days.
 - **Typical latency** inside the service: read 7 ms, list 30 ms, patch 66 ms, create 225 ms (a create waits up to 500 ms for the list index, and normally hears back in about 70 ms). Reuse connections: a new connection (TCP and TLS) added 42 to 47 ms at the median in our measurements, more than the read itself. Many HTTP clients close a connection idle for a few seconds (Node's `fetch` after 4), so a client that calls less often than that pays it every time unless its keep-alive is lengthened.
 
 Current figures, the measurement method and the design are in [docs/internals.md](docs/internals.md). Cache measurements for one object read through Workers Cache are in [docs/workers-cache-reads.md](docs/workers-cache-reads.md).
@@ -595,20 +576,19 @@ Current figures, the measurement method and the design are in [docs/internals.md
 - **One fresh UUID per logical write** as `Idempotency-Key`, on every write to a namespace, an issue or a comment, re-sent on every retry of that write. (Minting and revoking a token take none.)
 - **`409 conflict` on create means it already exists.** Read it and carry on. It is not a failure of your run.
 - **To change an issue based on what it says:** `GET`, then `PATCH` with `If-Match` set to its `ETag`. On `412`, start again from the `GET`.
-- **To list what you just wrote,** list, and if the write is missing list again, until 10 seconds have passed since the write answered (20 once the index has more than 8 shards). It is nearly always in the first list. To check one write, `GET` the issue: that is always current. If a write answered `X-Indexed: false`, `GET` that issue once first: any request to an issue makes it send its index entry again.
+- **To list what you just wrote,** list, and if the write is missing list again, until 10 seconds have passed since the write answered. It is nearly always in the first list. To check one write, `GET` the issue: that is always current.
 - **Read the `message` of a `400`.** It names what to fix, and lists the names the endpoint accepts.
 - **The `message` of a `404` says what is missing:** "no such namespace" when the namespace does not exist, "no such issue in this namespace" when it does and the issue does not.
-- **Size of a namespace:** `per_page=0`. Exact counts: page through.
+- **Counts:** page through; a list carries none.
 - **Search is exact-match filters** (`state`, `labels`, `assignee`, `creator`, `since`). There is no text search.
 
 ## Known limits
 
 Open work is tracked in the [issues](https://github.com/ivarvong/issues/issues).
 
-- **The token list starts with this deploy.** Tokens minted before an account began recording (`recorded_since`) are not listed, and no endpoint can find them.
 - **Revocation and archiving are not instant:** up to about 30 seconds for each, and up to 2 hours if the record that holds them cannot be read during that time (see [Tokens](#tokens) and [Namespaces](#namespaces)).
 - **A patch retried more than 24 hours later** is applied as a new change.
-- **`counts.total` is an estimate** and ignores filters.
+- **Lists carry no counts.** Page through to count.
 - **`labels` filters on one label.** There is no filter for unassigned issues and no text search.
 - **A namespace's list index has no fixed size** ([#3](https://github.com/ivarvong/issues/issues/3)). The index adds shards as it fills; each holds 2 GiB, about 4 million issues at the roughly 0.5 KB per issue measured so far.
 

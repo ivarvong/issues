@@ -82,8 +82,8 @@ export type World = Readonly<{
   violations: readonly string[];
 }>;
 
-export const POOL = "idx:acme/main";
-const ALL_SHARDS = [0, 1, 2, 3].map((n) => `${POOL}#${n}`);
+export const POOL = "ns_aaaaaaaaaaaaaaaaaaaaaaaaaa"; // a pool is named by what it lists: here a namespace's ID
+const ALL_SHARDS = [0, 1, 2, 3].map((n) => `${POOL}/${n}`);
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 const freshWorld = (sc: Scenario): World => ({
@@ -159,7 +159,7 @@ const msgOf = (w: World, op: Op, shards: readonly string[]): E.Msg => {
       return {
         t: "create",
         address_ok: true,
-        identity: { account: "acme", namespace: "main", id: op.id, display: op.id.toUpperCase(), create_token: op.token, create_hash: "", creator: "u" },
+        identity: { account_id: "acct_aaaaaaaaaaaaaaaaaaaaaaaaaa", namespace_id: POOL, namespace: "main", id: op.id, display: op.id.toUpperCase(), create_token: op.token, create_hash: "", creator: "u" },
         data: { t: "issue", title: "t", body: "", state: "open", labels: [], assignee: none, comment_count: 0, next_comment_seq: 1 },
         shards,
       };
@@ -193,7 +193,6 @@ const createdRight = (w: World, op: Op, reply: E.Reply): boolean => {
 // The model's stand-in for database size: one unit per row. A put is sized as if accepted, so a cap of n
 // seals on the nth row, as the old row cap did.
 const sized = (m: ShardModel, extra: number): S.Shard => ({ ...m.shard, bytes: Object.keys(m.rows).length + extra });
-const countsOf = (m: ShardModel): M.Counts => ({ total: Object.keys(m.rows).length });
 
 const applyShard = (m: ShardModel, shard: S.Shard, effects: readonly S.ShardEffect[]): ShardModel =>
   effects.reduce<ShardModel>(
@@ -227,7 +226,7 @@ const asks = (name: string, effects: readonly S.ShardEffect[]): readonly Wire[] 
     }
   });
 
-// The control plane is not where the interesting races are: a message to AccountConfigDO is applied
+// The control plane is not where the interesting races are: a message to AccountDO is applied
 // at once, and a setPool is acknowledged in the same event. What stays interleaved is WHICH shards
 // have heard of a pool version, against every put, remove and read.
 const configure = (w: World, core: Core, msg: P.ConfigMsg): World => {
@@ -326,16 +325,7 @@ const answer = (w: World, e: M.ListEffect): M.ListMsg => {
           rows: selectTop(Object.values(m.rows), e.q),
           version: m.shard.meta.version,
           pool_version: m.shard.meta.pool_version,
-          counts: countsOf(m),
         }),
-      };
-    }
-    case "summary": {
-      const m = shardOf(w, e.shard);
-      return {
-        t: "read",
-        shard: e.shard,
-        result: some({ rows: [], version: m.shard.meta.version, pool_version: m.shard.meta.pool_version, counts: countsOf(m) }),
       };
     }
     case "fetch_pool":

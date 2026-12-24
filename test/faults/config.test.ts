@@ -9,7 +9,7 @@ import { bool, int, json, object, str } from "../../src/core/decode.ts";
 import * as names from "../../src/core/names.ts";
 import { andThen, getOr, map, none, option, some } from "../../src/core/option.ts";
 import { door } from "../../src/rpc.ts";
-import { errorCode, get, header, mint, read, send } from "../support/client.ts";
+import { accountId, errorCode, get, header, mint, read, send } from "../support/client.ts";
 
 const real = Date.now.bind(Date);
 const clock = { ahead_ms: 0 };
@@ -57,7 +57,7 @@ test("refresh behind the answer: a copy past the refresh age and inside the trus
   const child = await minted(root);
   expect((await get(child.token, NAMESPACES)).status).toBe(200); // the isolate now holds the account's record
   // Revoked at the account's object itself, as by another isolate: this one is not told, and holds the old record.
-  const account = exports.AccountConfigDO.getByName(getOr(map(names.account("config-faults-behind"), names.accountName), ""));
+  const account = exports.AccountDO.getByName(getOr(map(names.accountId(await accountId("config-faults-behind")), names.accountName), ""));
   expect((await account.revoke({ t: "token", token_id: child.token_id, expires_at: Math.floor(real() / 1000) + 3_600 })).revoked).toEqual([child.token_id]);
   age();
   const spy = vi.spyOn(console, "log").mockImplementation(() => none);
@@ -80,7 +80,7 @@ test("an isolate decides by its copy of a namespace record for LIMITS.trust_ms, 
   const root = await mint("config-faults-namespace");
   expect((await send(root, "PUT", "/v1/namespaces/held", {}, { "idempotency-key": "held" })).status).toBe(201); // the isolate now holds the record
   // Archived at the namespace's object itself, as by another isolate: this one is not told.
-  const held = exports.NamespaceDO.getByName(getOr(andThen(names.account("config-faults-namespace"), (a) => map(names.namespace("held"), (n) => names.namespaceName(a, n))), ""));
+  const held = exports.NamespaceDO.getByName(getOr(andThen(names.accountId(await accountId("config-faults-namespace")), (a) => map(names.namespace("held"), (n) => names.namespaceName(a, n))), ""));
   expect((await held.patch({ op: "archive", hash: "archive", if_revision: none, archived: some(true), shards: [] })).outcome).toBe("ok");
   const spy = vi.spyOn(console, "log").mockImplementation(() => none);
   const lines = (): readonly string[] => spy.mock.calls.map((c) => String(c[0]));
@@ -132,14 +132,15 @@ test("read ahead: with no trusted copy of the revocation record, an issue read i
 
 test("read ahead, token revoked: 401 token_revoked exactly as when nothing was started, nothing of the issue, and the discarded read is on the ledger", async () => {
   const { child, order } = await idle("config-faults-discarded");
-  const account = exports.AccountConfigDO.getByName(getOr(map(names.account("config-faults-discarded"), names.accountName), ""));
+  const account = exports.AccountDO.getByName(getOr(map(names.accountId(await accountId("config-faults-discarded")), names.accountName), ""));
   expect((await account.revoke({ t: "token", token_id: child.token_id, expires_at: Math.floor(real() / 1000) + 3_600 })).revoked).toEqual([child.token_id]);
   const spy = vi.spyOn(console, "log").mockImplementation(() => none);
   const refused = await get(child.token, AHEAD_ISSUE);
   expect([refused.status, errorCode(refused), header(refused, "etag"), header(refused, "x-touched"), order]).toEqual([401, "token_revoked", "", "[]", ["entity started", "config answered"]]);
   // The isolate now holds the record, so the same token's next read is refused before anything is started: the same response.
   const again = await get(child.token, AHEAD_ISSUE);
-  expect([again.status, again.body, [...again.headers]]).toEqual([refused.status, refused.body, [...refused.headers]]);
+  const same = (got: typeof again) => [got.status, got.body, [...got.headers].filter(([name]) => name !== "x-request-id")]; // each request has its own
+  expect(same(again)).toEqual(same(refused));
   expect(order).toEqual(["entity started", "config answered"]);
   await settle(50);
   const lines = spy.mock.calls.map((c) => String(c[0]));

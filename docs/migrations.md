@@ -1,12 +1,12 @@
 # Migrations: changing a stored shape without losing what is stored
 
-Since 2026-12-06 a real project keeps its issues here. Before that day the service held test data only, and a change to a stored shape bumped the naming epoch (`EPOCH` in [`src/core/names.ts`](../src/core/names.ts)), which started an empty world and left everything written before out of reach. That is over.
+Real projects keep their issues here. Until 2026-12-06 a change to a stored shape gave every object a new name instead, which started an empty world and left what was written before out of reach. Object names now hold no version at all, so there is nothing to change to do that.
 
 ## The rule
 
 **Stored data survives every deploy.** Three things hold it, and [`bin/schema.ts`](../bin/schema.ts), the first gate of [`bin/ship.sh`](../bin/ship.sh), fails the deploy when any of them is broken:
 
-1. **The epoch is frozen at 9.** It is part of every object's name. Any other value fails, and `--write` does not record it.
+1. **An object's name never changes.** [`schema.lock`](../schema.lock) records what every kind of object is called, by example (`EXAMPLES` in [`src/core/names.ts`](../src/core/names.ts)). A name that comes out differently fails, and `--write` does not record it.
 2. **A table keeps the shape it first shipped with, unless a migration step changes it.** [`schema.lock`](../schema.lock) holds every `CREATE` statement as it first shipped. The statement in the code may differ from that only by what the steps on its table add. The gate builds both in SQLite (the first statement plus the steps, and the statement as it is now) and compares the columns: name, type, `NOT NULL`, default and order.
 3. **The list of steps only grows.** `schema.lock` holds each step's name and hash, in order. A recorded step that was edited, moved or removed fails.
 
@@ -70,7 +70,7 @@ The same reasoning covers a rollback of the use deploy: the expand build carries
 
 ## What is forbidden
 
-- **Changing `EPOCH`.**
+- **Changing what an object is named.** Moving data between two ways of naming takes a new Worker and an import: [production.md](production.md).
 - **Editing, reordering or removing a step** that is in `schema.lock`.
 - **Changing a `CREATE` statement** in any way except adding the columns of new steps at its end. That includes constraints, column order, and removing the statement of a table that has shipped.
 - **A step that is not an added column:** dropping or renaming a column, changing a type, a new index on a table that already holds rows. Measured locally, `RENAME COLUMN` wrote 10 rows and `DROP COLUMN` 7 on a two-column table, and neither is something older code survives.
@@ -83,6 +83,6 @@ When a change does not fit, the gate is what changes first, deliberately and wit
 ## What proves it
 
 - [`test/ledger/migration.test.ts`](../test/ledger/migration.test.ts): real objects written before two fixture steps apply them once in the read that wakes them, and their issue, comments and namespace read back unchanged; an object without a step's table applies nothing and writes no row; a step that fails leaves the table as it was, answers `503`, and is applied by the next call. No step has shipped yet, so the steps are a fixture put where the shipped list is read (`shipped` in `src/do/sql.ts`); the objects, tables and pass are the real ones.
-- [`test/core/schema.test.ts`](../test/core/schema.test.ts): the gate refuses a changed epoch, a changed `CREATE` with no step, a step with no matching `CREATE`, an edited or removed step, and a step that is not an added column.
+- [`test/core/schema.test.ts`](../test/core/schema.test.ts): the gate refuses a changed object name, a changed `CREATE` with no step, a step with no matching `CREATE`, an edited or removed step, and a step that is not an added column.
 
 Not verified: any of this in production (no step has shipped), and that production authorizes `PRAGMA table_info` as the local runtime does (same runtime code, different build).

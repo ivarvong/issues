@@ -10,9 +10,7 @@ import { evictDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterEach, expect, test, vi } from "vitest";
 import { array, object, str } from "../../src/core/decode.ts";
-import * as names from "../../src/core/names.ts";
-import type { Option } from "../../src/core/option.ts";
-import { andThen, getOr, map, match, none } from "../../src/core/option.ts";
+import { getOr, head, map, none, option } from "../../src/core/option.ts";
 import type { Site } from "../../src/rpc.ts";
 import { door } from "../../src/rpc.ts";
 import { injectedError } from "../../src/rpc/protocol.ts";
@@ -35,10 +33,14 @@ const keys = (got: Got): readonly string[] => getOr(map(read(got, object({ items
 // No Workers Cache under vitest: every list is its own fan-out.
 const listed = async (w: Readonly<{ token: string; namespace: string }>): Promise<readonly string[]> => keys(await get(w.token, `${w.namespace}/issues?state=all`));
 // Fire the issue's retry timer now, as the runtime would when it comes due. true: a timer was armed.
-const stubOf = (namespace: string, key: string): Option<DurableObjectStub> =>
-  andThen(names.account("acme"), (a) => andThen(names.namespace(namespace), (n) => map(names.key(key), (k) => exports.IssueDO.getByName(names.issueName(a, n, k)))));
-const alarm = (namespace: string, key: string): Promise<boolean> =>
-  match(stubOf(namespace, key), { some: (stub) => runDurableObjectAlarm(stub), none: () => Promise.resolve(false) });
+// The issue is not asked for its name (a request to it repairs what a dropped put left): a list of its namespace
+// reaches a shard, whose name is the namespace's ID and the shard's number, and that ID names the issue too.
+type In = Readonly<{ token: string; namespace: string }>;
+const stubOf = async (w: In, key: string): Promise<DurableObjectStub> => {
+  const reached = getOr((await get(w.token, `${w.namespace}/issues`)).touched, []);
+  return exports.IssueDO.getByName(`${getOr(map(head(reached.filter((t) => t.cls === "shard")), (t) => t.name), "").replace(/\/\d+$/, "")}/${key}`);
+};
+const alarm = async (w: In, key: string): Promise<boolean> => runDurableObjectAlarm(await stubOf(w, key));
 const settle = (): Promise<void> => new Promise((done) => setTimeout(done, 50));
 
 test("control: with no fault a create is indexed, listed, and its timer is cancelled", async () => {
@@ -46,7 +48,7 @@ test("control: with no fault a create is indexed, listed, and its timer is cance
   const made = await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
   expect([made.status, header(made, "x-indexed")]).toEqual([201, "true"]);
   expect(await listed(w)).toEqual(["a"]);
-  expect(await alarm(w.name, "a")).toBe(false);
+  expect(await alarm(w, "a")).toBe(false);
 });
 
 test("index write dropped: the write succeeds unlisted, and the retry timer lists it with no client", async () => {
@@ -58,15 +60,39 @@ test("index write dropped: the write succeeds unlisted, and the retry timer list
   expect((await get(w.token, `${w.namespace}/issues/a`)).status).toBe(200);
   expect(await listed(w)).toEqual([]);
   // the fault persists: the timer fires, the put fails again, and the timer is armed again
-  expect(await alarm(w.name, "a")).toBe(true);
+  expect(await alarm(w, "a")).toBe(true);
   await settle();
   expect(await listed(w)).toEqual([]);
   // recovery: the next firing gets through
   heal();
-  expect(await alarm(w.name, "a")).toBe(true);
+  expect(await alarm(w, "a")).toBe(true);
   await settle();
   expect(await listed(w)).toEqual(["a"]);
-  expect(await alarm(w.name, "a")).toBe(false);
+  expect(await alarm(w, "a")).toBe(false);
+});
+
+// README "Listing": a row that reaches its shard late carries the `updated_at` of its write, not of its arrival. So a
+// client that starts each sync at the last `updated_at` it saw can pass a row that was not there yet, for good.
+// Starting an overlap earlier, and dropping the (key, revision) pairs it holds already, does not.
+test("a sync from the last updated_at seen misses a row its shard got late, and a sync that overlaps gets it", async () => {
+  const w = await world("f-late-row");
+  const page = object({ items: array(object({ key: str, updated_at: str })) });
+  const sync = async (since: number): Promise<readonly Readonly<{ key: string; updated_at: string }>[]> =>
+    getOr(map(read(await get(w.token, `${w.namespace}/issues?state=all&sort=updated&direction=asc&per_page=100&since=${new Date(since).toISOString()}`), page), (b) => b.items), []);
+  inject("shard.put", "drop");
+  await send(w.token, "PUT", `${w.namespace}/issues/late`, { title: "late" }, idem("late"));
+  heal();
+  await new Promise((done) => setTimeout(done, 5));
+  await send(w.token, "PUT", `${w.namespace}/issues/prompt`, { title: "prompt" }, idem("prompt"));
+  // The first sync sees the later write and not the earlier one; its cursor is now past the row that is missing.
+  const first = await sync(0);
+  const cursor = Date.parse(getOr(map(option(first.at(-1)), (row) => row.updated_at), ""));
+  expect(first.map((row) => row.key)).toEqual(["prompt"]);
+  await alarm(w, "late");
+  await settle();
+  expect((await sync(0)).map((row) => row.key)).toEqual(["late", "prompt"]);
+  expect((await sync(cursor)).map((row) => row.key)).toEqual(["prompt"]);
+  expect((await sync(cursor - 60_000)).map((row) => row.key)).toEqual(["late", "prompt"]);
 });
 
 test("the issue's object is evicted with its index write unconfirmed: the timer is durable and still lists it", async () => {
@@ -76,9 +102,9 @@ test("the issue's object is evicted with its index write unconfirmed: the timer 
   expect(header(made, "x-indexed")).toBe("false");
   heal();
   // everything the object held in memory is gone; what it stored, and its timer, are not
-  await match(stubOf(w.name, "a"), { some: (stub) => evictDurableObject(stub), none: () => Promise.resolve() });
+  await evictDurableObject(await stubOf(w, "a"));
   expect(await listed(w)).toEqual([]);
-  expect(await alarm(w.name, "a")).toBe(true);
+  expect(await alarm(w, "a")).toBe(true);
   await settle();
   expect(await listed(w)).toEqual(["a"]);
 });
@@ -91,9 +117,9 @@ test("index answer lost: the row is listed although the issue could not know, an
   expect(await listed(w)).toEqual(["a"]);
   heal();
   // recovery: the retry is answered "already have it", which the issue takes as confirmed
-  expect(await alarm(w.name, "a")).toBe(true);
+  expect(await alarm(w, "a")).toBe(true);
   await settle();
-  expect(await alarm(w.name, "a")).toBe(false);
+  expect(await alarm(w, "a")).toBe(false);
   expect(header(await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "b" }, idem("p")), "x-indexed")).toBe("true");
 });
 
@@ -104,7 +130,7 @@ test("a body-only edit that cannot reach the index is retried like any other cha
   const edited = await send(w.token, "PATCH", `${w.namespace}/issues/a`, { body: "new" }, idem("p"));
   expect([edited.status, header(edited, "x-indexed")]).toEqual([200, "false"]);
   heal();
-  expect(await alarm(w.name, "a")).toBe(true);
+  expect(await alarm(w, "a")).toBe(true);
   await settle();
   const revision = object({ items: array(object({ revision: (u) => (Number.isInteger(u) ? { t: "some", value: Number(u) } : { t: "none" }) })) });
   expect(getOr(map(read(await get(w.token, `${w.namespace}/issues?state=all`), revision), (b) => b.items.map((i) => i.revision)), [])).toEqual([2]);
@@ -148,7 +174,7 @@ test("a shard unreadable: the list is refused whole, never partial", async () =>
   await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"));
   inject("shard.read", "drop");
   const refused = await get(w.token, `${w.namespace}/issues?state=all`);
-  expect([refused.status, errorCode(refused)]).toEqual([503, "list_unavailable"]);
+  expect([refused.status, errorCode(refused)]).toEqual([503, "unavailable"]);
   heal();
   await send(w.token, "PATCH", `${w.namespace}/issues/a`, { title: "b" }, idem("p"));
   expect(await listed(w)).toEqual(["a"]);
@@ -163,7 +189,7 @@ test("config unreadable: an unknown namespace takes no writes and an unknown acc
   expect([unknown.status, errorCode(unknown)]).toEqual([503, "unavailable"]);
   // an account whose revocations were never read: the token cannot be checked, so it is refused
   const denied = await get(stranger, "/v1/namespaces/x");
-  expect([denied.status, errorCode(denied)]).toEqual([503, "revocations_unavailable"]);
+  expect([denied.status, errorCode(denied)]).toEqual([503, "unavailable"]);
   // a namespace read moments ago keeps working from memory
   expect((await send(w.token, "PUT", `${w.namespace}/issues/a`, { title: "a" }, idem("a"))).status).toBe(201);
   heal();
@@ -203,9 +229,8 @@ test("an unanswered call is reported with its site, how it failed and how long i
 // ---- the pool record under concurrent change ---------------------------------------------------------
 
 test("a seal that lands while a growth step waits on its shards is not overwritten when that step resumes", async () => {
-  const named = andThen(names.account("acme"), (a) => map(names.namespace("f-race"), (n) => ({ pool: names.issuePool(a, n), account: names.accountName(a) })));
-  const { pool, account } = getOr(named, { pool: "", account: "" });
-  const config = exports.AccountConfigDO.getByName(account);
+  const pool = "ns_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const record = exports.PoolDO.getByName(pool);
   const gate = Promise.withResolvers<boolean>();
   const count = { n: 0 };
   vi.spyOn(door, "pass").mockImplementation((at, work) => {
@@ -213,15 +238,15 @@ test("a seal that lands while a growth step waits on its shards is not overwritt
     // the growth step's four announcements wait; everything after them goes straight through
     return at === "shard.pool" && count.n <= 4 ? gate.promise.then(work) : pass(at, work);
   });
-  const growing = config.grow({ pool, seen_version: 0 });
+  const growing = record.grow({ seen_version: 0 });
   await settle();
-  const sealed = await config.seal({ pool, shard: `${pool}#0` });
-  expect(sealed.record.writable.includes(`${pool}#0`)).toBe(false);
+  const sealed = await record.seal({ shard: `${pool}/0` });
+  expect(sealed.record.writable.includes(`${pool}/0`)).toBe(false);
   gate.resolve(true);
   await growing;
   heal();
-  const after = await config.getPool({ pool });
-  expect([after.record.writable.includes(`${pool}#0`), after.record.version >= sealed.record.version, after.record.listable.length]).toEqual([false, true, 4]);
+  const after = await record.getPool();
+  expect([after.record.writable.includes(`${pool}/0`), after.record.version >= sealed.record.version, after.record.listable.length]).toEqual([false, true, 4]);
 });
 
 test("an issue that is slow to answer is asked once more: the write happens once, is answered, and the hedge is reported", async () => {

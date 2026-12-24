@@ -1,5 +1,5 @@
 // What the service costs in Durable Objects, by operation and by object method, from Workers Observability.
-//   node bin/cost.ts [minutes]     (default: the last 60 minutes)
+//   node --env-file=.env bin/cost.ts [minutes]     (default: the last 60 minutes)
 // Two kinds of wide event are read (docs/internals.md "Cost" says what each field is and what it leaves out):
 //   `gateway`  one per request: what the objects it reached reported back (`cost.do_requests`, `cost.rows_read`,
 //              `cost.rows_written`, `cost.alarms_set`). Work an object does after it replies is not in it.
@@ -10,7 +10,9 @@
 import { execFileSync } from "node:child_process";
 import { array, json, num, object, str } from "../src/core/decode.ts";
 import { andThen, getOr, lookup, option } from "../src/core/option.ts";
+import { deployment } from "../ops/deployment.ts";
 
+const WORKER = deployment(process.env).worker;
 // https://developers.cloudflare.com/durable-objects/platform/pricing/ (Workers Paid, SQLite storage backend), read 2026-12-06.
 const PRICED = "2026-12-06";
 const DOLLARS_PER_MILLION_REQUESTS = 0.15;
@@ -37,7 +39,7 @@ const query = ({ span, groups, calculations }: Readonly<{ span: string; groups: 
     view: "calculations",
     limit: 500,
     parameters: {
-      filters: [{ key: "$metadata.service", operation: "eq", type: "string", value: "issues" }, { key: "span", operation: "eq", type: "string", value: span }],
+      filters: [{ key: "$metadata.service", operation: "eq", type: "string", value: WORKER }, { key: "span", operation: "eq", type: "string", value: span }],
       calculations,
       groupBys: groups.map((value): Group => ({ type: "string", value })),
     },
@@ -88,9 +90,9 @@ const SERVED_BY: Readonly<Record<string, readonly string[]>> = {
   "namespace.get": ["NamespaceDO ⬤ get"],
   "namespace.patch": ["NamespaceDO ⬤ patch", "IndexShard ⬤ put"],
   "namespace.list": ["IndexShard ⬤ top"],
-  "token.revoke": ["AccountConfigDO ⬤ revoke"],
-  "overrides.get": ["AccountConfigDO ⬤ getFlagOverrides"],
-  "overrides.put": ["AccountConfigDO ⬤ setFlagOverrides"],
+  "token.revoke": ["AccountDO ⬤ revoke"],
+  "overrides.get": ["AccountDO ⬤ getFlagOverrides"],
+  "overrides.put": ["AccountDO ⬤ setFlagOverrides"],
   "flags.get": ["FlagReplicaDO ⬤ rpc"],
   "flags.put": ["FlagReplicaDO ⬤ rpc"],
 };

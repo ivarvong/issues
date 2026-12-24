@@ -1,14 +1,13 @@
 // ListEntry: the cached fan-out (scatter-gather) for one canonical list request. The path IS the cache
 // key: the gateway builds it, there is no query string and no Authorization header.
 //
-//   /list?pool=…&sort=…&direction=…[&state][&labels][&assignee][&creator][&since]&per_page=…[&after]&max_age=…&jurisdiction=…&location_hint=…
+//   /list?pool=…[&namespace]&sort=…&direction=…[&state][&labels][&assignee][&creator][&since]&per_page=…[&after]&max_age=…&jurisdiction=…&location_hint=…
 //
 // A shell over the machine in core/merge.ts: each round performs the machine's reads in parallel, each
 // with its own bound, and feeds the answers back. One failed shard fails the request (never a partial
 // list); stale-if-error then serves the last good page.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { intOf, oneOf } from "../core/decode.ts";
-import * as names from "../core/names.ts";
 import * as M from "../core/merge.ts";
 import type { Option } from "../core/option.ts";
 import { andThen, getOr, map, match, none, option, some } from "../core/option.ts";
@@ -39,10 +38,6 @@ const perform = async ({ ctx, place, pool, effect: e }: Target & Readonly<{ effe
       const a = await read(() => shard(e.shard).top({ shard: e.shard, q: e.q }));
       return { msg: { t: "read", shard: e.shard, result: a }, touched: touch(e.shard, a) };
     }
-    case "summary": {
-      const a = await read(() => shard(e.shard).summary({ shard: e.shard }));
-      return { msg: { t: "read", shard: e.shard, result: map(a, (s) => ({ ...s, rows: [] })) }, touched: touch(e.shard, a) };
-    }
     case "fetch_pool": {
       const r = await readPoolVersion({ ctx, place, pool, version: e.version, now: Date.now() });
       return { msg: { t: "pool", record: map(r, (x) => x.value) }, touched: getOr(map(r, (x) => x.touched), []) };
@@ -68,8 +63,9 @@ const run = async ({ ctx, place, pool, step: st, touched }: Target & Readonly<{ 
 
 // The gateway's list URL (see `listing` there): named parameters, unset ones absent. Strict: a name this
 // code does not know means the gateway is on another version, and guessing would serve the wrong list.
-const NAMES = ["pool", "sort", "direction", "state", "labels", "assignee", "creator", "since", "per_page", "after", "max_age", "jurisdiction", "location_hint"];
-const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; max_age: number }>> => {
+// `namespace`: a list of issues, and what their namespace is called. Absent: a list of an account's namespaces.
+const NAMES = ["pool", "namespace", "sort", "direction", "state", "labels", "assignee", "creator", "since", "per_page", "after", "max_age", "jurisdiction", "location_hint"];
+const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; namespace: Option<string>; q: M.ListQ; max_age: number }>> => {
   const at = (name: string): Option<string> => option(p.get(name));
   const pool = at("pool");
   const order = andThen(at("sort"), oneOf(["created", "updated"]));
@@ -85,13 +81,14 @@ const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; 
     order.t === "some" &&
     dir.t === "some" &&
     per_page.t === "some" &&
-    per_page.value >= 0 &&
+    per_page.value >= 1 &&
     per_page.value <= 100 &&
     getOr(map(since, (s) => s.t === "some"), true) &&
     getOr(map(after, (c) => c.t === "some"), true);
   return valid
     ? some({
         pool: pool.value,
+        namespace: at("namespace"),
         max_age: Math.min(LIMITS.list_max_age_degraded_s, Math.max(0, max_age.value)),
         q: {
           order: order.value,
@@ -110,11 +107,13 @@ const parse = (p: URLSearchParams): Option<Readonly<{ pool: string; q: M.ListQ; 
 // there. `age`: the answer is then stored for `age`, and served for as
 // long again while it revalidates. On top of that, stale-if-error: while this entrypoint fails, the last
 // good page is served for up to 60 s past `age`.
-// `age` is 0 while a pool is narrow and 5 s once it is wide (k > 8), where every fan-out is expensive, and
+// `age` is 0 while a pool is narrow and WIDE_AGE_S once it is wide (k > 8), where every fan-out is expensive, and
 // never less than the gateway asks for in the path (more than 0 only when it could not read the namespace's
 // state). At 0 the entry is always revalidated: one fan-out shared by everyone asking at that moment.
+// WIDE_AGE_S is what keeps one promise true at every size: 3 + 2 * 3 is 9 seconds, inside the 10 of list_ms.
+const WIDE_AGE_S = 3;
 const cacheControl = (k: number, max_age: number): string => {
-  const age = Math.max(max_age, k <= LIMITS.cache_switch_k ? 0 : 5);
+  const age = Math.max(max_age, k <= LIMITS.cache_switch_k ? 0 : WIDE_AGE_S);
   return age === 0 ? cachePolicy("CACHE_LIST") : `max-age=${age}, stale-while-revalidate=${age}, stale-if-error=${Math.max(60, age)}`;
 };
 
@@ -135,12 +134,12 @@ export class ListEntry extends WorkerEntrypoint {
     const parsed = parse(url.searchParams);
     const max_age = getOr(map(parsed, (v) => v.max_age), 0);
     const now = Date.now();
-    const ran: Option<Readonly<{ pool: string; ran: Option<Ran>; config: Touched }>> =
+    const ran: Option<Readonly<{ pool: string; namespace: Option<string>; ran: Option<Ran>; config: Touched }>> =
       parsed.t === "some"
         ? await (async () => {
             const record = await readPool({ place, pool: parsed.value.pool, now });
             const work = run({ ctx: this.ctx, place, pool: parsed.value.pool, step: M.listStart(parsed.value.q, record.value), touched: [] });
-            return some({ pool: parsed.value.pool, ran: await bounded(work, LIMITS.rpc_list_run_ms), config: record.touched });
+            return some({ pool: parsed.value.pool, namespace: parsed.value.namespace, ran: await bounded(work, LIMITS.rpc_list_run_ms), config: record.touched });
           })()
         : none;
     return match(ran, {
@@ -150,13 +149,12 @@ export class ListEntry extends WorkerEntrypoint {
         annotate("list.bad_path", { outcome: "bad_path", names: [...url.searchParams.keys()].join(",") });
         return noStore(400, "bad_list_path", []);
       },
-      some: ({ pool, ran: r, config }) =>
+      some: ({ pool, namespace: listed, ran: r, config }) =>
         match(r, {
           none: () => noStore(503, "list_timeout", config),
           some: (done) => {
             const touched: readonly Touch[] = [...config, ...done.touched];
             const reply = done.reply;
-            const listed = names.poolNamespace(pool);
             annotate("list", {
               "pool.k": reply.t === "page" ? reply.page.k : 0,
               "shards.read": done.stats.shards_read,
@@ -170,7 +168,6 @@ export class ListEntry extends WorkerEntrypoint {
               ? new Response(
                   JSON.stringify({
                     items: reply.page.rows.map((row) => match(listed, { some: (namespace) => issueRowJson(namespace, row), none: () => namespaceRowJson(row) })),
-                    counts: reply.page.counts,
                   }),
                   {
                     headers: {

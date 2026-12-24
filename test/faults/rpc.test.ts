@@ -42,8 +42,8 @@ test("a message kind the object does not know, or fields it cannot read, is answ
   // the object's own protocol, with a field of another type: the kind is known, the message is not
   const OTHER: Protocol<Readonly<{ t: "prepare"; version: number; ballot: number }>, F.ReplicaReply> = { object: "FlagReplicaDO", idempotency: { prepare: "natural" }, fields: { prepare: { version: int, ballot: int } }, reply: F.REPLICA_PROTOCOL.reply };
   expect(await send({ protocol: OTHER, address: replica, site: "flags.replica.0", message: { t: "prepare", version: 1, ballot: 1 }, policy: QUICK, operation_id: none })).toMatchObject({ t: "unsupported", reason: "undecodable_message" });
-  // an object from before the library: AccountConfigDO has no `rpc` method yet
-  const old = addressOf({ namespace: exports.AccountConfigDO as unknown as Namespace, place: ANYWHERE, name: "rpc-test-old" });
+  // an object from before the library: AccountDO has no `rpc` method yet
+  const old = addressOf({ namespace: exports.AccountDO as unknown as Namespace, place: ANYWHERE, name: "rpc-test-old" });
   await send({ protocol: F.REPLICA_PROTOCOL, address: old, site: "flags.replica.0", message: { t: "read" }, policy: PATIENT, operation_id: none });
   expect(await send({ protocol: F.REPLICA_PROTOCOL, address: old, site: "flags.replica.0", message: { t: "read" }, policy: QUICK, operation_id: none })).toMatchObject({ t: "unsupported", reason: "no_method", attempts: 1 });
   // both sides say so, with both build ids

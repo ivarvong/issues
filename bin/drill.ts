@@ -91,8 +91,8 @@ const exported = async (api: Api, name: string): Promise<Taken> => {
 };
 
 // ---- the drill ---------------------------------------------------------------------------------------------
-const source = magic === "" ? none : await minted({ base, magic, account: SOURCE, cap: budget });
-const target = magic === "" ? none : await minted({ base, magic, account: TARGET, cap: budget });
+const source = magic === "" ? none : await minted({ base, magic, account_id: SOURCE, home: {}, cap: budget });
+const target = magic === "" ? none : await minted({ base, magic, account_id: TARGET, home: {}, cap: budget });
 const verdict =
   source.t === "none" || target.t === "none"
     ? ["no tokens: MAGIC_TOKEN is missing, or the service refused to mint (run with node --env-file=.env)"]

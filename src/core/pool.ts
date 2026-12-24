@@ -1,5 +1,5 @@
 // Pools (partition sets): limits, the default record, random placement, and the growth machine
-// that AccountConfigDO runs.
+// that AccountDO runs.
 //
 // Growth is an explicit machine. A pool doubles, and nothing moves.
 //
@@ -93,7 +93,7 @@ export const LIMITS = {
   op_log: 1024,
   // Single-token revocations an account can hold at once. The record is read by every isolate every few seconds.
   max_revoked: 1_000,
-  // The account's record of its mints (do/account-config.ts `minted`): each mint drops at most this many
+  // The account's record of its mints (do/account.ts `minted`): each mint drops at most this many
   // expired rows, so the record holds what has not expired plus at most what expired since the last mints.
   minted_tidy: 100,
   // The most tokens one page of GET /v1/tokens lists.

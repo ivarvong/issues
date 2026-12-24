@@ -6,7 +6,7 @@ How the service is built, how it is measured, and how to work on it. The API ref
 
 Each issue is its own Durable Object: a single-threaded, strongly consistent unit with its own SQLite database. That object is the source of truth for the issue, which is why one issue is always read current and why a write to one issue never waits on another.
 
-Lists come from index shards, also Durable Objects. An issue has one home shard for life. After an issue commits, it sends its row to that shard and waits up to 500 ms on a create, 200 ms on any other write, for the answer; that wait is what `X-Indexed` reports. A list reads every shard of the namespace in parallel, merges the pages, and is cached at the edge under a key built from the canonical query.
+Lists come from index shards, also Durable Objects. An issue has one home shard for life. After an issue commits, it sends its row to that shard and waits up to 500 ms on a create, 200 ms on any other write, for the answer; that wait is what `indexed` on the write's wide event reports, and `X-Indexed` to the service's own tools (never to a customer). A list reads every shard of the namespace in parallel, merges the pages, and is cached at the edge under a key built from the canonical query.
 
 ![A create in production: the gateway, the issue's commit, and the put to its index shard](../evidence/img/create-one-home.png)
 
@@ -48,8 +48,8 @@ A fault is either **dropped** (the call is never sent) or **reply lost** (the ca
 
 | Fault | While it lasts | Recovery |
 |---|---|---|
-| Index write dropped | `201`, `X-Indexed: false`, readable, not listed | The retry timer lists it; no client involved |
-| Index answer lost | `201`, `X-Indexed: false`, already listed | The retry is answered "already have it" and the timer stops |
+| Index write dropped | `201`, readable, not listed (`indexed` false) | The retry timer lists it; no client involved |
+| Index answer lost | `201`, already listed (`indexed` false) | The retry is answered "already have it" and the timer stops |
 | Issue's object evicted with the write unconfirmed | Not listed | The timer survives the eviction and lists it |
 | Issue unreachable | `503`, nothing happened | The same key creates it |
 | Issue's answer lost | `503`, although it happened | The same key returns it; applied once (create, patch, comment) |
@@ -68,15 +68,15 @@ The state machines themselves are checked separately by the model checker, where
 | | |
 |---|---|
 | **Indicator** | The share of requests answered without a server error. A `4xx` is the client's and counts as good; any `5xx` counts as bad |
-| **Objective** | 99.9% over a rolling 7 days while in alpha; 99.99% at release |
-| **Error budget** | The remaining 0.01%: 1 request in 10,000 |
-| **Alerts** | Burn rate over two windows: page above 14.4x over 1 hour and 5 minutes; ticket above 6x over 6 hours and 30 minutes |
+| **Objective** | 99.9% over a rolling 7 days |
+| **Error budget** | The remaining 0.1%: 1 request in 1,000, over the same 7 days |
+| **Alerts** | Customers' requests alone, burn rate over two windows: page from 14x over 1 hour and 5 minutes; ticket from 3.5x over 6 hours and 30 minutes ([Alerts](#alerts)) |
 | **Policy** | While the budget is overspent, reliability work comes before features |
 
 - **A `500` is a bug.** The service is built never to answer one; each is recorded and fixed. To date: 0.
 - **A `503` means a part of the service did not answer within its time bound.** Every internal call has one (see [RPC bounds](#rpc-bounds): 1 second for a read, 2 for a write, 3.5 for a list, and at the very most 3.5, 4.5 and 6 for a whole request), so a request never hangs. Every `503` carries `Retry-After: 1`. A `503` on a write does not say whether the write happened: retry with the same `Idempotency-Key` and the answer is exact.
 
-**Where it stands (2026-12-05):** 99.9675% since launch, 46 bad requests of 141,683 against a budget of 14. The budget is overspent 3.2 times, so the objective is not being met. 34 of the 46 are creates, most from a deliberate overload test; the last 30 minutes of customer traffic had 1 bad request in 10,673.
+**Where the Worker before this one stood (2026-12-05):** 99.9675% since launch, 46 bad requests of 141,683 against a budget of 14. The budget is overspent 3.2 times, so the objective is not being met. 34 of the 46 are creates, most from a deliberate overload test; the last 30 minutes of customer traffic had 1 bad request in 10,673.
 
 **The canary** ([`src/entry/canary.ts`](../src/entry/canary.ts)) is the service's one cron trigger: every 5 minutes (`*/5 * * * *`, approved by Ivar on 2026-12-07; it ran every minute before, creating a new issue each time). The cadence is also held in code: a firing runs the canary only when it carries `*/5 * * * *` or the minute it was scheduled for is a multiple of 5, and any other firing writes one `canary.skipped` line (with the `cron` it carried) and touches no object. That is because on 2026-12-07 the platform kept firing the old `* * * * *` for more than 30 minutes after `cf deploy` reported `*/5` (notebook). The canary's requests go through the gateway's `fetch`, exactly as a real request does (since 2026-12-08; before, it called the handler in process and its requests wrote no wide event and no Analytics Engine point, so a canary 503 was invisible to the SLI): each has its own scope, its own `gateway` wide event with its status, and its own Analytics Engine point, and runs in a span of its own, `canary.<step>` (namespace, ensure_issue, reopen, list, patch, comment, read, close), under the canary's. That is at least 9 requests a run (more when a list has to be asked again), about 2,600 a day. They are on the account `internal-canary`, so they count in the SLI and its burn, and are left out of the customer line. The canary runs under the account `internal-canary`, in the namespace `canary`, on one issue that it keeps for good, `canary`. Each run: ensures the namespace (`PUT` with a fixed `Idempotency-Key`); ensures the issue (`PUT .../issues/canary` with the fixed key `canary-issue` and the same body every time, so it is `201` once and a `200` replay after, answered with the issue as it is now; that answer's revision is where the run starts); reopens it with a new title (a real patch, revision + 1) and lists until the list has that revision; patches the title (+ 2) and lists again the same way; adds a comment (+ 3); reads the issue, which must be at exactly + 3; and closes it (+ 4). So a run moves the revision by 4 and adds one comment (8,640 a month); the patch log holds a day of patches, 864, under its cap of 1,024. Its span (`op: canary`) has `result`, `failed` (the names of the failed checks), `canary.status.<step>` (what each step was answered with), `canary.issue` and `canary.revision` (the revision the run started from: 4 more than the last complete run's). The real create path is no longer exercised every 5 minutes: `bin/smoke.ts` creates on every deploy, and customer creates are in the SLI. Cost: about 17 object requests and 25 rows written a run (from the table in [Cost](#what-the-main-operations-cost)), 8,640 runs a month: about 150,000 requests and 220,000 rows, $0.25 a month at list price before the included amounts, and no new object. At one a minute with a new issue each it was about 650,000 requests, 1.4 million rows and 43,200 new objects a month, about $1.50.
 
@@ -99,7 +99,9 @@ The service's traces show 14 creates in that run that answered `X-Indexed: false
 - 13 of the index writes completed within 0.4 seconds of the response, most of them before the response had reached the client.
 - 1 completed 4.7 seconds after the request: the index object stalled, the issue's 2-second bound on that call expired, and the write finished late. The next touch of that issue confirmed it.
 
-In short: a write that answered `X-Indexed: true` is in every list sent 10 seconds or more after it (the README gives the derivation), and nearly always in the next one. A client that lists at once sees its own write about 996 times in 1,000 (customer measurement, 500 creates at 5-way concurrency, 2026-12-05, before the create path waited 500 ms), and the rest within a second. Re-measured after that change (version 7eb446ca, 200 creates at 5-way concurrency into a new namespace, each followed at once by a list with no read token): 200 of 200 listed at once, 0 `X-Indexed: false`; create took p50 271 ms, p99 518 ms from the client. 200 is too few to claim better than about 99%.
+These were measured on the Worker before this one, whose answers told every client `X-Indexed`.
+
+In short: a write is in every list sent 10 seconds or more after it (the README gives the derivation), and nearly always in the next one. A client that lists at once sees its own write about 996 times in 1,000 (customer measurement, 500 creates at 5-way concurrency, 2026-12-05, before the create path waited 500 ms), and the rest within a second. Re-measured after that change (version 7eb446ca, 200 creates at 5-way concurrency into a new namespace, each followed at once by a list with no read token): 200 of 200 listed at once, 0 `X-Indexed: false`; create took p50 271 ms, p99 518 ms from the client. 200 is too few to claim better than about 99%.
 
 ## Developing
 
@@ -110,25 +112,40 @@ pnpm install
 pnpm run check          # typecheck, lint, core tests (state machines and model checker)
 pnpm run test:workers   # API tests against a local runtime
 pnpm run dev            # serve locally on :8787
+bin/checkout.sh         # every answer of every endpoint, over HTTP, from this code served locally (below)
 bin/ship.sh            # every gate, then a staged release with automatic rollback (below)
 ```
 
-Two gates in `bin/ship.sh` are about what is already out there: `bin/schema.ts` (stored data: the epoch is frozen and stored shapes change only by migration steps, [migrations.md](migrations.md)) and `bin/rpc-lock.ts` (objects running the previous build, [rpc.md](rpc.md)).
+The first thing `bin/ship.sh` does is ask [`bin/configured.ts`](../bin/configured.ts) whether the settings may be deployed: the Worker's name, streams, dataset and rate-limit ids must be its own, and the name `issues` only once the Worker that had it before is deleted ([`ops/deployment.ts`](../ops/deployment.ts), [production.md](production.md)). Two of its gates are about what is already out there: `bin/schema.ts` (stored data: no object's name changes, and stored shapes change only by migration steps, [migrations.md](migrations.md)) and `bin/rpc-lock.ts` (objects running the previous build, [rpc.md](rpc.md)).
+
+### The full checkout
+
+[`bin/checkout.ts`](../bin/checkout.ts) asks every endpoint for every answer it can give: each success, each refusal by its code, a `429` and a `503` included. It fails when an endpoint of the route table has no list of answers, or an answer on a list was never seen, and prints what cannot be asked for from outside. It takes about a minute.
+
+```sh
+bin/checkout.sh                             # this working tree, served locally, with imports on
+bin/checkout.sh production some-branch      # each of these branches, one after another
+node --env-file=.env bin/checkout.ts        # what is deployed (ISSUES_URL)
+```
+
+Against a deploy it writes to `internal-` accounts, creates one empty account a run, writes the flags back as they are, and holds fault rules for about a minute: it does not start while there are others. The first run in 90 days adds 1,000 token revocations to `internal-checkout-full`.
 
 ### Deploying
 
-After the gates, `bin/ship.sh` hands over to [`bin/release.ts`](../bin/release.ts), which never sends a new version straight to all traffic. Everything goes through `cf` (`cf workers versions create`, `cf workers deployments create|list`, `cf o11y telemetry query`); every `cf` call is bounded at 120 s, every request at 5 s (15 s in the smoke), every wait at 90 s, and the whole release at 20 minutes.
+After the gates, `bin/ship.sh` hands over to [`bin/release.ts`](../bin/release.ts), which never sends a new version straight to all traffic. Everything goes through `cf` (`cf workers versions create`, `cf workers deployments create|list`, `cf o11y telemetry query`); every `cf` call is bounded at 120 s, every request at 5 s (15 s in the smoke), the wait for a version at 300 s (90 s for one that was put back to be gone, 600 s for the address after a `DIRECT=1` deploy), and the whole release at 30 minutes.
 
 | Stage | Deployment | What runs the new code | Passes when |
 |---|---|---|---|
 | upload | unchanged | nothing | `cf workers versions create` gives an id, and `cf workers versions get` confirms it |
-| dark | new 0%, previous 100% | only requests that ask for it with `Cloudflare-Workers-Version-Overrides: issues="<id>"`; no Durable Object | three pinned answers in a row carry the new `x-build`, then `bin/smoke.ts --version <id>` passes (every answer must come from that version) |
-| canary | new 10%, previous 90% | 10% of requests, and the objects the platform assigns to it | the pinned smoke passes again, and a 60 s watch of the new version's answers stays under the threshold |
-| full | new 100% | everything | three unpinned answers in a row come from it, the smoke passes unpinned, and a 45 s watch stays under the threshold |
+| dark | new 0%, previous 100% | only requests that ask for it with `Cloudflare-Workers-Version-Overrides: <worker>="<id>"`; no Durable Object | 400 pinned answers in a row, over 25 s or more, carry the new `x-build` ([`bin/steady.ts`](../bin/steady.ts)), then `bin/smoke.ts --version <id>` passes (every answer must come from that version). The gate then measures the previous version: the baseline |
+| canary | new 10%, previous 90% | 10% of requests, and the objects the platform assigns to it | the pinned smoke passes again, and a 60 s watch of the new version's answers stays under the threshold. The gate finds the new version no worse than the baseline |
+| full | new 100% | everything | 400 unpinned answers in a row come from it, the smoke passes unpinned, a 45 s watch stays under the threshold, and the gate finds it no worse again, now with every object on the new version |
 
 **The watch** counts the new version's own `gateway` wide events in Workers Observability (`build` = the version id, grouped by `status`), from a minute before the upload, every 15 s. **The threshold:** any `5xx` other than `503` (a bug, always), or `503`s that are 2 or more and over 1% of the version's answers (one `503` in a small sample is the platform's background: a 2 s Durable Object stall, notebook 2026-12-08 22:00).
 
-**When a stage fails**, the release deploys the previous version at 100% (with `--durable-objects-code-update-mode immediate` once objects have run the new code, so they move back at once rather than up to 300 s later), waits until three answers in a row come from something other than the new version, prints a `ROLLED BACK` banner and exits 2; `ship.sh` then does not write `rpc.lock`. A smoke gets two runs (a real fault fails both). Exit codes: 0 promoted, 1 not started (production unchanged), 2 rolled back, 3 the rollback itself failed (production may be split: look at `cf workers deployments list --worker issues`), 4 interrupted.
+**The gate** ([`bin/gate.ts`](../bin/gate.ts)) sends 3,000 requests (70% reads of an issue, 15% lists, 15% patches, 16 at a time, from the account `internal-release`, over 64 issues it made once and keeps) to the previous version in the dark stage and to the new one in each later stage. The new version may not have more than 3 more failures than the baseline, a median read, list or write more than 25% and 5 ms slower, or a p95 more than 25% and 10 ms slower. Why 3,000: no failure in 3,000 says with 95% confidence that fewer than 1 in 1,000 fail, which is the objective; the first release was promoted on 262 answers. Why those margins: in a simulation of two samples of one version, with a 5% drift between them and 0.8% of requests stalled for up to a second, a version no slower was refused 1 time in 3,000, one 25% slower 1 in 4, one 40% slower 5 in 6 and one 60% slower always. It costs 9,000 requests a release, about 5 cents, and a few minutes. Not yet run against production.
+
+**When a stage fails**, the release deploys the previous version at 100% (with `--durable-objects-code-update-mode immediate` once objects have run the new code, so they move back at once rather than up to 300 s later), waits until three answers in a row come from something other than the new version, prints a `ROLLED BACK` banner and exits 2; `ship.sh` then does not write `rpc.lock`. A smoke gets two runs (a real fault fails both). Exit codes: 0 promoted, 1 not started (production unchanged), 2 rolled back, 3 the rollback itself failed (production may be split: look at `cf workers deployments list --worker <worker>`), 4 interrupted.
 
 **Another deploy during a release** (exit 4): before each deployment it makes, rollback included, the release reads the live deployment, and if it holds any version other than the new and the previous one, it stops and touches nothing more. This was learned the hard way on 2026-12-09: a session shipping with the old `ship.sh` deployed its version during this script's canary stage, and the full stage then replaced it (notebook). A release also refuses to start when the live deployment is a split.
 
@@ -140,7 +157,7 @@ After the gates, `bin/ship.sh` hands over to [`bin/release.ts`](../bin/release.t
 - **What cannot go through this path.** A version that changes a Durable Object class's lifecycle (a new, renamed or deleted class in `exports`) cannot be uploaded as a version ([same page, lifecycle changes](https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/with-durable-objects/#durable-object-class-lifecycle-changes)). Ship such a change alone with `DIRECT=1 bin/ship.sh`, which is `cf deploy` to 100% and a smoke, with no rollback possible. Cron triggers are the Worker's, not a version's: a change of schedule is not applied by this path (none is pending; the canary's is unchanged).
 - **The code update mode.** Each deployment uses `deferred` (an active object keeps its code until it hibernates, at most 300 s, [code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)) except a rollback after the dark stage, which uses `immediate`. `rpc.lock` is written only after promotion to 100%, so its 330 s count from when every object can have the new code.
 
-**The drill.** `SHIP_DRILL=smoke-fails bin/ship.sh "drill"` uploads a version that answers every request exactly as usual and adds `x-ship-drill: smoke-fails`, which `bin/smoke.ts` refuses. It fails in the dark stage, while it serves no customer request, and must be rolled back. Every answer carries `x-build` (the version id), which is how the release and the smoke know who answered.
+**The drill.** `SHIP_DRILL=smoke-fails bin/ship.sh "drill"` uploads a version that answers every request exactly as usual and adds `x-ship-drill: smoke-fails`, which `bin/smoke.ts` refuses. It fails in the dark stage, while it serves no customer request, and must be rolled back. Every answer to an operator's token or an `internal-*` account carries `x-build` (the version id), a refusal by method and path alone included,, which is how the release and the smoke know who answered. A customer's answer carries only `x-request-id`; the build is on that request's wide event.
 
 **At today's traffic the 10% window sees almost nothing but the smoke**: in the first release, 0 customer requests reached either version during the 78 s canary stage. It is the dark stage, the pinned smoke and the full-stage watch that protect production now; the canary stage earns its place as traffic grows.
 
@@ -152,9 +169,28 @@ After the gates, `bin/ship.sh` hands over to [`bin/release.ts`](../bin/release.t
 | [`bin/trace.ts`](../bin/trace.ts) | Renders a production trace to a picture |
 | [`bin/q.ts`](../bin/q.ts) | Checks the invariants, the SLO and its burn-rate alerts against production traces |
 | [`bin/cost.ts`](../bin/cost.ts) | What each operation and each object method costs in Durable Objects, from production telemetry ("Cost", below) |
+| [`bin/move.ts`](../bin/move.ts) | Moves an account whole to another deployment, and compares every field ([production.md](production.md)) |
 | [`bin/audit.ts`](../bin/audit.ts), [`bin/repair.ts`](../bin/repair.ts) | Compare the index with the issues, and re-list anything missing |
 
-Telemetry is Workers Observability traces plus one wide event per write to a Cloudflare Pipeline. Neither carries tokens, titles or bodies. Beside them, one Workers Analytics Engine point per gateway request (dataset `issues_requests`, [`src/requests.ts`](../src/requests.ts): indexed by status class, so a rare 5xx is in effect never sampled; op, status class, route kind, internal account, fault armed, account, status, `answer_ms`) is the source of the SLI and the error budget in `bin/q.ts`, because it keeps three months and answers SQL; Workers Observability keeps seven days and stays the debugging record and the source of the burn-rate alerts.
+Telemetry is Workers Observability traces plus one wide event per write to a Cloudflare Pipeline. Neither carries tokens, titles or bodies. Beside them, one Workers Analytics Engine point per gateway request (the dataset is a setting, [`src/requests.ts`](../src/requests.ts): indexed by status class, so a rare 5xx is in effect never sampled; op, status class, route kind, internal account, fault armed, account ID, status, `answer_ms`) is the source of the SLI and the error budget in `bin/q.ts`, because it keeps three months and answers SQL; Workers Observability keeps seven days and stays the debugging record.
+
+### Alerts
+
+The rules are data in [`src/core/slo.ts`](../src/core/slo.ts), and the service evaluates them itself ([`src/entry/alerts.ts`](../src/entry/alerts.ts)) on the canary's cron, every 5 minutes: no cron, alarm or object was added for them. They are off until the deploy names a channel ([production.md](production.md)).
+
+| Says | When | How urgent |
+|---|---|---|
+| customers are failing | both windows burn at 14x or more: at that rate the week's budget lasts 12 hours | page |
+| customers are failing slowly | 3.5x or more: it lasts two days | ticket |
+| the canary failed twice in a row, the second run a moment after the first | at every evaluation while it lasts | page |
+| the counts could not be read, so nothing is being watched | on the hour while it lasts | ticket |
+
+- **Customers only.** Accounts named `internal-*` neither hide a customer's failures nor page anybody. At least 3 failures are needed: with little traffic, one failure is any burn rate you like.
+- **Why 14 and 3.5.** The figures usually quoted, 14.4 and 6, are shares of a 30-day budget. The objective here is over 7 days, where they would leave 12 and 28 hours.
+- **No state is kept.** Each evaluation asks Analytics Engine for the windows as they are and as they were 5 minutes ago, so it knows what started and what ended. A rule is said when it starts, again every 15 minutes, and once when it is over. Windows end 90 seconds ago, because a point took 47 to 70 s to become visible.
+- **What it cannot see:** this Worker not running at all, or Cloudflare not reaching it. That takes a check from outside.
+
+`bin/q.ts` prints the same rules on demand, from Workers Observability.
 
 Every unit of work has one wide event (`gateway`, `object`, `entry`: "Cost", below, lists their fields), and every trouble path has a line, so a wrong answer can be traced to its cause:
 
@@ -175,6 +211,7 @@ Every unit of work has one wide event (`gateway`, `object`, `entry`: "Cost", bel
 | `idempotency.replay` | a write was answered as a replay, or refused as a re-used key |
 | `storage.undecodable` | a stored row did not decode: table and count |
 | `storage.migrated` | an object brought its storage up to date when it woke: the steps it applied, and `outcome` (`applied`, or `failed`: nothing was changed and the call that woke it failed). [migrations.md](migrations.md) |
+| `alerts` | one per evaluation of the alerts: `outcome` (`evaluated`, `blind`), what was said, and how many messages were not delivered |
 | `export.skipped`, `export.unreadable` | an export met an index row whose object says it does not exist (passed over), or whose name is not of the account being exported (the page ends there). The page's own figures (`export.items`, `export.bytes`, `export.ended`) are on its gateway event, `op: account.export`. [export.md](export.md) |
 | `stream.send` | the event stream did not take a row |
 | `flags.replicas` | one per read of the flag ruleset behind the cache: each replica's time, outcome and version, and the version chosen |
@@ -186,13 +223,13 @@ Every span carries the code version that ran it. Storage is documented in [sql.m
 
 Per account, through the Workers Rate Limiting binding: [`src/core/rate.ts`](../src/core/rate.ts) (the figures and why), [`src/entry/limit.ts`](../src/entry/limit.ts) (the check), three bindings in `cloudflare.config.ts`. The client-facing rule is in the README, "Rate limits".
 
-| Allowance | Binding (namespace id) | A minute | Counts |
+| Allowance | Binding (default namespace id, `ops/deployment.ts`) | A minute | Counts |
 |---|---|---|---|
-| `read` | `READ_LIMIT` (4201) | 1,200 | `GET` from an account token |
-| `write` | `WRITE_LIMIT` (4202) | 300 | every other method from an account token |
-| `tight` | `TIGHT_LIMIT` (4203) | 5 | every request from an account named in `RATE_LIMIT_TIGHT_ACCOUNTS` |
+| `read` | `READ_LIMIT` (4211) | 1,200 | `GET` from an account token |
+| `write` | `WRITE_LIMIT` (4212) | 300 | every other method from an account token |
+| `tight` | `TIGHT_LIMIT` (4213) | 5 | every request from an account named in `RATE_LIMIT_TIGHT_ACCOUNTS` |
 
-The key is the account. Accounts named `internal-*` (smoke, canary, chaos, sweeps, drills) are exempt unless named in `RATE_LIMIT_TIGHT_ACCOUNTS` or named `internal-ratelimit-*`: those probes are held to the read and write allowances a customer has, so the real figures can be proven in production without a setting. `RATE_LIMIT_TIGHT_ACCOUNTS` is a comma-separated setting read at deploy (`RATE_LIMIT_TIGHT_ACCOUNTS=a,b pnpm exec cf deploy`; every deploy without it clears it). An operator token has no account and is not limited.
+The key is the account. Accounts named `internal-*` (smoke, canary, chaos, sweeps, drills) are exempt unless named in `RATE_LIMIT_TIGHT_ACCOUNTS` or named `internal-ratelimit-*`: those probes are held to the read and write allowances a customer has, so the real figures can be proven in production without a setting. `RATE_LIMIT_TIGHT_ACCOUNTS` is a comma-separated setting read at deploy (`RATE_LIMIT_TIGHT_ACCOUNTS=a,b node --env-file=.env bin/configured.ts pnpm exec cf deploy`; every deploy without it clears it). An operator token has no account and is not limited.
 
 The check runs in the gateway once the token is known to be good and before the body is read or anything is addressed, so a refused request costs no object. Over the allowance: `429 rate_limited`, `Retry-After: 60` (the binding does not say when its window ends, so the whole period). A 429 is a 4xx and spends none of the SLO; it shows in Analytics Engine through its status. The check waits at most `CHECK_MS` (50 ms). If the binding throws or does not answer in that time the request goes through, and its wide event says so.
 
@@ -227,15 +264,15 @@ Measured in production over the 12 hours to 2026-12-06 15:48 UTC (`node bin/boun
 |---|---|---|---|---|---|---|---|
 | `entity` (read) | gateway to an issue or namespace object: `GET` of an issue, its comments, a namespace, an audit verdict | 200,892 (`issue.get`) | 68 | 224 | 5,000, second send at 1,500 | 1,000, second send at 250 | Sent once more at 250 ms, first answer wins (`rpc.hedged`). A send that fails with a retryable error is sent once more after 0 to 100 ms (`rpc.retried`). No answer in 1,000: `503` + `Retry-After`. With `hedge_entity_reads` off: no second send for lateness, 1,000 |
 | `entity` (write) | gateway to an issue or namespace object: create, patch, comment add, edit, remove | 29,692 (`issue.create`) | 376 | 1,455 | 5,000, second send at 1,500 | 2,000, second send at 1,000 | Sent once more at 1,000 ms with the same operation id, so the work is done once. A send that fails with a retryable error is sent once more after 0 to 100 ms, the same way. No answer in 2,000: `503` + `Retry-After`, outcome unknown, and the same `Idempotency-Key` gives the exact answer |
-| `config` | gateway through the cache to `ConfigEntry`: a namespace record or a revocation record, by a request whose isolate holds no copy recent enough | 201,823 | 174 | 636 | 5,000, then 5,000 more for the body | 1,250, body included | The isolate's last copy, up to an hour old (`gate.source: stale`, `revocations.source: stale`). No copy at all: `503` + `Retry-After` (`unavailable`, `revocations_unavailable`), fail closed |
-| `config.source` | `ConfigEntry` (behind the cache) to a namespace object or the account's config object; the gateway's `revoke`, mint record and token list, and the operator's override calls | 1,894 | 636 | 664 | 5,000 | 1,000 | `ConfigEntry` answers `503 no-store`, and the cache serves the copy it holds for up to an hour (`stale-if-error=3600`). `revoke`, the mint record, the token list and the override calls: `503` + `Retry-After`; all are safe to send again (a mint that is not recorded issues no token) |
+| `config` | gateway through the cache to `ConfigEntry`: a namespace record or a revocation record, by a request whose isolate holds no copy recent enough | 201,823 | 174 | 636 | 5,000, then 5,000 more for the body | 1,250, body included | The isolate's last copy, up to an hour old (`gate.source: stale`, `revocations.source: stale`). No copy at all: `503` + `Retry-After` (`unavailable`), fail closed |
+| `config.source` | `ConfigEntry` (behind the cache) to a namespace, account or pool object; the gateway's `revoke`, mint record and token list, and the operator's override calls | 1,894 | 636 | 664 | 5,000 | 1,000 | `ConfigEntry` answers `503 no-store`, and the cache serves the copy it holds for up to an hour (`stale-if-error=3600`). `revoke`, the mint record, the token list and the override calls: `503` + `Retry-After`; all are safe to send again (a mint that is not recorded issues no token) |
 | `config.purge` | gateway to `ConfigEntry.forget`, after an archive, a revocation or a flag change | 59 | 93 | 93 | 5,000 | 500 | The write stands. The change shows when the cached copy runs out, which is the staleness bound already stated for that record; a purge only hurries it. One `config.purge` line says so |
-| `shard.put` | an issue or namespace object to its home shard | 15,207 | 287 | 429 | 2,000 | 1,000 | No request waits for it: a write waits 200 ms (500 on a create) and answers `X-Indexed: false`. Past the bound the retry alarm owns the row: first after about 2 s, then doubling, for an hour (`index.behind`, `index.retry`) |
-| `shard.read` | `ListEntry` to each shard of a list; the audit's reads | 1,012 | 871 | 1,007 | 3,000 | 2,000, second send at 900 | Sent once more at 900 ms (a read changes nothing). Neither answers: the list fails whole, never partial, and the cache serves the last complete page for 60 s (`cache.status: STALE`); with no such page `503 list_unavailable` + `Retry-After` |
-| `list` | gateway through the cache to `ListEntry`; inside it the fan-out has its own cut-off | 635 | 1,073 | 1,073 | 10,000 for both, then 10,000 more for the body | 3,500, body included; fan-out cut off at 3,000 | The fan-out's cut-off passes first: `ListEntry` answers `503 no-store` and the cache serves the last complete page for 60 s. Otherwise `503 list_unavailable` + `Retry-After` |
+| `shard.put` | an issue or namespace object to its home shard | 15,207 | 287 | 429 | 2,000 | 1,000 | No request waits for it: a write waits 200 ms (500 on a create) and answers without it. Past the bound the retry alarm owns the row: first after about 2 s, then doubling, for an hour (`index.behind`, `index.retry`) |
+| `shard.read` | `ListEntry` to each shard of a list; the audit's reads | 1,012 | 871 | 1,007 | 3,000 | 2,000, second send at 900 | Sent once more at 900 ms (a read changes nothing). Neither answers: the list fails whole, never partial, and the cache serves the last complete page for 60 s (`cache.status: STALE`); with no such page `503` + `Retry-After` |
+| `list` | gateway through the cache to `ListEntry`; inside it the fan-out has its own cut-off | 635 | 1,073 | 1,073 | 10,000 for both, then 10,000 more for the body | 3,500, body included; fan-out cut off at 3,000 | The fan-out's cut-off passes first: `ListEntry` answers `503 no-store` and the cache serves the last complete page for 60 s. Otherwise `503` + `Retry-After` |
 | `flags`, `overrides` | gateway through the cache to `ConfigEntry`, for a flag record | 163,964 / 189,373 | 301 / 147 | 519 / 1,000 | 50 waited, 1,000 behind the answer | unchanged | The request goes on with the isolate's copy or the defaults (`flags.source`, `flags.reason`); the read finishes behind the answer |
 | `flags.replica.N`, `flags.store` | `ConfigEntry` or the operator's endpoint to one flag replica | 2,154 each / 23 | 300 / 241 | 300 / 241 | 300 | unchanged | The other two replicas answer; fewer than two on a write: `503` + `Retry-After` |
-| `shard.pool`, `config.ask`, pool record reads | the pool's growth: the config object to each shard, a shard to the config object, and a versioned pool record read | 0 / 0 / not separable | | | 2,000 / 5,000 / 5,000 | 1,000 / 5,000 / 5,000 | Announcements are sent again by the next call to the config object; a writer keeps the record it has; a list that needs the newer record fails whole (as `shard.read`) |
+| `shard.pool`, `config.ask`, pool record reads | the pool's growth: the pool object to each shard, a shard to the pool object, and a versioned pool record read | 0 / 0 / not separable | | | 2,000 / 5,000 / 5,000 | 1,000 / 5,000 / 5,000 | Announcements are sent again by the next call to the config object; a writer keeps the record it has; a list that needs the newer record fails whole (as `shard.read`) |
 | `stream.send` | an object or a Worker to a Pipeline, behind the answer | not measured until now | | | 5,000 | 5,000 | Nothing waits on it; the row is dropped and reported (`stream.send`, `rpc.unanswered`) |
 
 `entity` is one site with two bounds. Split by the gateway's `op`: `issue.get` p99 33, p99.9 68, max 224; `issue.create` median 193, p99 305, p99.9 376, max 1,455; `issue.patch` max 292 of 47; `namespace.create` max 414 of 59. A read's bound is not set from the 224 alone: the reads in this window were mostly of objects already awake, and a read of a sleeping object looks like `config.source` (max 664).
@@ -390,7 +427,9 @@ Three kinds of unit, each with exactly one wide event, written as a log line and
 
 | Field | Says |
 |---|---|
-| `op`, `account`, `namespace`, `token.id`, `jurisdiction` | who and what |
+| `request_id` | the `X-Request-Id` the client was given |
+| `op`, `account_id`, `account`, `namespace`, `token.id`, `jurisdiction` | who and what; `account` is what the account is called |
+| `error.reason` | on a `503`: which part did not answer. The client is told only `unavailable` |
 | `outcome`, `status`, `build` | how it ended, and the build id of the code that ran |
 | `answer_ms` | until the response was returned |
 | `authentication_ms` | of that, until the token was checked (its signature, and the revocation record through the cache). With `read.ahead` the read ran during this time, not after it |
@@ -411,8 +450,8 @@ Three kinds of unit, each with exactly one wide event, written as a log line and
 
 | Field | Says |
 |---|---|
-| `object`, `method` | the class (`IssueDO`, `NamespaceDO`, `IndexShard`, `AccountConfigDO`, `FlagReplicaDO`) and the method, or `alarm`. A flag replica's one method is `rpc`; its message kind is `rpc.kind` |
-| `account`, `namespace` | for an issue or namespace object that exists |
+| `object`, `method` | the class (`IssueDO`, `NamespaceDO`, `IndexShard`, `AccountDO`, `FlagReplicaDO`) and the method, or `alarm`. A flag replica's one method is `rpc`; its message kind is `rpc.kind` |
+| `account_id`, `namespace_id`, `namespace` | for an issue or namespace object that exists |
 | `outcome`, `build`, `jurisdiction` | the reply's outcome (`threw` if it threw), the build that ran, where the object is |
 | `ran_ms` | until it replied |
 | `downstream.count`, `downstream_ms` | calls it made (the shard put, the config ask, the event stream send) and their time in all; by site in `rpc.<site>.*` |
@@ -443,7 +482,7 @@ All three are from the local runtime (2026-12-06): the create of an issue with o
 
 ### How cost travels back
 
-An object's reply carries `touched`, and the first entry of it is the object itself. That entry now has a `cost`: `{ requests, statements, rows_read, rows_written, alarms_set }`, as of the moment it replied ([`src/core/cost.ts`](../src/core/cost.ts)). An object that called another (the issue's put to its shard, the config object's `setPool`) passes the other's entry on with the cost the other reported. `ListEntry` and `ConfigEntry` pass theirs in `X-Touched`, as before. A library-based object ([rpc.md](rpc.md)) reports through the library's facts (`rows_read`, `rows_written` beside `sql_statements`, also on `rpc.call` and `rpc.served`), and its caller counts one request per attempt.
+An object's reply carries `touched`, and the first entry of it is the object itself. That entry now has a `cost`: `{ requests, statements, rows_read, rows_written, alarms_set }`, as of the moment it replied ([`src/core/cost.ts`](../src/core/cost.ts)). An object that called another (the issue's put to its shard, the pool object's `setPool`) passes the other's entry on with the cost the other reported. `ListEntry` and `ConfigEntry` pass theirs in `X-Touched`, as before. A library-based object ([rpc.md](rpc.md)) reports through the library's facts (`rows_read`, `rows_written` beside `sql_statements`, also on `rpc.call` and `rpc.served`), and its caller counts one request per attempt.
 
 The gateway adds up the entries. It reads every entry through one tolerant function: an entry with no `cost` (an object still running the code from before this, for up to 300 s after the deploy) is one request that used nothing, and a field that is missing is zero. Nothing was added to any call or message, so this is one deploy, not two.
 
@@ -473,7 +512,7 @@ Measured in the local runtime; [`test/ledger/cost.test.ts`](../test/ledger/cost.
 | List issues, cache miss, 2 shards | 2 | 2 | rows returned | 0 | $0.30 | the same |
 | List issues, cache hit | 0 | 0 | 0 | 0 | $0 | the same |
 | Revoke a token | 1 | 7 | 7 | 2 (12 the first time: 10 for the schema) | $2.16 | 14, 22 (17 after the first), 2: $2.17 |
-| Mint a token (recorded in the account's config object) | 1 | 2 (3 when the mint wakes the object, 7 the first time) | 4 (7; 10) | 2: the row and its index entry (8 the first time: the record's tables) | $2.15 | nothing: a mint wrote nothing |
+| Mint a token (recorded in the account object) | 1 | 2 (3 when the mint wakes the object, 7 the first time) | 4 (7; 10) | 2: the row and its index entry (8 the first time: the record's tables) | $2.15 | nothing: a mint wrote nothing |
 | Read the flags (operator) | 3 | 0 warm | 0 warm | 0 | $0.45 | the same |
 | Replace the flags (operator) | 12 | 9 (15 the first time) | 9 (15) | 9 (21 the first time) | $10.81 | 27 statements |
 | Read an account's flag overrides | 1 | 1 | 1 | 0 | $0.15 | 2 statements, 6 rows read |
@@ -513,13 +552,13 @@ Use the `object` events for this, not the gateway's: only they have the work don
 
 Ten things were read off the per-statement counts of these operations on 2026-12-06 and eight were removed the same day (commits "Cost (1)" to "Cost (10)"). The counts as they are now, statement by statement, are in [`evidence/cost-per-statement.txt`](../evidence/cost-per-statement.txt) (rows written per statement in brackets below); the counts before are in that file's history.
 
-1. **An issue's schema was 15 of the 21 rows its create wrote.** Seven schema statements in every create. Now one table: the identity is columns of the `issue` row, a body lives in the row unless it is long, and `op`, `comment`, `gone` and `body` are made by the first write that needs them. Fixed (epoch 9).
+1. **An issue's schema was 15 of the 21 rows its create wrote.** Seven schema statements in every create. Now one table: the identity is columns of the `issue` row, a body lives in the row unless it is long, and `op`, `comment`, `gone` and `body` are made by the first write that needs them. Fixed.
 2. **A create stored the issue twice** (the transition returned `store` twice). Fixed: one store per step.
 3. **Every listed write arms the retry alarm and then cancels it.** `setAlarm()` when the row leaves [1 billed row], `deleteAlarm()` when the shard confirms a few milliseconds later. **Not changed.** The alarm is set in the transaction that commits the write, and that is the whole guarantee: there is no moment at which a committed write has an unconfirmed row and nothing that will wake the object to send it again, whatever dies and whenever. The only way to not pay for it is to arm it later (when the wait for the shard ends without a confirmation), and then an object that dies after its commit and before it arms has a committed row that nothing retries until something touches the issue. That is the guarantee, weakened; it is 1 of a create's 9 rows.
 4. **The issue row is rewritten when the shard confirms** [1], to record `indexed_revision`. **Not changed.** It is the only durable record that the row was confirmed. Without it an object that wakes cannot tell a confirmed row from one that was never taken, and has to ask its shard (a read touches no shard today) or send the row again (a put, 2 rows, on every wake).
 5. **A shard put rewrote labels that did not change** [2 per label per put]. Fixed: only the labels a row lost or gained are touched.
 6. **The patch log cost 2 rows per patch** and two pruning deletes on every patch. Fixed: `op` is keyed by its sequence number [1], and one statement tidies it every eighth patch.
 7. **The shard's `meta` row was rewritten on every put** [1], `max(seq)` was read again for every reply, and the upsert rewrote the `by_created` index entry of a row it held [1]. Fixed: the version is stored as a lease (see `VERSION_LEASE` in [`src/core/shard.ts`](../src/core/shard.ts)), the estimate is read once per wake, and `created_at` is not in the upsert's SET.
-8. **Reads that read more than they returned.** `AccountConfigDO` probed the schema on every read (10 of the 13 rows a revocations read counted), and a page of one comment read 6 rows in 2 statements. Fixed: one probe per wake, and one statement per page.
+8. **Reads that read more than they returned.** `AccountDO` probed the schema on every read (10 of the 13 rows a revocations read counted), and a page of one comment read 6 rows in 2 statements. Fixed: one probe per wake, and one statement per page.
 9. **`FlagReplicaDO` ran its two `CREATE TABLE IF NOT EXISTS` on every change.** Fixed: a table is made when it is missing.
 10. **The event stream send kept the issue's object active behind every write**: 0.5 to 1.7 s after a create in production, at $0.0016 per million per millisecond $0.80 to $2.70 per million creates in duration, and the reason an issue's `cost.active_ms` was far above its `ran_ms`. Fixed: the row rides the write's reply and the gateway sends it ("the event" in [`src/do/entity.ts`](../src/do/entity.ts)). The object sends a row itself only when no request is left to carry it. What production's `cost.active_ms` says after this is not measured yet.

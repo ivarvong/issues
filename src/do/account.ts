@@ -1,29 +1,34 @@
-// AccountConfigDO: the control plane for one account. Pool records, the revocation record, the account's
-// feature-flag overrides (core/flags.ts) and the record of the tokens minted in it.
-// Request paths never call it directly: they read it through ConfigEntry's cache, with defaults.
-// A thin shell over core/pool.ts. Every method is idempotent and marked retryable.
+// AccountDO: one account. What it is called, its revocation record, its feature-flag overrides (core/flags.ts)
+// and the record of the tokens minted in it. Named by the account's permanent ID (core/names.ts).
+// Request paths never call it directly: they read it through ConfigEntry's cache, with defaults. The size of a
+// pool is not here: each pool has an object of its own (do/pool.ts), so nothing here grows with the account.
+// Every method is idempotent and marked retryable.
 import { DurableObject } from "cloudflare:workers";
 import { retryable } from "cloudflare:durable-objects";
 import type { Decoder } from "../core/decode.ts";
-import { array, canonical, int, jsonOf, maybe, object, oneOf, str } from "../core/decode.ts";
+import { array, canonical, int, jsonOf, object, oneOf, str } from "../core/decode.ts";
 import * as F from "../core/flags.ts";
 import type { Option } from "../core/option.ts";
-import { andThen, getOr, map, none, option, some } from "../core/option.ts";
-import * as P from "../core/pool.ts";
+import { getOr, isSome, map, none, option } from "../core/option.ts";
 import type { Minted, Revocations, Revoked, TokenCursor } from "../core/token.ts";
 import { ACTIONS, MAX_TTL_S } from "../core/token.ts";
-import { ONE_CALL, costIn } from "../core/cost.ts";
+import { ONE_CALL } from "../core/cost.ts";
+import * as names from "../core/names.ts";
 import type { Outcome, Touch, Touched } from "../core/types.ts";
-import { call, limitsOf, placeOf, stubOf } from "../rpc.ts";
+import { limitsOf, placeOf } from "../rpc.ts";
 import { annotate } from "../telemetry.ts";
 import type { Sql } from "../rpc/sqlite.ts";
 import { carried, invoked } from "./invocation.ts";
 import type { Tables } from "./sql.ts";
 import { all, one, stored, tablesOf } from "./sql.ts";
 
-// All five are made together, by the object's first write of any kind: an object has all of them or none.
+// The account itself: made by its create, and by nothing else, so an account exists if and only if this table does.
+// `name` is a label (core/names.ts `accountLabel`): it is shown and logged, and addresses nothing.
+const ACCOUNT = "account";
+const ACCOUNT_DDL = "CREATE TABLE IF NOT EXISTS account (one INTEGER PRIMARY KEY CHECK (one = 1), name TEXT NOT NULL, create_token TEXT NOT NULL, create_hash TEXT NOT NULL, created_at INTEGER NOT NULL)";
+const accountRow = object({ name: str, create_token: str, create_hash: str, created_at: int });
+// All four are made together, by the first revocation or flag override: an object has all of them or none.
 const DDL = [
-  "CREATE TABLE IF NOT EXISTS pool (name TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revoked (token_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS revocation (one INTEGER PRIMARY KEY CHECK (one = 1), revoked_before INTEGER NOT NULL)",
   // How many times the revocation record was written. It only ever rises, so it orders two copies of the
@@ -32,43 +37,27 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS flag_overrides (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL, flags TEXT NOT NULL)",
 ];
 // The table whose presence says the schema is there.
-const SCHEMA = "pool";
-// The record of mints: made by the first mint recorded, apart from the five above, so an object that holds
-// them (it has seen a revoke or a pool) and one that does not are both brought to it by a mint.
+const SCHEMA = "revoked";
+// The record of mints: made by the first mint recorded.
 //   minted        one row per token minted in the account and not yet tidied away, in mint order. Everything
 //                 about the token but the token. Keyed by issue time, so a page of the list is a range.
 //   minted_expiry what the tidying walks: the expired rows, oldest first, without reading the rest.
-//   minted_since  when this object began recording: the issue time of the first token it recorded. Every
-//                 token issued since is in the record; one issued before it may not be (it may predate recording).
 const MINTED = "minted";
 const MINTED_DDL = [
   "CREATE TABLE IF NOT EXISTS minted (issued_at INTEGER NOT NULL, token_id TEXT NOT NULL, ancestors TEXT NOT NULL, root_issued_at INTEGER NOT NULL, scope TEXT NOT NULL, actions TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (issued_at, token_id)) WITHOUT ROWID",
   "CREATE INDEX IF NOT EXISTS minted_expiry ON minted (expires_at)",
-  "CREATE TABLE IF NOT EXISTS minted_since (one INTEGER PRIMARY KEY CHECK (one = 1), since INTEGER NOT NULL)",
 ];
 // A row of `minted`: the two lists are stored as JSON text.
 const mintedRow: Decoder<Minted> = object({ token_id: str, ancestors: jsonOf(array(str)), root_issued_at: int, scope: str, actions: jsonOf(array(oneOf(ACTIONS))), issued_at: int, expires_at: int });
 // The revocation record is bounded (LIMITS.max_revoked). At the bound, a single-token revocation is refused
 // and the caller revokes by time instead. A revocation is never silently left out of the record.
 
-const growthOf: Decoder<P.Growth> = (u) =>
-  andThen(object({ t: oneOf(["stable", "announcing", "opening"]), fresh: maybe(array(str)), pending: maybe(array(str)) })(u), (g): Option<P.Growth> => {
-    const fresh = getOr(g.fresh, []);
-    const pending = getOr(g.pending, []);
-    switch (g.t) {
-      case "stable":
-        return some({ t: "stable" });
-      case "announcing":
-        return some({ t: "announcing", fresh, pending });
-      case "opening":
-        return some({ t: "opening", fresh, pending });
-    }
-  });
-export const poolRecordOf: Decoder<P.PoolRecord> = object({ version: int, listable: array(str), writable: array(str), growth: growthOf });
-
-export type PoolReply = Readonly<{ outcome: Outcome; record: P.PoolRecord; touched: Touched }>;
+// An account as it is read: `created` is true for the create that made it.
+export type AccountReply = Readonly<{ outcome: Outcome; created: boolean; name: string; created_at: number; touched: Touched }>;
+// `name`: what the account is called, "" for one that was never created (a reserved internal-* account has no
+// create). It rides this record because this is the one record of an account that every request reads anyway.
 // `version`: rises with every revoke. Of two copies of the record, the one with the greater version is the newer.
-export type RevocationsReply = Readonly<{ outcome: Outcome; full: boolean; version: number; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
+export type RevocationsReply = Readonly<{ outcome: Outcome; full: boolean; name: string; version: number; revoked_before: number; revoked: readonly string[]; touched: Touched }>;
 // token: that token and every token minted from it; `expires_at` (seconds) is when the entry may be dropped.
 // before: ms. Every token whose root was issued before it. The mark only ever moves forward.
 export type Revoke = Readonly<{ t: "token"; token_id: string; expires_at: number }> | Readonly<{ t: "before"; before: number }>;
@@ -77,18 +66,15 @@ export type Revoke = Readonly<{ t: "token"; token_id: string; expires_at: number
 // what the object holds now.
 // The record of mints (README "Listing tokens"). `tokens`: a page in mint order, unexpired only. `revoked_before`
 // and `revoked`: the revocation record as it stands for those tokens and their ancestors, read in the same
-// call, so the page and its revocations are one moment. `since`: when recording began (ms), none if no mint
-// was ever recorded.
+// call, so the page and its revocations are one moment.
 export type MintRecordReply = Readonly<{ outcome: Outcome; touched: Touched }>;
-export type TokensReply = Readonly<{ outcome: Outcome; tokens: readonly Minted[]; more: boolean; revoked_before: number; revoked: readonly Revoked[]; since: Option<number>; touched: Touched }>;
+export type TokensReply = Readonly<{ outcome: Outcome; tokens: readonly Minted[]; more: boolean; revoked_before: number; revoked: readonly Revoked[]; touched: Touched }>;
 
 export type OverridesReply = Readonly<{ outcome: Outcome; overrides: F.Overrides; touched: Touched }>;
 const overridesRow: Decoder<F.Overrides> = object({ version: int, flags: jsonOf(F.overrideFlagsOf) });
 const sameFlags = (a: F.Overrides["flags"], b: F.Overrides["flags"]): boolean => canonical(F.overrideFlagsJson(a)) === canonical(F.overrideFlagsJson(b));
 
-type Run = Readonly<{ record: P.PoolRecord; touched: Touched }>;
-
-export class AccountConfigDO extends DurableObject {
+export class AccountDO extends DurableObject {
   // Every statement of this object runs through this port, which brings its storage up to date first and counts it (sql.ts `stored`).
   private readonly sql: Sql = stored(this.ctx.storage).sql;
   // Whether the schema is there: asked of SQLite once per wake, not on every read (sql.ts `Tables`).
@@ -108,66 +94,44 @@ export class AccountConfigDO extends DurableObject {
   }
   // Every public method is one invocation: counted, and reported as one wide event (invocation.ts).
   private served<R extends Readonly<{ outcome: string; touched: Touched }>>({ method, work }: Readonly<{ method: string; work: () => R | Promise<R> }>): Promise<R> {
-    return invoked({ ctx: this.ctx, object: "AccountConfigDO", method, work, outcome: (reply) => reply.outcome, identity: () => ({}), carry: carried });
+    return invoked({ ctx: this.ctx, object: "AccountDO", method, work, outcome: (reply) => reply.outcome, identity: () => ({ account_id: this.id() }), carry: carried });
   }
 
+  // The account's ID: this object's own name.
+  private id(): string {
+    return getOr(option(this.ctx.id.name), "");
+  }
   private self(): Touch {
-    return { cls: "config", name: getOr(option(this.ctx.id.name), ""), via: "direct", cost: ONE_CALL };
+    return { cls: "config", name: this.id(), via: "direct", cost: ONE_CALL };
   }
 
-  private stored(pool: string): P.PoolRecord {
+  // ---- the account ------------------------------------------------------------------------------------------
+  private account(): Option<Readonly<{ name: string; create_token: string; create_hash: string; created_at: number }>> {
+    return this.tables.has(ACCOUNT) ? one({ sql: this.sql, decoder: accountRow, query: "SELECT name, create_token, create_hash, created_at FROM account", bindings: [] }) : none;
+  }
+  // A reserved account is there by its name; any other one is there once it was created.
+  private exists(): boolean {
+    return names.internal(this.id()) || isSome(this.account());
+  }
+
+  create(i: Readonly<{ name: string; create_token: string; hash: string }>): Promise<AccountReply> {
+    return this.served({ method: "create", work: () => this.creating(i) });
+  }
+  private creating(i: Readonly<{ name: string; create_token: string; hash: string }>): AccountReply {
     const sql = this.sql;
-    const found = this.made() ? one({ sql, decoder: object({ record: jsonOf(poolRecordOf) }), query: "SELECT record FROM pool WHERE name = ?", bindings: [pool] }) : none;
-    return getOr(map(found, (f) => f.record), P.defaultRecord(pool));
-  }
-
-  // Apply a step's effects: store version changes, send every setPool with a bound, feed the acks back.
-  private async drive(pool: string, st: P.ConfigStep, touched: Touched): Promise<Run> {
-    const sql = this.sql;
-    const records = st.effects.flatMap((e) => (e.t === "store" ? [e.record] : []));
-    (records.length > 0 ? [records] : []).forEach((storing) => this.write(() => storing.forEach((record) => sql.exec("INSERT OR REPLACE INTO pool (name, record) VALUES (?, ?)", pool, JSON.stringify(record)))));
-    const calls = st.effects.flatMap((e) => (e.t === "set_pool" ? [e] : []));
-    const answers = await Promise.all(
-      calls.map(async (c) => {
-        const answer = await call("shard.pool", () => stubOf({ namespace: this.ctx.exports.IndexShard, place: placeOf(this.ctx.id), name: c.shard, bound_ms: P.LIMITS.rpc_shard_write_ms }).setPool({ shard: c.shard, pool_version: c.pool_version, writable: c.writable }), P.LIMITS.rpc_shard_write_ms);
-        // What the call cost, as the shard said on its own entry (nothing said, or no answer: one call).
-        return { call: c, acked: answer.t === "some", cost: getOr(map(answer, (a) => costIn(a.touched[0])), ONE_CALL) };
-      }),
-    );
-    // Fold every ack through the machine; a version change it produces is driven in turn.
-    const folded = answers
-      .filter((a) => a.acked)
-      .reduce<Readonly<{ record: P.PoolRecord; effects: readonly P.ConfigEffect[] }>>(
-        (sum, a) => {
-          const next = P.poolStep(pool, sum.record, { t: "ack", shard: a.call.shard, version: a.call.pool_version });
-          return { record: next.record, effects: [...sum.effects, ...next.effects] };
-        },
-        // Folded onto the record as stored NOW, not as it was before the calls: another request may have
-        // moved the pool while this one waited, and an ack for a version that is no longer current counts
-        // for nothing. From here to the store there is no await, so nothing can come between.
-        { record: this.stored(pool), effects: [] },
-      );
-    const all_touched = [...touched, ...answers.map((a): Touch => ({ cls: "shard", name: a.call.shard, via: "direct", cost: a.cost }))];
-    return folded.effects.length > 0 ? this.drive(pool, folded, all_touched) : { record: folded.record, touched: all_touched };
-  }
-
-  private async step(pool: string, m: P.ConfigMsg): Promise<PoolReply> {
-    const before = this.stored(pool);
-    const run = await this.drive(pool, P.poolStep(pool, before, m), [this.self()]);
-    annotate("config.transition", { method: m.t, jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome: "ok", "pool.version": run.record.version, "pool.k": run.record.listable.length, growth: run.record.growth.t });
-    return { outcome: "ok", record: run.record, touched: run.touched };
-  }
-
-  getPool(i: Readonly<{ pool: string }>): Promise<PoolReply> {
-    return this.served({ method: "getPool", work: () => this.step(i.pool, { t: "get" }) });
-  }
-
-  grow(i: Readonly<{ pool: string; seen_version: number }>): Promise<PoolReply> {
-    return this.served({ method: "grow", work: () => this.step(i.pool, { t: "grow", seen_version: i.seen_version }) });
-  }
-
-  seal(i: Readonly<{ pool: string; shard: string }>): Promise<PoolReply> {
-    return this.served({ method: "seal", work: () => this.step(i.pool, { t: "seal", shard: i.shard }) });
+    const held = this.account();
+    const created_at = Date.now();
+    (held.t === "none" ? [i] : []).forEach((account) => {
+      this.ctx.storage.transactionSync(() => {
+        sql.exec(ACCOUNT_DDL);
+        sql.exec("INSERT INTO account (one, name, create_token, create_hash, created_at) VALUES (1, ?, ?, ?, ?)", account.name, account.create_token, account.hash, created_at);
+      });
+      this.tables.made([ACCOUNT]);
+    });
+    const now = getOr(held, { name: i.name, create_token: i.create_token, create_hash: i.hash, created_at });
+    const outcome: Outcome = now.create_token !== i.create_token ? "conflict" : now.create_hash !== i.hash ? "key_reused" : "ok";
+    annotate("config.transition", { method: "create", jurisdiction: placeOf(this.ctx.id).jurisdiction, outcome });
+    return { outcome, created: held.t === "none", name: now.name, created_at: now.created_at, touched: [this.self()] };
   }
 
   private revocations(): Revocations & Readonly<{ version: number }> {
@@ -182,7 +146,7 @@ export class AccountConfigDO extends DurableObject {
   }
 
   private revocationsHeld(): RevocationsReply {
-    return { outcome: "ok", full: false, ...this.revocations(), touched: [this.self()] };
+    return { outcome: "ok", full: false, name: getOr(map(this.account(), (a) => a.name), ""), ...this.revocations(), touched: [this.self()] };
   }
   getRevocations(): Promise<RevocationsReply> {
     return this.served({ method: "getRevocations", work: () => this.revocationsHeld() });
@@ -220,8 +184,10 @@ export class AccountConfigDO extends DurableObject {
   // order). Idempotent: a retry carries the same token id and issue time, and the row is there already. Each
   // mint also drops up to LIMITS.minted_tidy rows that have expired, oldest first, so the table holds the
   // unexpired tokens and what expired since the last few mints, and never grows past that.
+  // An account that was never created records nothing, and so is minted no token: an ID mistyped in a mint is
+  // refused here and never becomes an empty account.
   recordMint(i: Readonly<{ minted: Minted }>): Promise<MintRecordReply> {
-    return this.served({ method: "recordMint", work: () => this.recording(i.minted) });
+    return this.served({ method: "recordMint", work: (): MintRecordReply => (this.exists() ? this.recording(i.minted) : { outcome: "not_found", touched: [this.self()] }) });
   }
   private recording(minted: Minted): MintRecordReply {
     const sql = this.sql;
@@ -231,7 +197,6 @@ export class AccountConfigDO extends DurableObject {
     const making = !this.tables.has(MINTED);
     const tidied = this.ctx.storage.transactionSync(() => {
       (making ? MINTED_DDL : []).forEach((ddl) => sql.exec(ddl));
-      (making ? [Math.min(now, minted.issued_at)] : []).forEach((since) => sql.exec("INSERT OR IGNORE INTO minted_since (one, since) VALUES (1, ?)", since));
       const dropped = sql.exec("DELETE FROM minted WHERE (issued_at, token_id) IN (SELECT issued_at, token_id FROM minted WHERE expires_at <= ? ORDER BY expires_at LIMIT ?) RETURNING token_id", now, limitsOf(this.env).minted_tidy).toArray().length;
       sql.exec(
         "INSERT OR IGNORE INTO minted (issued_at, token_id, ancestors, root_issued_at, scope, actions, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -258,18 +223,17 @@ export class AccountConfigDO extends DurableObject {
       ? all({ sql, decoder: mintedRow, query: "SELECT token_id, ancestors, root_issued_at, scope, actions, issued_at, expires_at FROM minted WHERE (issued_at, token_id) > (?, ?) AND expires_at > ? ORDER BY issued_at, token_id LIMIT ?", bindings: [after.issued_at, after.token_id, now, limit + 1] })
       : [];
     const tokens = read.slice(0, limit);
-    const since = recording ? map(one({ sql, decoder: object({ since: int }), query: "SELECT since FROM minted_since", bindings: [] }), (r) => r.since) : none;
     // Only the revocations that can bear on this page: each token's own id and its ancestors', looked up by key.
     const family = [...new Set(tokens.flatMap((t) => [t.token_id, ...t.ancestors]))];
     const exists = this.made();
     const revoked_before = exists ? getOr(map(one({ sql, decoder: object({ revoked_before: int }), query: "SELECT revoked_before FROM revocation", bindings: [] }), (r) => r.revoked_before), 0) : 0;
     // A single-token revocation is held until MAX_TTL_S after it was made (entry/gateway.ts `revokeToken`), so
-    // that is when it was made. Every row stored since the epoch froze was written that way.
+    // that is when it was made.
     const revoked: readonly Revoked[] =
       exists && family.length > 0
         ? all({ sql, decoder: object({ token_id: str, expires_at: int }), query: "SELECT token_id, expires_at FROM revoked WHERE token_id IN (SELECT value FROM json_each(?)) AND expires_at > ?", bindings: [JSON.stringify(family), Math.floor(now / 1000)] }).map((r) => ({ token_id: r.token_id, at: (r.expires_at - MAX_TTL_S) * 1000 }))
         : [];
-    return { outcome: "ok", tokens, more: read.length > limit, revoked_before, revoked, since, touched: [this.self()] };
+    return { outcome: "ok", tokens, more: read.length > limit, revoked_before, revoked, touched: [this.self()] };
   }
 
   private overrides(): F.Overrides {
@@ -304,6 +268,6 @@ export class AccountConfigDO extends DurableObject {
   // Every method above is idempotent: the runtime may run it again when it cannot tell whether a call arrived.
   static {
     const p = this.prototype;
-    retryable(p.getPool, p.grow, p.seal, p.getRevocations, p.revoke, p.getFlagOverrides, p.setFlagOverrides, p.recordMint, p.listTokens);
+    retryable(p.create, p.getRevocations, p.revoke, p.getFlagOverrides, p.setFlagOverrides, p.recordMint, p.listTokens);
   }
 }

@@ -6,7 +6,7 @@ import { andThen, getOr, map, none, option } from "../../src/core/option.ts";
 import type { Option } from "../../src/core/option.ts";
 import type { Decoder } from "../../src/core/decode.ts";
 import { door } from "../../src/rpc.ts";
-import { errorCode, get, header, read, send } from "../support/client.ts";
+import { accountId, errorCode, get, header, read, send } from "../support/client.ts";
 import type { Got } from "../support/client.ts";
 import { TEST_MAGIC_TOKEN } from "../support/fixtures.ts";
 
@@ -19,7 +19,7 @@ const issued = object({ token: str, token_id: str });
 type Issued = Readonly<{ token: string; token_id: string }>;
 const NONE: Issued = { token: "", token_id: "" };
 const root = async (account: string): Promise<Issued> =>
-  getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account, scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), issued), NONE);
+  getOr(read(await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account_id: await accountId(account), scope: "*", actions: ["read", "write", "admin", "mint"], ttl_seconds: 600 }), issued), NONE);
 const child = async ({ from, scope, actions }: Readonly<{ from: Issued; scope: string; actions: readonly string[] }>): Promise<Issued> =>
   getOr(read(await send(from.token, "POST", "/v1/tokens", { scope, actions, ttl_seconds: 300 }), issued), NONE);
 
@@ -30,11 +30,11 @@ test("a token sees its own claims, whatever its actions, and is refused like any
   const admin = await root("tokens-self");
   const reader = await child({ from: admin, scope: "web", actions: ["read"] });
   const seen = await get(reader.token, "/v1/tokens/self");
-  const claims = object({ token_id: str, account: str, scope: str, actions: array(str), issued_at: str, expires_at: str, parent: str, ancestors: array(str), jurisdiction: nullOr(str) });
-  expect([seen.status, header(seen, "cache-control"), map(read(seen, claims), (c) => [c.token_id, c.account, c.scope, c.actions, c.parent, c.ancestors, c.jurisdiction.t, Date.parse(c.expires_at) > Date.parse(c.issued_at)])]).toEqual([
+  const claims = object({ token_id: str, account_id: str, account_name: str, scope: str, actions: array(str), issued_at: str, expires_at: str, parent: str, ancestors: array(str), jurisdiction: nullOr(str) });
+  expect([seen.status, header(seen, "cache-control"), map(read(seen, claims), (c) => [c.token_id, c.account_id, c.account_name, c.scope, c.actions, c.parent, c.ancestors, c.jurisdiction.t, Date.parse(c.expires_at) > Date.parse(c.issued_at)])]).toEqual([
     200,
     "private, no-cache",
-    { t: "some", value: [reader.token_id, "tokens-self", "web", ["read"], admin.token_id, [admin.token_id], "none", true] },
+    { t: "some", value: [reader.token_id, await accountId("tokens-self"), "tokens-self", "web", ["read"], admin.token_id, [admin.token_id], "none", true] },
   ]);
   // A query, a body or an operator token is refused as on any other read.
   expect([(await get(reader.token, "/v1/tokens/self?x=1")).status, (await get(TEST_MAGIC_TOKEN, "/v1/tokens/self")).status]).toEqual([400, 403]);
@@ -45,7 +45,7 @@ test("a token sees its own claims, whatever its actions, and is refused like any
 
 const listed = object({ token_id: str, parent: nullOr(str), scope: str, actions: array(str), issued_at: str, expires_at: str, revoked: bool, revocation: nullOr(object({ by: str, token_id: str })) });
 type Listed = Readonly<{ token_id: string; parent: Option<string>; revoked: boolean; revocation: Option<Readonly<{ by: string; token_id: string }>> }>;
-const page = object({ items: array(listed), recorded_since: str });
+const page = object({ items: array(listed) });
 const nextOf = (got: Got): Option<string> => andThen(option(/<https:\/\/issues\.test([^>]+)>; rel="next"/.exec(header(got, "link"))), (found) => option(found[1]));
 // Every item of every page, following each page's Link header (at most 20 items: the test lists 4).
 const walk = async ({ token, path, seen }: Readonly<{ token: string; path: string; seen: readonly Listed[] }>): Promise<readonly Listed[]> => {
@@ -82,13 +82,13 @@ test("an admin lists the account's tokens with their parent and revoked state, a
 });
 
 test("a mint whose record cannot be written issues no token", async () => {
+  const account_id = await accountId("tokens-unrecorded");
   vi.spyOn(door, "pass").mockImplementation((at, work) => (at === "config.source" ? Promise.reject(new Error("unrecorded")) : pass(at, work)));
-  const refused = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account: "tokens-unrecorded", scope: "*", actions: ["admin"], ttl_seconds: 60 });
+  const refused = await send(TEST_MAGIC_TOKEN, "POST", "/v1/tokens", { account_id, scope: "*", actions: ["admin"], ttl_seconds: 60 });
   vi.restoreAllMocks();
-  expect([refused.status, header(refused, "retry-after"), errorCode(refused), getOr(andThen(refused.body, (b) => option(JSON.stringify(b).includes("iss_v5"))), true)]).toEqual([503, "1", "unavailable", false]);
-  // Nothing was recorded either: the account's first recorded token is the next one, and recording began with it.
+  expect([refused.status, header(refused, "retry-after"), errorCode(refused), getOr(andThen(refused.body, (b) => option(JSON.stringify(b).includes("iss_v6"))), true)]).toEqual([503, "1", "unavailable", false]);
+  // Nothing was recorded either: the account's first recorded token is the next one.
   const admin = await root("tokens-unrecorded");
-  const issuedAt = getOr(map(read(await get(admin.token, "/v1/tokens/self"), object({ issued_at: str })), (c) => c.issued_at), "");
   const listing = await get(admin.token, "/v1/tokens");
-  expect(map(read(listing, page), (p) => [p.items.map((item) => item.token_id), p.recorded_since])).toEqual({ t: "some", value: [[admin.token_id], issuedAt] });
+  expect(map(read(listing, page), (p) => p.items.map((item) => item.token_id))).toEqual({ t: "some", value: [admin.token_id] });
 });

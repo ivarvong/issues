@@ -16,7 +16,7 @@ const rulesOf = (rules: readonly unknown[]): readonly C.FaultRule[] => {
   const made = C.faultsFrom({ given: rules, now: NOW });
   return made.t === "ok" ? C.rulesIn(made.value) : [];
 };
-const context = (account: string, namespace: Option<string> = none, issue_key: Option<string> = none): Option<F.Context> => some({ account, namespace, issue_key });
+const context = (account_id: string, namespace: Option<string> = none, issue_key: Option<string> = none): Option<F.Context> => some({ account_id, namespace, issue_key });
 const ENTITY: C.Call = { side: "client", site: "entity", object: "", message_kind: "", attempt: 1 };
 const decided = (asked: Readonly<{ rules: readonly C.FaultRule[]; now: number; context: Option<F.Context>; call: C.Call }>): string =>
   C.decideFault({ ...asked, named: none, random: () => 0 }).t;
@@ -29,9 +29,9 @@ test("a rule is written only with an end time at most an hour ahead, a known sha
       [{ ...base, expires_at: at(-1) }],
       [{ ...base, expires_at: "2026-12-06 12:10" }],
       [{ id: base.id, fault: base.fault, where: base.where, target: base.target, note_code: base.note_code }], // no end time at all
-      [{ ...base, target: { accounts: ["acme"], percentage: 100 } }],
+      [{ ...base, target: { accounts: ["acct_aaaaaaaaaaaaaaaaaaaaaaaaaa"], percentage: 100 } }],
       [{ ...base, target: { accounts: [], percentage: 100 } }],
-      [{ ...base, target: { accounts: ["acme"], percentage: 100 }, widened: true }],
+      [{ ...base, target: { accounts: ["acct_aaaaaaaaaaaaaaaaaaaaaaaaaa"], percentage: 100 }, widened: true }],
       [{ ...base, target: { accounts: [], percentage: 1 }, widened: true }],
       [{ ...base, note_code: "because" }],
       [{ ...base, note: "free text" }],
@@ -82,7 +82,7 @@ test("a rule injects until it expires and never after, only into the calls it na
       { rules, now: NOW, context: mine, call: { ...ENTITY, side: "server" as const } },
       { rules, now: NOW, context: context("internal-chaos", some("other"), some("one")), call: ENTITY },
       { rules, now: NOW, context: context("internal-chaos"), call: ENTITY }, // a request about no namespace
-      { rules, now: NOW, context: context("acme", some("main"), some("one")), call: ENTITY },
+      { rules, now: NOW, context: context("acct_aaaaaaaaaaaaaaaaaaaaaaaaaa", some("main"), some("one")), call: ENTITY },
       { rules, now: NOW, context: none, call: ENTITY }, // a call made for no request
     ].map(decided),
   ).toEqual(["some", "some", "none", "none", "none", "none", "none", "none", "none", "none"]);
@@ -94,7 +94,7 @@ test("a rule injects until it expires and never after, only into the calls it na
 test("a rule that names nobody takes `widened`, and is the only kind aimed at a call made for no request", () => {
   const everyone = rulesOf([{ ...base, where: { side: "client", object: "FlagReplicaDO", message_kind: "read" }, target: { accounts: [], percentage: 100 }, widened: true }]);
   const read: C.Call = { side: "client", site: "flags.replica.1", object: "FlagReplicaDO", message_kind: "read", attempt: 1 };
-  expect([decided({ rules: everyone, now: NOW, context: none, call: read }), decided({ rules: everyone, now: NOW, context: context("acme"), call: read }), decided({ rules: everyone, now: NOW, context: none, call: { ...read, message_kind: "store" } })]).toEqual(["some", "some", "none"]);
+  expect([decided({ rules: everyone, now: NOW, context: none, call: read }), decided({ rules: everyone, now: NOW, context: context("acct_aaaaaaaaaaaaaaaaaaaaaaaaaa"), call: read }), decided({ rules: everyone, now: NOW, context: none, call: { ...read, message_kind: "store" } })]).toEqual(["some", "some", "none"]);
 });
 
 test("a percentage draws the same units for as long as the rule stands, every attempt alike; a per-attempt rule draws each attempt again", () => {

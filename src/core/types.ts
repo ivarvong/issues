@@ -17,7 +17,9 @@ export type { Touch, TouchCls, Touched } from "./cost.ts";
 
 // The derived list row (partitioned secondary index entry) for an issue or a namespace.
 export type Row = Readonly<{
-  id: string; // the entity's Durable Object name: a shard row leads straight back to its entity
+  // The issue's key, or the namespace's name, normalized. With the ID of the pool the row is in it is the name of
+  // the entity's object, so a row leads straight back to its entity (core/names.ts).
+  id: string;
   display_id: string; // casing as given at create, display only
   revision: number;
   created_at: number; // ms
