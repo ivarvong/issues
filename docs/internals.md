@@ -112,10 +112,23 @@ pnpm install
 pnpm run check          # typecheck, lint, core tests (state machines and model checker)
 pnpm run test:workers   # API tests against a local runtime
 pnpm run dev            # serve locally on :8787
+bin/checkout.sh         # every answer of every endpoint, over HTTP, from this code served locally (below)
 bin/ship.sh            # every gate, then a staged release with automatic rollback (below)
 ```
 
 The first thing `bin/ship.sh` does is ask [`bin/configured.ts`](../bin/configured.ts) whether the settings may be deployed: the Worker's name, streams, dataset and rate-limit ids must be its own, and the name `issues` only once the Worker that had it before is deleted ([`ops/deployment.ts`](../ops/deployment.ts), [production.md](production.md)). Two of its gates are about what is already out there: `bin/schema.ts` (stored data: no object's name changes, and stored shapes change only by migration steps, [migrations.md](migrations.md)) and `bin/rpc-lock.ts` (objects running the previous build, [rpc.md](rpc.md)).
+
+### The full checkout
+
+[`bin/checkout.ts`](../bin/checkout.ts) asks every endpoint for every answer it can give: each success, each refusal by its code, a `429` and a `503` included. It fails when an endpoint of the route table has no list of answers, or an answer on a list was never seen, and prints what cannot be asked for from outside. It takes about a minute.
+
+```sh
+bin/checkout.sh                             # this working tree, served locally, with imports on
+bin/checkout.sh production some-branch      # each of these branches, one after another
+node --env-file=.env bin/checkout.ts        # what is deployed (ISSUES_URL)
+```
+
+Against a deploy it writes to `internal-` accounts, creates one empty account a run, writes the flags back as they are, and holds fault rules for about a minute: it does not start while there are others. The first run in 90 days adds 1,000 token revocations to `internal-checkout-full`.
 
 ### Deploying
 

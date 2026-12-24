@@ -59,7 +59,8 @@ const onComment = (vars: Vars, make: (ref: IssueRef, seq: number) => Route): Opt
   match(seqOf(v(vars, "seq")), { some: (seq) => onIssue(vars, (ref) => make(ref, seq)), none: () => some<Route>({ t: "invalid_seq" }) });
 
 const ISSUE = "/v1/namespaces/:namespace/issues/:key";
-const table: readonly Readonly<{ method: string; pattern: string; make: (vars: Vars) => Option<Route> }>[] = [
+// Exported for bin/checkout.ts, which fails when an endpoint here has no check there.
+export const table: readonly Readonly<{ method: string; pattern: string; make: (vars: Vars) => Option<Route> }>[] = [
   { method: "POST", pattern: "/v1/tokens", make: () => some({ t: "token_mint" }) },
   { method: "POST", pattern: "/v1/tokens/revoke", make: () => some({ t: "token_revoke" }) },
   { method: "GET", pattern: "/v1/tokens", make: () => some({ t: "token_list" }) },
