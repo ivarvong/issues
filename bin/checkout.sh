@@ -3,7 +3,8 @@
 # every endpoint can be asked for. Nothing of Cloudflare's is used, and .env is neither read nor copied.
 #   bin/checkout.sh                     the working tree as it is
 #   bin/checkout.sh production main     each of these branches (or tags, or commits), one after another
-# The local server and its data (.cloudflare/state) live in a temporary folder, removed at the end. PORT (default 8799) is where it listens.
+# The local server and its data (.cloudflare/state) live in a temporary folder, removed at the end. PORT (default 8799) is where it listens, and
+# PORT + 1000 is its debugger: runs with different ports can go side by side.
 # Exit status: 0 when every one passed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -38,7 +39,7 @@ checkout() {
   hash=$(printf %s "$token" | openssl dgst -sha256 | awk '{print $NF}')
   set -m
   (cd "$at" && exec env ISSUES_WORKER=issues-checkout ISSUES_URL="http://localhost:$port" IMPORT=on TOKEN_KEY_k1="$key" MAGIC_TOKEN_HASHES="$hash" MAGIC_TOKEN="$token" \
-    ./node_modules/.bin/cf dev --port "$port") >"$at/server.log" 2>&1 &
+    ./node_modules/.bin/cf dev --port "$port" --inspector-port "$((port + 1000))") >"$at/server.log" 2>&1 &
   server=$!
   set +m
   local up=no
